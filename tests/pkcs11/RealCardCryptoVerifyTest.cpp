@@ -26,6 +26,11 @@
 //      the public key. Must stay green after the hash-RSA combos were withdrawn.
 //   3. C_SignInit(CKM_SHA256_RSA_PKCS) must be CKR_MECHANISM_INVALID — the
 //      withdrawn combo is gone (the module is libcrypto-free; it cannot hash).
+//   4. RSA-PSS — where the token advertises CKM_RSA_PKCS_PSS: C_Sign over a
+//      SHA-256, SHA-384 and SHA-512 digest with the parameter set of that hash,
+//      then EVP_PKEY_verify with MGF1 over the same hash and the salt length
+//      pinned to the digest's. The same signature must FAIL a verification that
+//      pins a zero-length salt: that is what shows the check reads the salt.
 //
 // CREDENTIAL SAFETY: the PIN/CAN are NEVER
 // hardcoded and never touch this module (CKF_PROTECTED_AUTHENTICATION_PATH — the
@@ -431,4 +436,134 @@ TEST(RealCardCryptoVerify, SignInitSha256RsaPkcsIsMechanismInvalid)
 
     CK_MECHANISM mech{CKM_SHA256_RSA_PKCS, nullptr, 0};
     EXPECT_EQ(m.fn->C_SignInit(session, &mech, keys[0]), CKR_MECHANISM_INVALID);
+}
+
+namespace {
+
+struct PssHash
+{
+    const char* name;
+    CK_RSA_PKCS_PSS_PARAMS params;
+    const EVP_MD* (*md)();
+};
+
+const PssHash kPssHashes[] = {
+    {"SHA-256", {CKM_SHA256, CKG_MGF1_SHA256, 32}, &EVP_sha256},
+    {"SHA-384", {CKM_SHA384, CKG_MGF1_SHA384, 48}, &EVP_sha384},
+    {"SHA-512", {CKM_SHA512, CKG_MGF1_SHA512, 64}, &EVP_sha512},
+};
+
+// Verify an RSASSA-PSS signature over @p digest: MGF1 over @p md, the salt
+// length pinned to @p saltLength (RSA_PSS_SALTLEN_DIGEST: exactly the digest's).
+// 1 = accepted, 0 = rejected, negative = the check itself could not run.
+int verifyPss(EVP_PKEY* pkey, const EVP_MD* md, int saltLength, const std::vector<std::uint8_t>& digest,
+              const CK_BYTE* sig, CK_ULONG sigLen)
+{
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pkey, nullptr);
+    if (!ctx)
+        return -1;
+    int rv = -1;
+    if (EVP_PKEY_verify_init(ctx) > 0 && EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) > 0 &&
+        EVP_PKEY_CTX_set_signature_md(ctx, md) > 0 && EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, md) > 0 &&
+        EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, saltLength) > 0) {
+        rv = EVP_PKEY_verify(ctx, sig, sigLen, digest.data(), digest.size());
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return rv;
+}
+
+} // namespace
+
+// RSA-PSS SIGN + verify: C_Sign with CKM_RSA_PKCS_PSS over the digest of each
+// hash, then a verification that pins MGF1 and the salt length. Skipped for a
+// token that does not advertise the mechanism.
+TEST(RealCardCryptoVerify, PksSignRsaPssVerifiesWithTheSaltPinned)
+{
+    SKIP_IF_NO_HW();
+    SKIP_IF_PIN_FAILED();
+    LoadedModule m;
+    ASSERT_NE(m.fn, nullptr);
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+
+    CK_SLOT_ID slot = 0;
+    ASSERT_TRUE(firstPresentSlot(m.fn, &slot));
+    CK_MECHANISM_INFO info{};
+    if (m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS_PSS, &info) != CKR_OK)
+        GTEST_SKIP() << "token advertises no CKM_RSA_PKCS_PSS (no key the agent signs RSA-PSS with)";
+    EXPECT_EQ(info.flags, CKF_HW | CKF_SIGN);
+
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+
+    // The first signing key that takes the mechanism. C_SignInit decides that
+    // from the module's own model: no card, no PIN.
+    CK_OBJECT_HANDLE signKey = CK_INVALID_HANDLE;
+    std::vector<std::uint8_t> signId;
+    for (CK_OBJECT_HANDLE k : findPrivateKeys(m.fn, session)) {
+        if (!boolAttr(m.fn, session, k, CKA_SIGN))
+            continue;
+        CK_RSA_PKCS_PSS_PARAMS probe = kPssHashes[0].params;
+        CK_MECHANISM mech{CKM_RSA_PKCS_PSS, &probe, sizeof(probe)};
+        if (m.fn->C_SignInit(session, &mech, k) == CKR_OK) {
+            signKey = k;
+            signId = bytesAttr(m.fn, session, k, CKA_ID);
+            break;
+        }
+    }
+    ASSERT_NE(signKey, CK_INVALID_HANDLE) << "the token advertises CKM_RSA_PKCS_PSS and no key takes it";
+    // The probe left a sign operation active on this session; a session of its own for the signatures.
+    ASSERT_EQ(m.fn->C_CloseSession(session), CKR_OK);
+    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+
+    CK_OBJECT_HANDLE pub = publicKeyForId(m.fn, session, signId);
+    ASSERT_NE(pub, CK_INVALID_HANDLE);
+    auto mod = bytesAttr(m.fn, session, pub, CKA_MODULUS);
+    auto exp = bytesAttr(m.fn, session, pub, CKA_PUBLIC_EXPONENT);
+    ASSERT_FALSE(mod.empty());
+    ASSERT_FALSE(exp.empty());
+    EVP_PKEY* pkey = makeRsaPubKey(mod, exp);
+    ASSERT_NE(pkey, nullptr);
+
+    const CK_RV loginRv = m.fn->C_Login(session, CKU_USER, nullptr, 0);
+    if (loginRv != CKR_OK) {
+        g_pinFailed = true;
+        EVP_PKEY_free(pkey);
+        FAIL() << "C_Login failed (rv=" << loginRv << "); latching to protect the card";
+    }
+
+    const std::vector<std::uint8_t> message = {'h', 'e', 'l', 'l', 'o', '-', 'p', 's', 's'};
+    int signedWith = 0;
+    for (PssHash hash : kPssHashes) {
+        std::uint8_t md[EVP_MAX_MD_SIZE];
+        unsigned int mdLen = 0;
+        ASSERT_EQ(EVP_Digest(message.data(), message.size(), md, &mdLen, hash.md(), nullptr), 1);
+        const std::vector<std::uint8_t> digest(md, md + mdLen);
+        ASSERT_EQ(digest.size(), hash.params.sLen);
+
+        CK_MECHANISM mech{CKM_RSA_PKCS_PSS, &hash.params, sizeof(hash.params)};
+        const CK_RV initRv = m.fn->C_SignInit(session, &mech, signKey);
+        if (initRv == CKR_KEY_SIZE_RANGE)
+            continue; // the modulus is too short for this hash; the other hashes still apply
+        ASSERT_EQ(initRv, CKR_OK) << hash.name;
+        CK_BYTE sig[1024];
+        CK_ULONG sigLen = sizeof(sig);
+        const CK_RV signRv = m.fn->C_Sign(session, const_cast<CK_BYTE*>(digest.data()),
+                                          static_cast<CK_ULONG>(digest.size()), sig, &sigLen);
+        if (signRv != CKR_OK) {
+            // Any failure of a signature under a PIN stops everything: the next
+            // attempt could be the one that blocks the card.
+            g_pinFailed = true;
+            EVP_PKEY_free(pkey);
+            FAIL() << "C_Sign failed for " << hash.name << " (rv=" << signRv << "); latching to protect the card";
+        }
+        EXPECT_EQ(sigLen, mod.size()) << "an RSA signature is as long as the modulus";
+        EXPECT_EQ(verifyPss(pkey, hash.md(), RSA_PSS_SALTLEN_DIGEST, digest, sig, sigLen), 1)
+            << hash.name
+            << ": the card's RSA-PSS signature does not verify with the salt pinned to the digest's length";
+        EXPECT_EQ(verifyPss(pkey, hash.md(), 0, digest, sig, sigLen), 0)
+            << hash.name << ": the same signature verified with a zero-length salt -- the check does not read the salt";
+        ++signedWith;
+    }
+    EVP_PKEY_free(pkey);
+    EXPECT_GE(signedWith, 1) << "no hash fitted the key";
 }

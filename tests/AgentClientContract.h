@@ -417,6 +417,32 @@ TYPED_TEST_P(AgentClientContract, TheKeyFactsReachTheEntry)
     EXPECT_TRUE(e.canSign) << "a signing-capable key on a card the agent signs with";
 }
 
+// Whether the agent signs RSA-PSS with a key reaches the module the same way
+// on both transports -- from the certificate list on the socket, from the
+// bus's own question about it -- and in both states. The mechanism a loader is
+// offered for the key is built from this one bit.
+TYPED_TEST_P(AgentClientContract, TheRsaPssCapabilityReachesTheEntry)
+{
+    const std::string want = TypeParam::reader();
+    const auto firstCertSignsPss = [&want](const AgentSnapshot& snap) -> std::optional<bool> {
+        const auto reader = std::find_if(snap.readers.begin(), snap.readers.end(),
+                                         [&want](const ReaderState& r) { return r.readerPath == want; });
+        if (reader == snap.readers.end() || reader->certs.empty())
+            return std::nullopt;
+        return reader->certs.front().canSignPss;
+    };
+    {
+        auto harness = TypeParam::serving();
+        ASSERT_NE(harness, nullptr);
+        EXPECT_EQ(firstCertSignsPss(harness->client().snapshot()), std::optional<bool>{false});
+    }
+    {
+        auto harness = TypeParam::servingRsaPssCert();
+        ASSERT_NE(harness, nullptr);
+        EXPECT_EQ(firstCertSignsPss(harness->client().snapshot()), std::optional<bool>{true});
+    }
+}
+
 namespace Detail {
 template <typename Traits>
 const CertEntry* firstCertOn(const AgentSnapshot& snap)
@@ -610,11 +636,11 @@ REGISTER_TYPED_TEST_SUITE_P(AgentClientContract, EveryRefusalReachesItsOwnStatus
                             AServingAgentEnumeratesItsCard, ACardIsNamedAfterItsCertificateHolder,
                             ACardWithoutACertificateIsNamedAfterItsReader, ACertWithoutACommonNameDoesNotNameTheToken,
                             AReaderCarriesItsName, TheCardsConsentRuleReachesTheEntry, ASignWithoutALeaseIsNotLoggedIn,
-                            TheKeyFactsReachTheEntry, AnRsaKeyWithoutEnciphermentDoesNotDecrypt,
-                            AHashOnCardKeySignsTheMessageAndDoesNotDecrypt, ADeriveOnlyKeyArrivesAsOneThatDoesNotSign,
-                            AnEcKeyServesItsPoint, ASignTheAgentRefusesAsInvalidIsInvalidInput,
-                            ADecryptTheAgentRefusesAsInvalidIsInvalidInput, OnlyASigningMechanismIsSentAsASignature,
-                            ADeriveAnswersTheSecretOrItsRefusal, ALoginHoldsUntilItEnds,
-                            AnAgentThatDoesNotOfferTheQuestionLeavesItUnanswered);
+                            TheKeyFactsReachTheEntry, TheRsaPssCapabilityReachesTheEntry,
+                            AnRsaKeyWithoutEnciphermentDoesNotDecrypt, AHashOnCardKeySignsTheMessageAndDoesNotDecrypt,
+                            ADeriveOnlyKeyArrivesAsOneThatDoesNotSign, AnEcKeyServesItsPoint,
+                            ASignTheAgentRefusesAsInvalidIsInvalidInput, ADecryptTheAgentRefusesAsInvalidIsInvalidInput,
+                            OnlyASigningMechanismIsSentAsASignature, ADeriveAnswersTheSecretOrItsRefusal,
+                            ALoginHoldsUntilItEnds, AnAgentThatDoesNotOfferTheQuestionLeavesItUnanswered);
 
 } // namespace LibreSCRS::Pkcs11Agent::Testing

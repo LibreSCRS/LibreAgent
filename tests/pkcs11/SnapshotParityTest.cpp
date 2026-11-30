@@ -50,6 +50,7 @@ struct CardFacts
     std::vector<std::uint8_t> keyId{'c', 'e', 'r', 't', 'i', 'd', '-', '1'};
     bool signingCapable = true;
     bool canDerive = false;
+    bool canSignPss = false; ///< the agent's word, before any transport's rule
 };
 
 /// Assemble the snapshot the way the BUS client assembles it -- the same
@@ -79,6 +80,7 @@ P::AgentSnapshot busSnapshot(const CardFacts& facts)
         ce.canSign = ce.signingCapable && canDriveSigning;
         ce.canDecrypt = isRsa && canDriveDecrypt && keyUsagePermitsDecrypt;
         ce.signsHashOnCard = isRsa && hashesOnCard;
+        ce.canSignPss = isRsa && facts.canSignPss && ce.canSign && !ce.signsHashOnCard;
         reader.certs.push_back(std::move(ce));
     }
 
@@ -94,6 +96,7 @@ P::AgentSnapshot socketSnapshot(const CardFacts& facts)
     fake.addReader("r1", /*hasCard=*/true, "c1", facts.preAuth);
     fake.addCert("c1", "certid-1", facts.signingCapable, facts.keyUsageBits);
     fake.setKeyFacts("certid-1", facts.keyId, facts.keyType, facts.keyBits, facts.canDerive);
+    fake.setSignsRsaPss("certid-1", facts.canSignPss);
     fake.start();
 
     P::SocketAgentClient client{fake.path(), kFastBudgets};
@@ -116,6 +119,7 @@ void expectSameModel(const P::AgentSnapshot& a, const P::AgentSnapshot& b)
             EXPECT_EQ(ma.slots[i].objects[j].cls, mb.slots[i].objects[j].cls);
             EXPECT_EQ(ma.slots[i].objects[j].ckaId, mb.slots[i].objects[j].ckaId);
             EXPECT_EQ(ma.slots[i].objects[j].sign, mb.slots[i].objects[j].sign);
+            EXPECT_EQ(ma.slots[i].objects[j].signPss, mb.slots[i].objects[j].signPss);
             EXPECT_EQ(ma.slots[i].objects[j].decrypt, mb.slots[i].objects[j].decrypt);
             EXPECT_EQ(ma.slots[i].objects[j].derive, mb.slots[i].objects[j].derive);
             EXPECT_EQ(ma.slots[i].objects[j].keyType, mb.slots[i].objects[j].keyType);
@@ -217,4 +221,26 @@ TEST(SnapshotParity, ADeriveOnlyKeyProducesTheSameModelOnEitherPath)
     const auto& mechs = model.slots[0].mechanisms;
     EXPECT_NE(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_ECDH1_DERIVE)), mechs.end());
     EXPECT_EQ(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_ECDSA)), mechs.end());
+}
+
+// A key the agent signs RSA-PSS with offers the mechanism on both transports,
+// and a card that hashes the message offers it on neither, whatever the agent
+// said about the key.
+TEST(SnapshotParity, AnRsaPssKeyOffersTheSameMechanismsOnBothTransports)
+{
+    CardFacts facts{W::PreReadAuth::None, kKeyEncipherment};
+    facts.canSignPss = true;
+    const auto socket = socketSnapshot(facts);
+    expectSameModel(busSnapshot(facts), socket);
+    const auto model = P::ObjectModel::build(socket);
+    ASSERT_EQ(model.slots.size(), 1u);
+    EXPECT_EQ(model.slots[0].mechanisms, (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_RSA_PKCS_PSS}));
+
+    CardFacts hashing{W::PreReadAuth::Can, kKeyEncipherment};
+    hashing.canSignPss = true;
+    const auto hashingSocket = socketSnapshot(hashing);
+    expectSameModel(busSnapshot(hashing), hashingSocket);
+    const auto hashingModel = P::ObjectModel::build(hashingSocket);
+    ASSERT_EQ(hashingModel.slots.size(), 1u);
+    EXPECT_EQ(hashingModel.slots[0].mechanisms, (std::vector<CK_MECHANISM_TYPE>{CKM_SHA256_RSA_PKCS}));
 }

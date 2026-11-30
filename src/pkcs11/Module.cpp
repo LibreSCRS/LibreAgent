@@ -250,16 +250,21 @@ CK_ULONG signatureLength(KeyType type, std::uint32_t bits)
     return 0;
 }
 
-// The agent mechanism for a module sign mechanism (C_SignInit admitted only these three).
-LibreSCRS::Agent::Mechanism agentSignMechanism(CK_MECHANISM_TYPE m)
+// The agent mechanism for a module sign mechanism that takes no parameters;
+// nullopt for any other. CKM_RSA_PKCS_PSS is not here: its agent mechanism is
+// its parameter set's (pssParameterSetFor). Nothing falls through to PKCS#1
+// v1.5 -- a mechanism this does not name is refused, never signed as another.
+std::optional<LibreSCRS::Agent::Mechanism> agentSignMechanism(CK_MECHANISM_TYPE m)
 {
     switch (m) {
-    case CKM_ECDSA:
-        return LibreSCRS::Agent::Mechanism::EcdsaSign;
+    case CKM_RSA_PKCS:
+        return LibreSCRS::Agent::Mechanism::RsaPkcs1Sign;
     case CKM_SHA256_RSA_PKCS:
         return LibreSCRS::Agent::Mechanism::Sha256RsaPkcs1Sign;
+    case CKM_ECDSA:
+        return LibreSCRS::Agent::Mechanism::EcdsaSign;
     default:
-        return LibreSCRS::Agent::Mechanism::RsaPkcs1Sign;
+        return std::nullopt;
     }
 }
 
@@ -529,6 +534,13 @@ CK_DECLARE_FUNCTION(CK_RV, C_GetMechanismInfo)(CK_SLOT_ID slotID, CK_MECHANISM_T
         break;
     case CKM_SHA256_RSA_PKCS:
         // Hash-on-card family: sign only (the pkcs15 plugin has no decipher primitive).
+        pInfo->ulMinKeySize = 2048;
+        pInfo->ulMaxKeySize = 4096;
+        pInfo->flags = CKF_HW | CKF_SIGN;
+        break;
+    case CKM_RSA_PKCS_PSS:
+        // A signature padding: sign only. Named here so it never takes the
+        // flags of the branch below, which include decryption.
         pInfo->ulMinKeySize = 2048;
         pInfo->ulMaxKeySize = 4096;
         pInfo->flags = CKF_HW | CKF_SIGN;
@@ -1570,12 +1582,33 @@ CK_DECLARE_FUNCTION(CK_RV, C_SignInit)(CK_SESSION_HANDLE hSession, CK_MECHANISM_
     if (!slot)
         return CKR_SESSION_HANDLE_INVALID;
     const CK_MECHANISM_TYPE mech = pMechanism->mechanism;
-    // Three sign mechanisms, each only where the slot advertised it: the two
+    // Four sign mechanisms, each only where the slot advertised it: the two
     // RSA families (CKM_RSA_PKCS over a caller-built DigestInfo; CKM_SHA256_RSA_PKCS
-    // over the raw message the card hashes) and CKM_ECDSA over the caller's digest.
-    // The module never hashes. PSS and anything else: CKR_MECHANISM_INVALID.
-    if ((mech != CKM_RSA_PKCS && mech != CKM_SHA256_RSA_PKCS && mech != CKM_ECDSA) || !slotHasMechanism(*slot, mech))
-        return CKR_MECHANISM_INVALID;
+    // over the raw message the card hashes), CKM_RSA_PKCS_PSS and CKM_ECDSA over
+    // the caller's digest. The module never hashes, so the combined
+    // CKM_SHAxxx_RSA_PKCS_PSS and anything else are CKR_MECHANISM_INVALID.
+    const PssParameterSet* pss = nullptr;
+    std::optional<LibreSCRS::Agent::Mechanism> agentMechanism;
+    if (mech == CKM_RSA_PKCS_PSS) {
+        if (!slotHasMechanism(*slot, mech))
+            return CKR_MECHANISM_INVALID;
+        // The parameters before anything about the key, copied out of the
+        // caller's memory once, and matched exactly: a hash, an MGF or a salt
+        // length the agent has no mechanism for is refused, never signed as
+        // the nearest one it has.
+        if (pMechanism->pParameter == NULL_PTR || pMechanism->ulParameterLen != sizeof(CK_RSA_PKCS_PSS_PARAMS))
+            return CKR_MECHANISM_PARAM_INVALID;
+        CK_RSA_PKCS_PSS_PARAMS params{};
+        std::memcpy(&params, pMechanism->pParameter, sizeof(params));
+        pss = pssParameterSetFor(params);
+        if (pss == nullptr)
+            return CKR_MECHANISM_PARAM_INVALID;
+        agentMechanism = pss->mechanism;
+    } else {
+        agentMechanism = agentSignMechanism(mech);
+        if (!agentMechanism || !slotHasMechanism(*slot, mech))
+            return CKR_MECHANISM_INVALID;
+    }
     const Object* obj = g_lib->state.resolveObject(s->slot, hKey);
     if (!obj || obj->cls != CKO_PRIVATE_KEY)
         return CKR_KEY_HANDLE_INVALID;
@@ -1584,12 +1617,23 @@ CK_DECLARE_FUNCTION(CK_RV, C_SignInit)(CK_SESSION_HANDLE hSession, CK_MECHANISM_
         return CKR_KEY_TYPE_INCONSISTENT;
     if (!obj->sign)
         return CKR_KEY_FUNCTION_NOT_PERMITTED;
+    if (pss != nullptr) {
+        // An RSA key the agent does not sign RSA-PSS with, and a modulus too
+        // short for the block (hash + salt + 2 bytes): both known from the
+        // model, so neither costs a PIN prompt to find out.
+        if (!obj->signPss)
+            return CKR_KEY_FUNCTION_NOT_PERMITTED;
+        if (signatureLength(obj->keyType, obj->keyBits) < 2 * pss->saltLength + 2)
+            return CKR_KEY_SIZE_RANGE;
+    }
 
     s->sign = SignCursor{};
     s->sign.active = true;
     s->sign.reader = slot->readerPath;
     s->sign.certId = obj->certId;
     s->sign.mechanism = mech;
+    s->sign.agentMechanism = agentMechanism;
+    s->sign.pssDigestLength = pss != nullptr ? pss->saltLength : 0;
     s->sign.keyType = obj->keyType;
     s->sign.keyBits = obj->keyBits;
     return CKR_OK;
@@ -1613,6 +1657,8 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
     std::string reader;
     std::string certId;
     CK_MECHANISM_TYPE mech = CKM_RSA_PKCS;
+    std::optional<LibreSCRS::Agent::Mechanism> agentMechanism;
+    std::size_t pssDigestLength = 0;
     KeyType keyType = KeyType::Other;
     std::uint32_t keyBits = 0;
     std::vector<std::uint8_t> accumulated; // the C_SignFinal multi-part buffer
@@ -1624,13 +1670,17 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
         Session* s = g_lib->state.session(hSession);
         if (!s)
             return CKR_SESSION_HANDLE_INVALID;
-        if (!s->sign.active)
+        // A cursor with no mechanism resolved is not an initialised
+        // operation: nothing is signed under a mechanism nobody chose.
+        if (!s->sign.active || !s->sign.agentMechanism)
             return CKR_OPERATION_NOT_INITIALIZED;
         if (s->rpcInFlight)
             return CKR_OPERATION_ACTIVE;
         reader = s->sign.reader;
         certId = s->sign.certId;
         mech = s->sign.mechanism;
+        agentMechanism = s->sign.agentMechanism;
+        pssDigestLength = s->sign.pssDigestLength;
         keyType = s->sign.keyType;
         keyBits = s->sign.keyBits;
         if (useAccumulated)
@@ -1665,6 +1715,12 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
         clearCursorIf(/*clearCursor=*/true);
         return CKR_DATA_LEN_RANGE;
     }
+    // RSA-PSS takes the digest of the hash its parameters named, whole and
+    // nothing else: refused here, without the agent, like the ECDSA input.
+    if (mech == CKM_RSA_PKCS_PSS && len != pssDigestLength) {
+        clearCursorIf(/*clearCursor=*/true);
+        return CKR_DATA_LEN_RANGE;
+    }
     // Length questions are answered from the model and NEVER reach the card:
     // a size query (NULL buffer) and a buffer shorter than the signature both
     // keep the operation active.
@@ -1677,7 +1733,7 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
     }
 
     std::vector<std::uint8_t> input = buildSignInput(data, len);
-    auto res = g_lib->client->signRaw(reader, certId, agentSignMechanism(mech), input);
+    auto res = g_lib->client->signRaw(reader, certId, *agentMechanism, input);
     if (res.status != Status::Ok) {
         clearCursorIf(/*clearCursor=*/true);
         dropLoginOnLapsedLease(res.status, hSession);

@@ -107,7 +107,8 @@ struct FakeCert
     KeyType keyType = KeyType::Rsa;
     std::uint32_t keyBits = 2048; ///< matches cannedModulus()
     bool canDerive = false;
-    std::string crv; ///< EC only: what PkPublicKey answers
+    bool canSignPss = false; ///< cert-info `canSignPss`
+    std::string crv;         ///< EC only: what PkPublicKey answers
     std::vector<std::uint8_t> ecX;
     std::vector<std::uint8_t> ecY;
     bool ecPointSeated = false;    ///< setEcPoint() was called
@@ -150,6 +151,9 @@ public:
     /// @brief Mark a served certificate's key as one the card asks the PIN for
     ///        before every use (cert-info `alwaysAuthenticate`).
     void setAlwaysAuthenticate(const std::string& certId, bool on = true);
+    /// @brief Mark a served certificate's key as one the agent signs RSA-PSS
+    ///        with (cert-info `canSignPss`).
+    void setSignsRsaPss(const std::string& certId, bool on = true);
     /// @brief Give a served certificate's key the facts an EC (or other) key
     ///        reports: its CKA_ID, family, size and whether the agent derives.
     void setKeyFacts(const std::string& certId, std::vector<std::uint8_t> keyId, KeyType type, std::uint32_t bits,

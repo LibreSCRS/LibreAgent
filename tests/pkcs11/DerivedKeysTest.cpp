@@ -409,3 +409,16 @@ TEST(SessionLogin, EachLoginIsItsOwnGenerationAndIsCheckedAfterTheInterval)
     st.setLoggedIn(0, t0);
     EXPECT_NE(st.loginGeneration(0), first);
 }
+
+// A sign operation runs the mechanism C_SignInit resolved and no other: a
+// cursor nobody initialised names none, least of all PKCS#1 v1.5.
+TEST(SessionSignCursor, NamesNoAgentMechanismUntilSignInitResolvesOne)
+{
+    using LibreSCRS::Agent::Mechanism;
+    const std::optional<Mechanism> fresh{SignCursor{}.agentMechanism};
+    EXPECT_FALSE(fresh.has_value());
+    EXPECT_NE(fresh, std::optional<Mechanism>{Mechanism::RsaPkcs1Sign});
+
+    Session session;
+    EXPECT_FALSE(std::optional<Mechanism>{session.sign.agentMechanism}.has_value());
+}

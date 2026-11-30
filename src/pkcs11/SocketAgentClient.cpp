@@ -375,6 +375,7 @@ AgentSnapshot SocketAgentClient::snapshot()
             cert.keyBits = e.keyBits;
             cert.signingCapable = e.signingCapable;
             cert.canDerive = e.canDerive;
+            cert.canSignPss = e.canSignPss;
             cert.keyUsageBits = e.keyUsageBits;
             cert.alwaysAuthenticate = e.alwaysAuthenticate;
             if (const auto sg = e.fields.find("subject"); sg != e.fields.end()) {

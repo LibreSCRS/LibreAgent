@@ -12,11 +12,13 @@
 #pragma once
 
 #include <LibreSCRS/Agent/KeyType.h>
+#include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include "pkcs11/DerivedKeys.h"
 #include <LibreSCRS/Agent/pkcs11/ObjectModel.h>
 #include <LibreSCRS/Agent/pkcs11/pkcs11.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -32,6 +34,12 @@ struct SignCursor
     std::string certId;
     std::uint32_t keyBits = 0;
     CK_MECHANISM_TYPE mechanism = CKM_RSA_PKCS; ///< As C_SignInit admitted it.
+    /// What the agent is asked to run, resolved once by C_SignInit: for
+    /// CKM_RSA_PKCS_PSS it depends on the parameters, which are not kept.
+    /// None until then -- a cursor that names no mechanism signs nothing.
+    std::optional<LibreSCRS::Agent::Mechanism> agentMechanism;
+    /// CKM_RSA_PKCS_PSS only: the digest length the input must have exactly; 0 otherwise.
+    std::size_t pssDigestLength = 0;
     LibreSCRS::Agent::KeyType keyType = LibreSCRS::Agent::KeyType::Other;
     std::vector<std::uint8_t> accumulated; ///< For the C_SignUpdate multi-part path.
 };

@@ -144,6 +144,11 @@ struct SocketContractTraits
         return make([](T::FakeSocketAgent& fake) { fake.setAlwaysAuthenticate(certId()); });
     }
 
+    static std::unique_ptr<Harness> servingRsaPssCert()
+    {
+        return make([](T::FakeSocketAgent& fake) { fake.setSignsRsaPss(certId()); });
+    }
+
     static std::vector<std::uint8_t> ecKeyId()
     {
         return {0xF7, 0x13, 0x4B, 0x02, 0x7C, 0xD6, 0x45, 0x57, 0x86, 0x0A, 0xF5, 0x4E, 0xB9, 0xCD, 0x1D, 0x41};

@@ -146,7 +146,8 @@ public:
 
     /// @brief Raw signature with exactly @p mechanism: RsaPkcs1Sign (a complete
     ///        PKCS#1 v1.5 block), Sha256RsaPkcs1Sign (the raw message, hashed on
-    ///        the card) or EcdsaSign (the digest; answered r||s).
+    ///        the card), EcdsaSign (the digest; answered r||s) or one of the
+    ///        three RsaPss*Sign (the digest of that mechanism's hash).
     [[nodiscard]] virtual BytesResult signRaw(const std::string& reader, const std::string& certId,
                                               LibreSCRS::Agent::Mechanism mechanism,
                                               std::span<const std::uint8_t> input) = 0;

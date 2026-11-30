@@ -22,6 +22,8 @@
 #include <LibreSCRS/Agent/pkcs11/pkcs11.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
@@ -567,4 +569,143 @@ TEST(CertEntryFrom, TheFactsPassThrough)
     EXPECT_EQ(e->holderName, "Jane Doe");
     EXPECT_TRUE(e->alwaysAuthenticate);
     EXPECT_EQ(e->keyBits, 2048u);
+}
+
+// --- RSA-PSS ----------------------------------------------------------------
+
+namespace {
+
+const Object* privateKeyOf(const Slot& slot, const std::string& certId)
+{
+    for (const auto& o : slot.objects) {
+        if (o.cls == CKO_PRIVATE_KEY && o.certId == certId) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// A slot offers CKM_RSA_PKCS_PSS exactly when one of its RSA keys signs it,
+// next to CKM_RSA_PKCS and never in place of it; the key that signs it is the
+// only one marked. The module never hashes, so no hash-and-sign PSS mechanism
+// is ever offered.
+TEST(ObjectModel, ASlotOffersRsaPssExactlyWhenAKeySignsIt)
+{
+    auto plain = oneCardOneCert().readers[0].certs[0];
+    const auto without = ObjectModel::build(cardWith({plain}));
+    EXPECT_TRUE(hasMech(without.slots[0].mechanisms, CKM_RSA_PKCS));
+    EXPECT_FALSE(hasMech(without.slots[0].mechanisms, CKM_RSA_PKCS_PSS));
+    ASSERT_NE(privateKeyOf(without.slots[0], plain.certId), nullptr);
+    EXPECT_FALSE(privateKeyOf(without.slots[0], plain.certId)->signPss);
+
+    auto pss = plain;
+    pss.certId = "pss";
+    pss.ckaId = {0x09};
+    pss.canSignPss = true;
+    const auto with = ObjectModel::build(cardWith({plain, pss}));
+    EXPECT_TRUE(hasMech(with.slots[0].mechanisms, CKM_RSA_PKCS)) << "RSA-PSS comes with PKCS#1 v1.5, not instead of it";
+    EXPECT_TRUE(hasMech(with.slots[0].mechanisms, CKM_RSA_PKCS_PSS));
+    ASSERT_NE(privateKeyOf(with.slots[0], "pss"), nullptr);
+    EXPECT_TRUE(privateKeyOf(with.slots[0], "pss")->signPss);
+    EXPECT_TRUE(privateKeyOf(with.slots[0], "pss")->sign);
+    EXPECT_FALSE(privateKeyOf(with.slots[0], plain.certId)->signPss) << "only the key that signs it";
+    for (const auto& o : with.slots[0].objects) {
+        if (o.cls != CKO_PRIVATE_KEY) {
+            EXPECT_FALSE(o.signPss);
+        }
+    }
+    for (const CK_MECHANISM_TYPE hashing :
+         {CKM_SHA1_RSA_PKCS_PSS, CKM_SHA256_RSA_PKCS_PSS, CKM_SHA384_RSA_PKCS_PSS, CKM_SHA512_RSA_PKCS_PSS}) {
+        EXPECT_FALSE(hasMech(with.slots[0].mechanisms, hashing));
+    }
+}
+
+// The model decides for itself, whatever a transport reported: a key on a card
+// that hashes the message, a key the agent cannot sign with, and an EC key
+// never sign RSA-PSS.
+TEST(ObjectModel, AKeyThatCannotSignACallersBlockNeverSignsRsaPss)
+{
+    auto hashing = namCard().readers[0].certs[0];
+    hashing.canSignPss = true; // a transport that did not apply the rule
+    const auto nam = ObjectModel::build(cardWith({hashing}));
+    EXPECT_TRUE(hasMech(nam.slots[0].mechanisms, CKM_SHA256_RSA_PKCS));
+    EXPECT_FALSE(hasMech(nam.slots[0].mechanisms, CKM_RSA_PKCS_PSS)) << "a hash-on-card slot has no RSA-PSS";
+    EXPECT_FALSE(privateKeyOf(nam.slots[0], hashing.certId)->signPss);
+
+    auto gated = gatedCard().readers[0].certs[0];
+    gated.canSignPss = true;
+    const auto g = ObjectModel::build(cardWith({gated}));
+    EXPECT_FALSE(hasMech(g.slots[0].mechanisms, CKM_RSA_PKCS_PSS));
+    EXPECT_FALSE(privateKeyOf(g.slots[0], gated.certId)->signPss);
+
+    auto ec = lkEntry();
+    ec.canSignPss = true;
+    const auto e = ObjectModel::build(cardWith({ec}));
+    EXPECT_FALSE(hasMech(e.slots[0].mechanisms, CKM_RSA_PKCS_PSS));
+    EXPECT_FALSE(privateKeyOf(e.slots[0], ec.certId)->signPss);
+}
+
+// The one policy every transport applies: RSA-PSS is for an RSA key the agent
+// reports the capability for, on a card where the agent signs a caller-built
+// block -- which a card that hashes the message is not.
+TEST(CertEntryFrom, RsaPssNeedsTheAgentsWordAnRsaKeyAndACardThatDoesNotHash)
+{
+    NeutralCert pss = rsaCert(0);
+    pss.canSignPss = true;
+    const auto none = certEntryFrom(pss, PreReadAuth::None);
+    ASSERT_TRUE(none);
+    EXPECT_TRUE(none->canSignPss);
+
+    const auto can = certEntryFrom(pss, PreReadAuth::Can);
+    ASSERT_TRUE(can);
+    EXPECT_TRUE(can->canSign) << "control: the key still signs, by hashing on the card";
+    EXPECT_TRUE(can->signsHashOnCard);
+    EXPECT_FALSE(can->canSignPss);
+
+    const auto mrz = certEntryFrom(pss, PreReadAuth::Mrz);
+    ASSERT_TRUE(mrz);
+    EXPECT_FALSE(mrz->canSignPss) << "a key the agent cannot sign with";
+
+    EXPECT_FALSE(certEntryFrom(rsaCert(0), PreReadAuth::None)->canSignPss) << "an RSA key alone is not the capability";
+
+    NeutralCert ec;
+    ec.certId = "ec";
+    ec.keyType = KeyType::Ec;
+    ec.keyBits = 384;
+    ec.signingCapable = true;
+    ec.canSignPss = true;
+    const auto ecEntry = certEntryFrom(ec, PreReadAuth::None);
+    ASSERT_TRUE(ecEntry);
+    EXPECT_FALSE(ecEntry->canSignPss) << "an EC key never signs RSA-PSS";
+}
+
+// The parameter sets the module accepts for CKM_RSA_PKCS_PSS are exactly the
+// three the agent runs: one hash for the digest and for MGF1, a salt as long
+// as the digest. Anything else names no mechanism -- it is never rounded to one.
+TEST(PssParameterSets, OnlyTheThreeTheAgentRunsNameAMechanism)
+{
+    using LibreSCRS::Agent::Mechanism;
+    const auto find = [](CK_MECHANISM_TYPE hash, CK_RSA_PKCS_MGF_TYPE mgf, CK_ULONG salt) {
+        return pssParameterSetFor(CK_RSA_PKCS_PSS_PARAMS{hash, mgf, salt});
+    };
+    ASSERT_NE(find(CKM_SHA256, CKG_MGF1_SHA256, 32), nullptr);
+    EXPECT_EQ(find(CKM_SHA256, CKG_MGF1_SHA256, 32)->mechanism, Mechanism::RsaPssSha256Sign);
+    ASSERT_NE(find(CKM_SHA384, CKG_MGF1_SHA384, 48), nullptr);
+    EXPECT_EQ(find(CKM_SHA384, CKG_MGF1_SHA384, 48)->mechanism, Mechanism::RsaPssSha384Sign);
+    ASSERT_NE(find(CKM_SHA512, CKG_MGF1_SHA512, 64), nullptr);
+    EXPECT_EQ(find(CKM_SHA512, CKG_MGF1_SHA512, 64)->mechanism, Mechanism::RsaPssSha512Sign);
+    for (const auto& set : kPssParameterSets) {
+        EXPECT_EQ(LibreSCRS::Agent::rsaPssDigestLength(set.mechanism), std::optional<std::size_t>{set.saltLength})
+            << "the salt is as long as the digest the agent takes";
+    }
+
+    EXPECT_EQ(find(CKM_SHA_1, CKG_MGF1_SHA1, 20), nullptr);
+    EXPECT_EQ(find(CKM_SHA224, CKG_MGF1_SHA224, 28), nullptr);
+    EXPECT_EQ(find(CKM_SHA256, CKG_MGF1_SHA384, 32), nullptr) << "MGF1 over another hash";
+    EXPECT_EQ(find(CKM_SHA384, CKG_MGF1_SHA256, 48), nullptr);
+    for (const CK_ULONG salt : {CK_ULONG{0}, CK_ULONG{20}, CK_ULONG{48}, CK_ULONG{222}}) {
+        EXPECT_EQ(find(CKM_SHA256, CKG_MGF1_SHA256, salt), nullptr) << salt;
+    }
 }

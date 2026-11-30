@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <fcntl.h>
 
@@ -553,6 +555,14 @@ TEST(SocketAgentClient, ARawSignatureCarriesTheMechanismToken)
     EXPECT_EQ(client.signRaw("r1", "lk", LibreSCRS::Agent::Mechanism::Sha256RsaPkcs1Sign, digest).status,
               P::Status::Ok);
     EXPECT_EQ(fake.lastSignMechanism(), "sha256-rsa-pkcs");
+    using LibreSCRS::Agent::Mechanism;
+    for (const auto& [mechanism, token] :
+         std::vector<std::pair<Mechanism, std::string>>{{Mechanism::RsaPssSha256Sign, "rsa-pss-sha256"},
+                                                        {Mechanism::RsaPssSha384Sign, "rsa-pss-sha384"},
+                                                        {Mechanism::RsaPssSha512Sign, "rsa-pss-sha512"}}) {
+        EXPECT_EQ(client.signRaw("r1", "lk", mechanism, digest).status, P::Status::Ok) << token;
+        EXPECT_EQ(fake.lastSignMechanism(), token);
+    }
     // A decryption mechanism shares its token with a signing one; it is still
     // not a signature, and nothing reaches the agent for it.
     const int signsBefore = fake.callCount(T::Call::PkSignRaw);

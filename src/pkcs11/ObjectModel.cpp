@@ -29,6 +29,7 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
         bool anyRsaSign = false;
         bool anyRsaDecrypt = false;
         bool anyRsaHashOnCard = false;
+        bool anyRsaPss = false;
         bool anyEcSign = false;
         bool anyDerive = false;
 
@@ -75,6 +76,10 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
             privObj.keyType = cert.keyType;
             privObj.keyBits = cert.keyBits;
             privObj.sign = signs;
+            // RSA-PSS needs a key that signs a caller-built block -- whatever a
+            // transport reported: never an EC key, never one that hashes on the card.
+            const bool signsPss = isRsa && signs && cert.canSignPss && !cert.signsHashOnCard;
+            privObj.signPss = signsPss;
             privObj.decrypt = isRsa && cert.canDecrypt; // decryption is RSA's alone
             privObj.derive = isEc && cert.canDerive;    // and key agreement EC's
             privObj.alwaysAuthenticate = cert.alwaysAuthenticate;
@@ -84,6 +89,7 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
                 anyRsaSign = anyRsaSign || signs;
                 anyRsaDecrypt = anyRsaDecrypt || cert.canDecrypt;
                 anyRsaHashOnCard = anyRsaHashOnCard || (signs && cert.signsHashOnCard);
+                anyRsaPss = anyRsaPss || signsPss;
             } else {
                 anyEcSign = anyEcSign || signs;
                 anyDerive = anyDerive || cert.canDerive;
@@ -91,8 +97,8 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
         }
 
         // Mechanism table is capability-advertised per card family. For RSA
-        // keys: at most one RSA mechanism per slot, never both, chosen by where
-        // the SHA-256 digest is computed. A token whose keys are all
+        // keys: CKM_RSA_PKCS or CKM_SHA256_RSA_PKCS, never both on one slot,
+        // chosen by where the SHA-256 digest is computed. A token whose keys are all
         // capability-gated (no canSign, no canDecrypt) advertises NOTHING.
         // The module is libcrypto-free in BOTH cases: it never hashes — it
         // forwards the caller's bytes verbatim and the CARD or the CALLER owns
@@ -118,6 +124,13 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
             // CKM_RSA_PKCS covers raw RSA PKCS#1 v1.5 sign AND/OR decrypt; the
             // per-key CKA_SIGN / CKA_DECRYPT flags decide which the caller may use.
             slot.mechanisms.push_back(CKM_RSA_PKCS);
+        }
+        // RSA-PSS over the caller's digest, for the keys the agent signs it
+        // with; it comes with CKM_RSA_PKCS, never in place of it. The combined
+        // CKM_SHAxxx_RSA_PKCS_PSS are not advertised for the reason given above:
+        // the module never hashes.
+        if (anyRsaPss) {
+            slot.mechanisms.push_back(CKM_RSA_PKCS_PSS);
         }
         // An EC key signs the caller's digest (CKM_ECDSA); the card never hashes for it.
         if (anyEcSign) {

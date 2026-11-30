@@ -254,7 +254,8 @@ TEST(ModuleAbi, SlotDescriptionIsTheReaderName)
     EXPECT_EQ(trimmedField(si[2].slotDescription, sizeof(si[2].slotDescription)), kReader2);
 }
 
-TEST(ModuleAbi, MechanismListHasRawRsaPkcsOnly_NoHashCombosNoPss)
+// A key the agent does not sign RSA-PSS with: raw CKM_RSA_PKCS and nothing else.
+TEST(ModuleAbi, MechanismListHasRawRsaPkcsOnly_NoHashCombos_NoPssWithoutTheCapability)
 {
     SocketFixture agent;
     LoadedModule m;
@@ -284,6 +285,43 @@ TEST(ModuleAbi, MechanismListHasRawRsaPkcsOnly_NoHashCombosNoPss)
     ASSERT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS, &info), CKR_OK);
     EXPECT_TRUE(info.flags & CKF_SIGN);
     EXPECT_TRUE(info.flags & CKF_DECRYPT);
+    EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS_PSS, &info), CKR_MECHANISM_INVALID);
+}
+
+// A key the agent signs RSA-PSS with adds CKM_RSA_PKCS_PSS -- over a digest the
+// caller computed -- next to CKM_RSA_PKCS. The module still hashes nothing, so
+// no hash-and-sign mechanism appears with it.
+TEST(ModuleAbi, MechanismListOffersRsaPssForAKeyThatSignsIt)
+{
+    SocketFixture agent(true, "None", [](FakeSocketAgent& f) { f.setSignsRsaPss(kCertId); });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SLOT_ID slot = firstPresentSlot(m.fn);
+
+    CK_MECHANISM_TYPE mechs[16];
+    CK_ULONG n = 16;
+    ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &n), CKR_OK);
+    const std::vector<CK_MECHANISM_TYPE> got(mechs, mechs + n);
+    EXPECT_EQ(got, (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_RSA_PKCS_PSS}));
+    CK_MECHANISM_INFO info{};
+    for (const CK_MECHANISM_TYPE hashing : {CKM_SHA256_RSA_PKCS, CKM_SHA1_RSA_PKCS_PSS, CKM_SHA256_RSA_PKCS_PSS,
+                                            CKM_SHA384_RSA_PKCS_PSS, CKM_SHA512_RSA_PKCS_PSS}) {
+        EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, hashing, &info), CKR_MECHANISM_INVALID) << hashing;
+    }
+}
+
+// CKM_RSA_PKCS_PSS signs and does nothing else: a loader that read CKF_DECRYPT
+// off it would offer decryption under a signature padding.
+TEST(ModuleAbi, RsaPssMechanismInfoIsSignOnly)
+{
+    SocketFixture agent(true, "None", [](FakeSocketAgent& f) { f.setSignsRsaPss(kCertId); });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_MECHANISM_INFO info{};
+    ASSERT_EQ(m.fn->C_GetMechanismInfo(firstPresentSlot(m.fn), CKM_RSA_PKCS_PSS, &info), CKR_OK);
+    EXPECT_EQ(info.ulMinKeySize, 2048u);
+    EXPECT_EQ(info.ulMaxKeySize, 4096u);
+    EXPECT_EQ(info.flags, CKF_HW | CKF_SIGN);
 }
 
 TEST(ModuleAbi, FindAttributesLoginSignDecryptFlow)
@@ -359,7 +397,7 @@ TEST(ModuleAbi, FindAttributesLoginSignDecryptFlow)
     EXPECT_EQ(m.fn->C_CloseSession(session), CKR_OK);
 }
 
-TEST(ModuleAbi, SignInitRejectsPss)
+TEST(ModuleAbi, SignInitRejectsRsaPssOnASlotThatDoesNotOfferIt)
 {
     SocketFixture agent;
     LoadedModule m;
@@ -1942,4 +1980,219 @@ TEST(ModuleAbi, DerivedKeysDoNotSurviveFinalize)
     CK_RV rv = CKR_OK;
     (void)attrBytes(rig.m.fn, again, key, CKA_VALUE_LEN, &rv);
     EXPECT_EQ(rv, CKR_OBJECT_HANDLE_INVALID);
+}
+
+// --- CKM_RSA_PKCS_PSS: a digest in, the agent's mechanism for its hash out ----
+
+namespace {
+
+constexpr const char* kPlainRsaCert = "cert-plain";
+constexpr const char* kSmallRsaCert = "cert-small";
+constexpr const char* kEcCertPss = "cert-ec";
+
+// The card of the default fixture, its key signing RSA-PSS, plus an RSA key
+// that does not, an RSA-1024 key that does, and an EC key.
+void seatRsaPssCard(FakeSocketAgent& f)
+{
+    f.setSignsRsaPss(kCertId);
+    f.addCert(kCard0, kPlainRsaCert, /*signingCapable=*/true, kDecryptableKeyUsage, "Plain Holder");
+    f.addCert(kCard0, kSmallRsaCert, /*signingCapable=*/true, kDecryptableKeyUsage, "Small Holder");
+    f.setKeyFacts(kSmallRsaCert, {'s', 'm', 'a', 'l', 'l'}, LibreSCRS::Agent::KeyType::Rsa, 1024, /*canDerive=*/false);
+    f.setSignsRsaPss(kSmallRsaCert);
+    f.addCert(kCard0, kEcCertPss, /*signingCapable=*/true, kDecryptableKeyUsage, "EC Holder");
+    seatEcKey(f, kEcCertPss);
+    // seatEcKey answers every signature with an ECDSA-shaped reply; an RSA one here.
+    f.setSignResponder([](const W::PkSignRaw&) { return std::vector<std::uint8_t>(256, 0x5A); });
+}
+
+// The private key whose CKA_ID is @p id (the double names a key after its certId unless told otherwise).
+CK_OBJECT_HANDLE findPrivateKeyById(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE session, std::vector<std::uint8_t> id)
+{
+    CK_OBJECT_CLASS cls = CKO_PRIVATE_KEY;
+    CK_ATTRIBUTE tmpl[] = {{CKA_CLASS, &cls, sizeof(cls)}, {CKA_ID, id.data(), static_cast<CK_ULONG>(id.size())}};
+    EXPECT_EQ(fn->C_FindObjectsInit(session, tmpl, 2), CKR_OK);
+    CK_OBJECT_HANDLE objs[2];
+    CK_ULONG n = 0;
+    EXPECT_EQ(fn->C_FindObjects(session, objs, 2, &n), CKR_OK);
+    EXPECT_EQ(fn->C_FindObjectsFinal(session), CKR_OK);
+    EXPECT_EQ(n, 1u);
+    return n > 0 ? objs[0] : CK_INVALID_HANDLE;
+}
+
+std::vector<std::uint8_t> idOf(const char* certId)
+{
+    const std::string s{certId};
+    return {s.begin(), s.end()};
+}
+
+struct PssTriple
+{
+    CK_RSA_PKCS_PSS_PARAMS params;
+    const char* token;
+};
+
+const PssTriple kPssTriples[] = {
+    {{CKM_SHA256, CKG_MGF1_SHA256, 32}, "rsa-pss-sha256"},
+    {{CKM_SHA384, CKG_MGF1_SHA384, 48}, "rsa-pss-sha384"},
+    {{CKM_SHA512, CKG_MGF1_SHA512, 64}, "rsa-pss-sha512"},
+};
+
+CK_MECHANISM pssMechanism(CK_RSA_PKCS_PSS_PARAMS& params)
+{
+    return CK_MECHANISM{CKM_RSA_PKCS_PSS, &params, sizeof(params)};
+}
+
+} // namespace
+
+// The parameters are judged first and exactly: missing, mis-sized, a hash the
+// agent has no mechanism for, MGF1 over another hash, or a salt that is not the
+// digest's length are a parameter error -- for any key, and never rounded to
+// the nearest thing the agent does sign.
+TEST(ModuleAbi, SignInitTakesOnlyTheThreeRsaPssParameterSets)
+{
+    SocketFixture agent(true, "None", seatRsaPssCard);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_OBJECT_HANDLE pssKey = findPrivateKeyById(m.fn, session, idOf(kCertId));
+    const CK_OBJECT_HANDLE ecKey = findKeyOfType(m.fn, session, CKO_PRIVATE_KEY, CKK_EC);
+    ASSERT_NE(pssKey, CK_INVALID_HANDLE);
+    ASSERT_NE(ecKey, CK_INVALID_HANDLE);
+
+    for (const CK_OBJECT_HANDLE key : {pssKey, ecKey}) {
+        CK_MECHANISM none{CKM_RSA_PKCS_PSS, nullptr, 0};
+        EXPECT_EQ(m.fn->C_SignInit(session, &none, key), CKR_MECHANISM_PARAM_INVALID);
+        CK_RSA_PKCS_PSS_PARAMS good{CKM_SHA256, CKG_MGF1_SHA256, 32};
+        CK_MECHANISM shortParams{CKM_RSA_PKCS_PSS, &good, sizeof(good) - 1};
+        EXPECT_EQ(m.fn->C_SignInit(session, &shortParams, key), CKR_MECHANISM_PARAM_INVALID);
+        CK_MECHANISM nullWithLength{CKM_RSA_PKCS_PSS, nullptr, sizeof(good)};
+        EXPECT_EQ(m.fn->C_SignInit(session, &nullWithLength, key), CKR_MECHANISM_PARAM_INVALID);
+        const CK_RSA_PKCS_PSS_PARAMS bad[] = {
+            {CKM_SHA_1, CKG_MGF1_SHA1, 20},    // a hash the agent has no mechanism for
+            {CKM_SHA256, CKG_MGF1_SHA384, 32}, // MGF1 over another hash
+            {CKM_SHA384, CKG_MGF1_SHA256, 48},  {CKM_SHA256, CKG_MGF1_SHA256, 0}, // no salt
+            {CKM_SHA256, CKG_MGF1_SHA256, 20},                                    // another hash's length
+            {CKM_SHA256, CKG_MGF1_SHA256, 222},                                   // the longest a 2048-bit key holds
+        };
+        for (CK_RSA_PKCS_PSS_PARAMS params : bad) {
+            CK_MECHANISM mech = pssMechanism(params);
+            EXPECT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_MECHANISM_PARAM_INVALID)
+                << params.hashAlg << "/" << params.mgf << "/" << params.sLen;
+        }
+    }
+    // The module hashes nothing: the hash-and-sign variant is no mechanism here.
+    CK_RSA_PKCS_PSS_PARAMS good{CKM_SHA256, CKG_MGF1_SHA256, 32};
+    CK_MECHANISM hashing{CKM_SHA256_RSA_PKCS_PSS, &good, sizeof(good)};
+    EXPECT_EQ(m.fn->C_SignInit(session, &hashing, pssKey), CKR_MECHANISM_INVALID);
+    EXPECT_EQ(agent.fake->callCount(Call::PkSignRaw), 0);
+}
+
+// With parameters the agent runs, the key decides -- from the model, with no
+// card and no agent: an EC key is the wrong type, an RSA key the agent does not
+// sign RSA-PSS with may not, and a modulus too short for the hash is out of range.
+TEST(ModuleAbi, SignInitRefusesRsaPssForAKeyThatCannotSignIt)
+{
+    SocketFixture agent(true, "None", seatRsaPssCard);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_OBJECT_HANDLE ecKey = findKeyOfType(m.fn, session, CKO_PRIVATE_KEY, CKK_EC);
+    const CK_OBJECT_HANDLE plainKey = findPrivateKeyById(m.fn, session, idOf(kPlainRsaCert));
+    const CK_OBJECT_HANDLE smallKey = findPrivateKeyById(m.fn, session, {'s', 'm', 'a', 'l', 'l'});
+    ASSERT_NE(ecKey, CK_INVALID_HANDLE);
+    ASSERT_NE(plainKey, CK_INVALID_HANDLE);
+    ASSERT_NE(smallKey, CK_INVALID_HANDLE);
+
+    for (PssTriple triple : kPssTriples) {
+        CK_MECHANISM mech = pssMechanism(triple.params);
+        EXPECT_EQ(m.fn->C_SignInit(session, &mech, ecKey), CKR_KEY_TYPE_INCONSISTENT) << triple.token;
+        EXPECT_EQ(m.fn->C_SignInit(session, &mech, plainKey), CKR_KEY_FUNCTION_NOT_PERMITTED) << triple.token;
+    }
+    // The plain key still signs PKCS#1 v1.5: it is the mechanism it lacks, not the right to sign.
+    CK_BBOOL canSign = CK_FALSE;
+    CK_ATTRIBUTE attr{CKA_SIGN, &canSign, sizeof(canSign)};
+    ASSERT_EQ(m.fn->C_GetAttributeValue(session, plainKey, &attr, 1), CKR_OK);
+    EXPECT_EQ(canSign, CK_TRUE);
+
+    // 1024 bits hold a SHA-256 or SHA-384 block (66 and 98 of 128 bytes), not a SHA-512 one (130).
+    CK_RSA_PKCS_PSS_PARAMS sha512{CKM_SHA512, CKG_MGF1_SHA512, 64};
+    CK_MECHANISM tooLong = pssMechanism(sha512);
+    EXPECT_EQ(m.fn->C_SignInit(session, &tooLong, smallKey), CKR_KEY_SIZE_RANGE);
+    CK_RSA_PKCS_PSS_PARAMS sha384{CKM_SHA384, CKG_MGF1_SHA384, 48};
+    CK_MECHANISM fits = pssMechanism(sha384);
+    EXPECT_EQ(m.fn->C_SignInit(session, &fits, smallKey), CKR_OK);
+    EXPECT_EQ(agent.fake->callCount(Call::PkSignRaw), 0);
+}
+
+// The digest goes to the agent unchanged, under the mechanism of ITS hash --
+// never as a PKCS#1 v1.5 block -- and only when it is exactly as long as that
+// hash; one-shot and multi-part alike.
+TEST(ModuleAbi, RsaPssSignsTheDigestUnderTheMechanismOfItsHash)
+{
+    SocketFixture agent(true, "None", seatRsaPssCard);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    ASSERT_EQ(m.fn->C_Login(session, CKU_USER, nullptr, 0), CKR_OK);
+    const CK_OBJECT_HANDLE key = findPrivateKeyById(m.fn, session, idOf(kCertId));
+    ASSERT_NE(key, CK_INVALID_HANDLE);
+
+    int sent = 0;
+    for (PssTriple triple : kPssTriples) {
+        const CK_ULONG hashLength = triple.params.sLen;
+        std::vector<CK_BYTE> digest(hashLength);
+        for (CK_ULONG i = 0; i < hashLength; ++i) {
+            digest[i] = static_cast<CK_BYTE>(i + 1);
+        }
+        CK_BYTE sig[512];
+
+        // One-shot. The length comes from the model: a size query costs no signature.
+        CK_MECHANISM mech = pssMechanism(triple.params);
+        ASSERT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_OK) << triple.token;
+        CK_ULONG len = 0;
+        ASSERT_EQ(m.fn->C_Sign(session, digest.data(), hashLength, nullptr, &len), CKR_OK);
+        EXPECT_EQ(len, 256u) << "the modulus, in bytes";
+        EXPECT_EQ(agent.fake->callCount(Call::PkSignRaw), sent);
+        len = sizeof(sig);
+        ASSERT_EQ(m.fn->C_Sign(session, digest.data(), hashLength, sig, &len), CKR_OK) << triple.token;
+        ++sent;
+        EXPECT_EQ(len, 256u);
+        EXPECT_EQ(agent.fake->lastSignMechanism(), triple.token);
+        EXPECT_EQ(agent.fake->lastSignInput(), digest) << "the digest, unchanged";
+
+        // Multi-part: the same request once the parts are whole.
+        ASSERT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_OK);
+        ASSERT_EQ(m.fn->C_SignUpdate(session, digest.data(), 10), CKR_OK);
+        ASSERT_EQ(m.fn->C_SignUpdate(session, digest.data() + 10, hashLength - 10), CKR_OK);
+        len = sizeof(sig);
+        ASSERT_EQ(m.fn->C_SignFinal(session, sig, &len), CKR_OK) << triple.token;
+        ++sent;
+        EXPECT_EQ(agent.fake->lastSignMechanism(), triple.token);
+        EXPECT_EQ(agent.fake->lastSignInput(), digest);
+
+        // Anything that is not the digest of this hash never reaches the agent.
+        for (const CK_ULONG bad : {CK_ULONG{20}, hashLength - 1, hashLength + 1}) {
+            std::vector<CK_BYTE> wrong(bad, 0x01);
+            ASSERT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_OK);
+            len = sizeof(sig);
+            EXPECT_EQ(m.fn->C_Sign(session, wrong.data(), bad, sig, &len), CKR_DATA_LEN_RANGE) << bad;
+            ASSERT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_OK) << "the refused operation is over";
+            ASSERT_EQ(m.fn->C_SignUpdate(session, wrong.data(), bad), CKR_OK);
+            len = sizeof(sig);
+            EXPECT_EQ(m.fn->C_SignFinal(session, sig, &len), CKR_DATA_LEN_RANGE) << bad;
+        }
+        EXPECT_EQ(agent.fake->callCount(Call::PkSignRaw), sent) << "a wrong length is refused without the agent";
+    }
+
+    // The same key still signs a caller-built PKCS#1 v1.5 block as itself.
+    CK_MECHANISM pkcs1{CKM_RSA_PKCS, nullptr, 0};
+    ASSERT_EQ(m.fn->C_SignInit(session, &pkcs1, key), CKR_OK);
+    std::vector<CK_BYTE> block(51, 0x30);
+    CK_BYTE sig[512];
+    CK_ULONG len = sizeof(sig);
+    ASSERT_EQ(m.fn->C_Sign(session, block.data(), block.size(), sig, &len), CKR_OK);
+    EXPECT_EQ(agent.fake->lastSignMechanism(), "rsa-pkcs");
 }

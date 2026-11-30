@@ -155,6 +155,34 @@ Notable user-visible changes per release. Format follows
   template asking for more bytes than the secret has is refused before the
   card is asked.
 
+- **RSA-PSS signatures.** The raw-signature request takes three more
+  mechanism tokens, `rsa-pss-sha256`, `rsa-pss-sha384` and `rsa-pss-sha512`
+  (socket `Pkcs11.SignRaw`, D-Bus `Pkcs11_1.SignRaw`): RSASSA-PSS over a
+  digest the caller computed with that hash, MGF1 over the same hash, a salt
+  as long as the digest. The input is the digest itself, exactly 32, 48 or 64
+  bytes. The agent refuses the request before any PIN prompt
+  (`InvalidRequest`) for a key that is not RSA, for a key it does not sign
+  RSA-PSS with, for an input of any other length and for a modulus too short
+  for the hash. Which keys it signs RSA-PSS with is reported per certificate:
+  the new required `cert-info` key `canSignPss` on the socket, and on D-Bus
+  the new method `Pkcs11_1.PssCertificates(reader) -> certIds`, answered from
+  the last completed read of the card (an empty list is a verdict;
+  `CommunicationError` means no read has completed yet and is not one). The
+  D-Bus certificate structure is unchanged. An RSA key on a card that hashes
+  the message itself (a card that asks for its CAN) does not sign RSA-PSS.
+
+- **The PKCS#11 module offers `CKM_RSA_PKCS_PSS`** on a token one of whose
+  RSA keys the agent signs RSA-PSS with, next to `CKM_RSA_PKCS`. The input is
+  a digest the caller computed, and the parameters must be exactly one of
+  `(CKM_SHA256, CKG_MGF1_SHA256, 32)`, `(CKM_SHA384, CKG_MGF1_SHA384, 48)`,
+  `(CKM_SHA512, CKG_MGF1_SHA512, 64)`; anything else is
+  `CKR_MECHANISM_PARAM_INVALID`, a digest of another length
+  `CKR_DATA_LEN_RANGE`, a key the agent does not sign RSA-PSS with
+  `CKR_KEY_FUNCTION_NOT_PERMITTED`, a modulus too short for the hash
+  `CKR_KEY_SIZE_RANGE` -- each decided without the card. The hash-and-sign
+  variants (`CKM_SHA256_RSA_PKCS_PSS` and the like) are not offered: the
+  module hashes nothing.
+
 - **One zeroization routine for the agent stack.** `LibreSCRS/Agent/SecureZero.h`
   provides `secureZero` (it replaces the wire library's own) and
   `SecureZeroOnExit`, which wipes a byte buffer on every way out of a scope.

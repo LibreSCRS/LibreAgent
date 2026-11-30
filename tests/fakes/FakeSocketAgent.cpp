@@ -118,6 +118,17 @@ void FakeSocketAgent::setAlwaysAuthenticate(const std::string& certId, bool on)
     }
 }
 
+void FakeSocketAgent::setSignsRsaPss(const std::string& certId, bool on)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.canSignPss = on;
+        }
+    }
+}
+
 void FakeSocketAgent::setKeyFacts(const std::string& certId, std::vector<std::uint8_t> keyId, KeyType type,
                                   std::uint32_t bits, bool canDerive)
 {
@@ -427,6 +438,7 @@ std::vector<W::CertInfo> FakeSocketAgent::buildCerts(const std::string& card) co
             ci.keyType = c.keyType;
             ci.keyBits = c.keyBits;
             ci.canDerive = c.canDerive;
+            ci.canSignPss = c.canSignPss;
             // The subject CN is the label the module shows, and it rides the
             // grouped `fields` dict rather than a field of its own -- the same
             // shape the bus surface uses, so the two clients read one place.

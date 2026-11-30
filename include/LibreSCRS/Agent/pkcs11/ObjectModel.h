@@ -11,7 +11,7 @@
 // and a non-extractable CKO_PRIVATE_KEY. The private key's CKA_SIGN /
 // CKA_DECRYPT / CKA_DERIVE and the token's mechanism set are derived ENTIRELY
 // from the agent-reported capabilities (canSign / canDecrypt / canDerive /
-// signsHashOnCard), never from the card type: a
+// signsHashOnCard / canSignPss), never from the card type: a
 // hash-on-card token (canSign + signsHashOnCard) advertises CKM_SHA256_RSA_PKCS
 // sign-only, a DigestInfo token advertises CKM_RSA_PKCS, and a card the agent
 // cannot drive (canSign == canDecrypt == false) advertises no mechanisms and a
@@ -19,14 +19,19 @@
 //
 // The key's family decides its attributes and mechanisms: RSA keys as
 // described, EC keys CKM_ECDSA (and CKM_ECDH1_DERIVE where the agent derives);
-// the hash-on-card choice applies to RSA keys only.
+// the hash-on-card choice applies to RSA keys only. A DigestInfo token one of
+// whose RSA keys the agent signs RSA-PSS with (canSignPss) advertises
+// CKM_RSA_PKCS_PSS next to CKM_RSA_PKCS: the caller's digest in, the padding
+// made for the card by the agent.
 
 #pragma once
 
 #include <LibreSCRS/Agent/KeyType.h>
+#include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include <LibreSCRS/Agent/pkcs11/pkcs11.h>
 #include <LibreSCRS/Agent/wire/PreReadAuth.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -53,6 +58,9 @@ struct CertEntry
     bool alwaysAuthenticate = false; ///< The card's per-operation PIN rule for this key
                                      ///< (PKCS#15 userConsent, PIV PIN-always).
     bool canDerive = false;          ///< Agent can drive ECDH with this key (EC keys only).
+    bool canSignPss = false;         ///< Agent signs RSA-PSS over a caller's digest with this key
+                                     ///< (RSA keys only, never one that hashes on the card):
+                                     ///< advertise CKM_RSA_PKCS_PSS.
     /// The key's family, from the agent; an Other key is never modelled.
     LibreSCRS::Agent::KeyType keyType = LibreSCRS::Agent::KeyType::Other;
     std::uint32_t keyBits = 0; ///< RSA modulus bits, or 256/384/521.
@@ -126,6 +134,7 @@ struct NeutralCert
     std::uint32_t keyBits = 0;
     bool signingCapable = false;    ///< Paired on-card key + signing-suitable keyUsage.
     bool canDerive = false;         ///< The agent derives with the key (meaningful for EC only).
+    bool canSignPss = false;        ///< The agent signs RSA-PSS with the key (meaningful for RSA only).
     std::uint32_t keyUsageBits = 0; ///< RFC 5280 KeyUsage, bit n = ordinal n.
     bool alwaysAuthenticate = false;
     std::string subjectCn; ///< Empty when the subject carries no CN.
@@ -148,6 +157,9 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
 /// - A card that asks for its CAN hashes on the card: its RSA key signs the
 ///   message, not a caller-built DigestInfo.
 /// - Derivation: an EC key the agent derives with.
+/// - RSA-PSS: an RSA key the agent reports the capability for, that signs here
+///   and whose card does not hash the message itself -- the agent pads a block
+///   only for a card that signs a caller-built one.
 /// - The label is the subject CN, the certificate id when there is none.
 [[nodiscard]] inline std::optional<CertEntry> certEntryFrom(const NeutralCert& cert,
                                                             LibreSCRS::Agent::Wire::PreReadAuth preAuth)
@@ -175,8 +187,44 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
     entry.canDecrypt = isRsa && canDriveDecrypt && keyUsagePermitsDecrypt;
     entry.canDerive = derives;
     entry.signsHashOnCard = isRsa && preAuth == PreReadAuth::Can;
+    // canSign also holds for a card that hashes the message itself, which
+    // signs no caller-built block: without the last term such a key would
+    // offer RSA-PSS on the agent's word alone.
+    entry.canSignPss = isRsa && cert.canSignPss && entry.canSign && !entry.signsHashOnCard;
     entry.alwaysAuthenticate = cert.alwaysAuthenticate;
     return entry;
+}
+
+/// @brief One CK_RSA_PKCS_PSS_PARAMS combination the module accepts for
+///        CKM_RSA_PKCS_PSS, and the agent mechanism that runs it.
+struct PssParameterSet
+{
+    CK_MECHANISM_TYPE hashAlg;             ///< The hash the caller's digest was made with.
+    CK_RSA_PKCS_MGF_TYPE mgf;              ///< MGF1 over that same hash.
+    CK_ULONG saltLength;                   ///< The digest's length, in bytes; also the input's.
+    LibreSCRS::Agent::Mechanism mechanism; ///< What the agent is asked to run.
+};
+
+/// @brief The only parameter sets the agent has a mechanism for: one hash for
+///        the digest and for MGF1, a salt as long as the digest.
+inline constexpr std::array<PssParameterSet, 3> kPssParameterSets{{
+    {CKM_SHA256, CKG_MGF1_SHA256, 32, LibreSCRS::Agent::Mechanism::RsaPssSha256Sign},
+    {CKM_SHA384, CKG_MGF1_SHA384, 48, LibreSCRS::Agent::Mechanism::RsaPssSha384Sign},
+    {CKM_SHA512, CKG_MGF1_SHA512, 64, LibreSCRS::Agent::Mechanism::RsaPssSha512Sign},
+}};
+
+/// @brief The parameter set @p params names exactly; nullptr for any other
+///        combination. Nothing is matched approximately: a different hash,
+///        MGF1 over another hash or another salt length would sign something
+///        the caller did not ask for.
+[[nodiscard]] constexpr const PssParameterSet* pssParameterSetFor(const CK_RSA_PKCS_PSS_PARAMS& params) noexcept
+{
+    for (const auto& set : kPssParameterSets) {
+        if (set.hashAlg == params.hashAlg && set.mgf == params.mgf && set.saltLength == params.sLen) {
+            return &set;
+        }
+    }
+    return nullptr;
 }
 
 /// @brief Maximum length of CK_TOKEN_INFO.serialNumber, in bytes.
@@ -221,6 +269,7 @@ struct Object
     std::uint32_t keyBits = 0;       ///< Key objects: RSA modulus bits, or 256/384/521.
     bool derive = false;             ///< CKA_DERIVE (private key).
     bool sign = false;               ///< CKA_SIGN (private key).
+    bool signPss = false;            ///< The key signs CKM_RSA_PKCS_PSS (private RSA key).
     bool decrypt = false;            ///< CKA_DECRYPT (private key).
     bool alwaysAuthenticate = false; ///< CKA_ALWAYS_AUTHENTICATE (private key): the card's rule.
 };
