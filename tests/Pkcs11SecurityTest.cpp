@@ -152,6 +152,7 @@ struct Harness
                 return decryptResult;
             }),
             .resolveCardKey = [this](const std::string&) { return cardKey; },
+            .cachedCertificates = [](const std::string&) { return std::nullopt; },
             .now = [this]() { return clockNow; },
         }};
     }

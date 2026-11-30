@@ -326,6 +326,9 @@ TEST(MessagesRoundTrip, PkSignRawCarriesItsMechanism)
 {
     expectStable({30, PkSignRaw{"reader/0", "certid", "ecdsa", std::vector<std::uint8_t>(48, 0xAB)}});
     expectStable({31, PkSignRaw{"reader/0", "certid", "sha256-rsa-pkcs", {0x01}}});
+    expectStable({32, PkSignRaw{"reader/0", "certid", "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)}});
+    expectStable({33, PkSignRaw{"reader/0", "certid", "rsa-pss-sha384", std::vector<std::uint8_t>(48, 0xAB)}});
+    expectStable({34, PkSignRaw{"reader/0", "certid", "rsa-pss-sha512", std::vector<std::uint8_t>(64, 0xAB)}});
 }
 
 // mech is required: a tolerant decoder skips keys it does not know, so a
@@ -539,6 +542,30 @@ CertInfo makeSampleCertInfo()
     return ci;
 }
 
+// The agent's cert-info carries whether it signs RSA-PSS with the key, as a
+// boolean under its own key, in both states.
+TEST(MessagesRoundTrip, CertInfoEncodesTheRsaPssCapability)
+{
+    for (const bool signsPss : {true, false}) {
+        CertListReply certList;
+        CertInfo ci = makeSampleCertInfo();
+        ci.canSignPss = signsPss;
+        certList.certs.push_back(ci);
+        const auto top = makeReply(4, certList);
+        const CborValue* list = top.find("certs");
+        ASSERT_NE(list, nullptr);
+        const auto* certs = list->asArray();
+        ASSERT_NE(certs, nullptr);
+        ASSERT_EQ(certs->size(), 1u);
+        const auto* cert = certs->front().asMap();
+        ASSERT_NE(cert, nullptr);
+        const auto it = cert->find("canSignPss");
+        ASSERT_NE(it, cert->end()) << "the key is always sent";
+        ASSERT_TRUE(it->second.asBool().has_value()) << "a boolean, nothing else";
+        EXPECT_EQ(*it->second.asBool(), signsPss);
+    }
+}
+
 void writeFixture(const std::filesystem::path& dir, std::string_view name, const CborValue& v)
 {
     const auto bytes = v.encode();
@@ -606,8 +633,9 @@ int dumpFixtures(const std::filesystem::path& dir)
     writeFixture(dir, "PublicKeyEc",
                  makeReply(15, PublicKeyReply{EcPublicKey{"P-256", std::vector<std::uint8_t>(32, 0x11),
                                                           std::vector<std::uint8_t>(32, 0x22)}}));
-    writeFixture(dir, "PkSignRaw",
-                 toCbor(RequestEnvelope{1, PkSignRaw{"r", "c", "ecdsa", std::vector<std::uint8_t>(32, 0xAB)}}));
+    writeFixture(
+        dir, "PkSignRaw",
+        toCbor(RequestEnvelope{1, PkSignRaw{"r", "c", "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)}}));
     writeFixture(dir, "PkDecrypt", toCbor(RequestEnvelope{1, PkDecrypt{"r", "c", "rsa-pkcs", {0x01, 0x02}}}));
     writeFixture(dir, "DerivedSecret", makeReply(16, DerivedSecretReply{std::vector<std::uint8_t>(32, 0x5A)}));
     {

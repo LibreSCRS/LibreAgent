@@ -442,6 +442,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
         .signRaw = seam,
         .decrypt = seam,
         .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{kWedgeCard}; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = {},
     });
 
@@ -644,6 +645,7 @@ void driveLoginWedge(bool cancelBeforeRelease, Latch& latch, std::atomic<bool>& 
                       std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                       std::function<void(Pkcs11Broker::CryptoResult)>) {},
         .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{kWedgeCard}; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = {},
     });
 
@@ -774,6 +776,7 @@ TEST(PrompterKeepAliveDrain, CompletionWedgeSkipsBrokerDerefOnShutdownCancel)
                       std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                       std::function<void(Pkcs11Broker::CryptoResult)>) {},
         .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{kWedgeCard}; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .shutdown = shutdownSource.token(),
         .now = {},
     });

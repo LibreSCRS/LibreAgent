@@ -7,6 +7,7 @@
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h>
 #include <LibreSCRS/Agent/operations/RateLimiter.h>
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
+#include <LibreSCRS/Agent/value/CertSnapshot.h>
 #include <LibreSCRS/CancelToken.h>
 #include <chrono>
 #include <cstdint>
@@ -194,6 +195,9 @@ public:
     // component). nullopt when no card is present.
     using ResolveCardKeySeam = std::function<std::optional<ObjectId>(const std::string& reader)>;
 
+    // The certificates the last completed read left for the card in this reader; nullopt when no read has.
+    using CachedCertificatesSeam = std::function<std::optional<std::vector<CertSnapshot>>(const std::string& reader)>;
+
     using NowSeam = std::function<std::chrono::steady_clock::time_point()>;
 
     struct Deps
@@ -213,6 +217,9 @@ public:
         CryptoSeam decrypt;
         CryptoSeam derive; // ECDH, CKD_NULL: bytes are the peer's point
         ResolveCardKeySeam resolveCardKey;
+        // A bare lookup with no policy of its own: which certificates count,
+        // and what a missing entry means, is decided in pssCertificates().
+        CachedCertificatesSeam cachedCertificates;
         // Agent-wide shutdown-cancel token. The runCrypto completion wrapper
         // value-captures a copy so it can re-check cancellation immediately
         // before its AuthFailed lease revoke — the wrapper's only raw broker
@@ -262,6 +269,21 @@ public:
     // PKCS#11 module asks this every second for its loader. Synchronous, no
     // card I/O; false for a reader with no card.
     [[nodiscard]] bool loginActive(const std::string& reader, const Caller& caller);
+
+    /// @brief The certIds of the card in @p reader whose key the agent signs
+    ///        `rsa-pss-sha256/384/512` with.
+    ///
+    /// Synchronous, like loginActive(): answered from what the last completed
+    /// read of the card left in the agent's cache, never by reading the card.
+    /// Public data -- no lease, no authorization, no PIN prompt; audited at info.
+    ///
+    /// @return The certIds, in the card's order; empty when the card was read
+    ///         and has no such key. CryptoOutcome::UnknownCard when the reader
+    ///         has no card; CryptoOutcome::CardError when no read of the card
+    ///         has completed yet -- the caller does not know and asks again,
+    ///         never taking it for "no such key".
+    [[nodiscard]] std::expected<std::vector<std::string>, CryptoOutcome> pssCertificates(const std::string& reader,
+                                                                                         const Caller& caller);
 
     // Lease invalidation hooks, called by the agent's card-removal /
     // client-disconnect observers. Thread-safe via LeaseManager's own mutex.

@@ -65,6 +65,11 @@ struct CertSnapshot
     // The card's plugin runs ECDH with this key (LM CertificateData::canDerive)
     // and the key is EC.
     bool canDerive{false};
+    /// @brief The agent signs RSA-PSS (`rsa-pss-sha256/384/512`) with this
+    ///        key: the card's plugin pads the block for it (LM
+    ///        CertificateData::canSignPss) and the key is RSA. False for
+    ///        every other key, whatever a plugin reported.
+    bool canSignPss{false};
     // Closed-vocabulary tokens mirroring trustStatus (see the CertTrustStatus
     // comment above for the pairing): "trusted", "untrusted-root",
     // "broken-chain", "invalid", "expired", "revoked", "offline-unverified".

@@ -447,6 +447,7 @@ std::optional<CertInfo> decodeCertInfo(const Map& m)
     ci.keyType = keyTypeFromToken(r.text("keyType")); // an unknown token reads as Other
     ci.keyBits = r.u32("keyBits");
     ci.canDerive = r.boolean("canDerive");
+    ci.canSignPss = r.boolean("canSignPss");
     if (!r.ok()) {
         return std::nullopt;
     }

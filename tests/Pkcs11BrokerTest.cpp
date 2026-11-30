@@ -11,6 +11,7 @@
 #include <LibreSCRS/Agent/backend/Authorizer.h>
 #include "Pkcs11BrokerTestSupport.h"
 #include <LibreSCRS/Agent/AgentCore.h>
+#include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/pkcs11/Pkcs11Broker.h>
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
 #include "fakes/FakeAuthorizer.h"
@@ -40,6 +41,8 @@ constexpr const char* kReader = "/org/librescrs/Agent/reader/0";
 constexpr const char* kCertId = "abc123";
 const std::vector<std::uint8_t> kDer{0xde, 0xad, 0xbe, 0xef};
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03};
+// The key the read cache files the card's certificates under.
+constexpr const char* kCacheKey = "card-A";
 
 Pkcs11Broker::Caller appCaller()
 {
@@ -119,6 +122,11 @@ struct Harness
     // test can assert it reaches the PIN-as-consent prompt (never blank).
     std::string capturedSignRequester;
     std::string capturedDecryptRequester;
+    // The certificates of the card in the reader, as a completed read leaves
+    // them: the real cache, looked up as the agent looks it up.
+    CardReadCache readCache;
+    int cachedLookups{0};
+
     // Wired into Deps::shutdown (defaults to never-cancellable); a test binds a
     // CancelSource token to drive the completion-wrapper re-check.
     LibreSCRS::CancelToken shutdown{};
@@ -161,6 +169,11 @@ struct Harness
                                         return deriveResult;
                                     }),
             .resolveCardKey = [this](const std::string&) { return cardKey; },
+            .cachedCertificates =
+                [this](const std::string&) {
+                    ++cachedLookups;
+                    return readCache.getCertificates(kCacheKey);
+                },
             .shutdown = shutdown,
             .now = [this]() { return clockNow; },
         }};
@@ -202,6 +215,83 @@ TEST(Pkcs11Broker, CertDerThrowsUnknownCardWhenNoCard)
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UnknownCard);
     }
+}
+
+// --- PssCertificates: which keys sign RSA-PSS, from the last completed read ---
+
+namespace {
+
+CertSnapshot cachedCert(std::string certId, bool canSignPss)
+{
+    CertSnapshot c;
+    c.certId = std::move(certId);
+    c.signingCapable = true;
+    c.keyType = KeyType::Rsa;
+    c.keyBits = 2048;
+    c.canSignPss = canSignPss;
+    return c;
+}
+
+} // namespace
+
+// The answer is exactly the certificates whose key signs RSA-PSS. Public data:
+// no login, no lease, no PIN prompt, no card.
+TEST(Pkcs11Broker, PssCertificatesNamesExactlyTheKeysThatSignRsaPss)
+{
+    Harness h;
+    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true), cachedCert("pkcs1-only", false)});
+    auto obj = h.make();
+    const auto ids = obj.pssCertificates(kReader, appCaller());
+    ASSERT_TRUE(ids.has_value());
+    EXPECT_EQ(*ids, std::vector<std::string>{"signs-pss"});
+    EXPECT_EQ(h.loginCalls + h.signCalls + h.decryptCalls, 0);
+    EXPECT_FALSE(h.lease->isActive(Pkcs11::LeaseKey{.caller = CallerToken{":1.42"}, .card = *h.cardKey}, h.clockNow))
+        << "asking grants nothing";
+}
+
+// A card that was read and has no such key is a verdict: an empty answer, not
+// an error.
+TEST(Pkcs11Broker, PssCertificatesOfACardWithNoSuchKeyIsAnEmptyAnswer)
+{
+    Harness h;
+    h.readCache.putCertificates(kCacheKey, {cachedCert("pkcs1-only", false)});
+    auto obj = h.make();
+    auto ids = obj.pssCertificates(kReader, appCaller());
+    ASSERT_TRUE(ids.has_value());
+    EXPECT_TRUE(ids->empty());
+
+    h.readCache.putCertificates(kCacheKey, {});
+    ids = obj.pssCertificates(kReader, appCaller());
+    ASSERT_TRUE(ids.has_value()) << "a read that found no certificate is a completed read";
+    EXPECT_TRUE(ids->empty());
+}
+
+// With no completed read the agent does not know, and says so: an error the
+// caller asks again after, never an empty answer it would take for a verdict
+// and never the answer for a certificate that does not exist.
+TEST(Pkcs11Broker, PssCertificatesWithoutACompletedReadIsACardError)
+{
+    Harness h;
+    auto obj = h.make();
+    const auto ids = obj.pssCertificates(kReader, appCaller());
+    ASSERT_FALSE(ids.has_value()) << "no read yet is not 'no such key'";
+    EXPECT_EQ(ids.error(), Pkcs11Broker::CryptoOutcome::CardError);
+    EXPECT_NE(ids.error(), Pkcs11Broker::CryptoOutcome::KeyNotFound);
+    EXPECT_EQ(h.cachedLookups, 1);
+}
+
+// A reader with no card is UnknownCard, as for CertDer, and the cache is not
+// even asked.
+TEST(Pkcs11Broker, PssCertificatesWithNoCardIsUnknownCardAndNeverAsksTheCache)
+{
+    Harness h;
+    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true)});
+    h.cardKey = std::nullopt;
+    auto obj = h.make();
+    const auto ids = obj.pssCertificates(kReader, appCaller());
+    ASSERT_FALSE(ids.has_value());
+    EXPECT_EQ(ids.error(), Pkcs11Broker::CryptoOutcome::UnknownCard);
+    EXPECT_EQ(h.cachedLookups, 0);
 }
 
 // PublicKey is public data (no consent/lease) returning, for an RSA key, the
@@ -305,6 +395,7 @@ TEST(Pkcs11Broker, LoginRejectedWhenAuthorizerDenies)
         .decrypt = cryptoSeam([&](const std::string&, const std::string&, std::span<const std::uint8_t>,
                                   const std::string&, const Pkcs11Broker::LeasePinState&) { return h.decryptResult; }),
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; },
     }};
     try {
@@ -350,6 +441,7 @@ TEST(Pkcs11Broker, LoginDoesNotWaitForTheAuthority)
         .decrypt = cryptoSeam([&](const std::string&, const std::string&, std::span<const std::uint8_t>,
                                   const std::string&, const Pkcs11Broker::LeasePinState&) { return h.decryptResult; }),
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; },
     }};
 
@@ -688,6 +780,7 @@ TEST(Pkcs11Broker, ForwardsRsaPkcs1MechanismToSeam)
                 done(h.decryptResult);
             },
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; }}};
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
@@ -745,6 +838,7 @@ TEST(Pkcs11Broker, SignRawAcceptsEcdsaMechanismEndToEnd)
                        std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                        std::function<void(Pkcs11Broker::CryptoResult)> done) { done(h.decryptResult); },
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; }}};
     static_cast<void>(callLogin(obj, kReader, appCaller()));
 
@@ -789,6 +883,7 @@ TEST(Pkcs11Broker, SignRawForwardsEachRsaPssMechanismAsItself)
                        std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                        std::function<void(Pkcs11Broker::CryptoResult)> done) { done(h.decryptResult); },
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
+        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; }}};
     const std::vector<Mechanism> pss{Mechanism::RsaPssSha256Sign, Mechanism::RsaPssSha384Sign,
                                      Mechanism::RsaPssSha512Sign};

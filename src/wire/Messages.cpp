@@ -305,6 +305,7 @@ CborValue encodeCertInfo(const CertInfo& ci)
     m.emplace("keyType", CborValue(std::string{keyTypeToken(ci.keyType)}));
     m.emplace("keyBits", CborValue::uint(ci.keyBits));
     m.emplace("canDerive", CborValue(ci.canDerive));
+    m.emplace("canSignPss", CborValue(ci.canSignPss));
     return CborValue(std::move(m));
 }
 

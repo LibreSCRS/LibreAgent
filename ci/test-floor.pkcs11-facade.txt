@@ -4,7 +4,7 @@
 CborRelocationTest 3
 CborRoundTripTest 14
 CddlVocabularyTest 17
-ClientCodecTest 92
+ClientCodecTest 94
 DerivedKeysTest 17
 EcEncodingTest 7
 EcInteropTest 2
@@ -14,7 +14,7 @@ FeatureTokensGuardTest 3
 FrameReassemblerTest 8
 FramingTest 11
 LoadModuleTest 4
-MessagesRoundTripTest 25
+MessagesRoundTripTest 26
 ModuleAbiTest 66
 ObjectModelTest 27
 PropertyChangedVocabGuardTest 2

@@ -610,3 +610,22 @@ TEST(LmCertReaderKat, DeriveNeedsThePluginsWordAndAnEcKey)
     cd.derBytes = makeSelfSignedV3Der("Rsa", "critical,keyAgreement");
     EXPECT_FALSE(certSnapshotFromDer(cd).canDerive) << "an RSA key never derives";
 }
+
+// A key signs RSA-PSS only when the card's plugin says it can AND the key is
+// RSA: the capability is the plugin's word, the family the certificate's.
+TEST(LmCertReaderKat, RsaPssNeedsThePluginsWordAndAnRsaKey)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    LibreSCRS::Plugin::CertificateData cd;
+    cd.derBytes = makeSelfSignedV3Der("Rsa", "critical,digitalSignature");
+    cd.keyFID = std::uint16_t{0x9A};
+    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an RSA key alone is not the capability";
+    cd.canSignPss = true;
+    EXPECT_TRUE(certSnapshotFromDer(cd).canSignPss);
+    cd.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec", "critical,digitalSignature");
+    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an EC key never signs RSA-PSS";
+    cd.derBytes = T::selfSignedCert(T::namedKey("RSA-PSS").get(), "Other", "critical,digitalSignature");
+    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an RSASSA-PSS key is not an RSA key on this surface";
+    cd.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00};
+    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an unreadable certificate has no capability";
+}

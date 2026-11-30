@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 using namespace LibreSCRS::Agent;
 namespace fs = std::filesystem;
@@ -101,5 +102,55 @@ TEST(AgentCoreWiring, AccessorsReturnLiveMembersAndBorrowedCollaborators)
     // the sanitizer here rather than assert.
     EXPECT_EQ(prompter.use_count(), 1);
 
+    fs::remove_all(dir);
+}
+
+// The broker's view of a card's certificates is the aggregate's own read cache,
+// under the key the reader's card is cached by: what a completed read left
+// there is what PssCertificates answers from.
+TEST(AgentCoreWiring, TheBrokerReadsTheAggregatesOwnCertificateCache)
+{
+    const auto dir = uniqueDir();
+    NeutralResolver resolver;
+    FakeAuthorizer authorizer;
+    auto prompter = std::make_shared<Operations::FakePrompter>();
+    {
+        AgentCore core{resolver,
+                       authorizer,
+                       prompter,
+                       dir / "agent.conf",
+                       dir / "cache",
+                       [](const std::string& reader) -> std::optional<ReaderCard> {
+                           if (reader != "reader-A") {
+                               return std::nullopt;
+                           }
+                           return ReaderCard{.readerId = ObjectId{3}, .readerName = "Reader A", .cardKey = "card-K"};
+                       },
+                       [](const std::string& reader) -> std::optional<ObjectId> {
+                           return reader == "reader-A" ? std::optional<ObjectId>{ObjectId{7}} : std::nullopt;
+                       }};
+        const Pkcs11Broker::Caller caller{.busName = CallerToken{":1.5"}, .label = "test"};
+
+        const auto before = core.pkcs11().pssCertificates("reader-A", caller);
+        ASSERT_FALSE(before.has_value()) << "nothing was read yet";
+        EXPECT_EQ(before.error(), Pkcs11Broker::CryptoOutcome::CardError);
+
+        CertSnapshot signsPss;
+        signsPss.certId = "signs-pss";
+        signsPss.canSignPss = true;
+        CertSnapshot other;
+        other.certId = "pkcs1-only";
+        core.cardReadCache().putCertificates("card-K", {signsPss, other});
+        // Another card's entry is not this reader's answer.
+        core.cardReadCache().putCertificates("card-other", {other});
+
+        const auto ids = core.pkcs11().pssCertificates("reader-A", caller);
+        ASSERT_TRUE(ids.has_value());
+        EXPECT_EQ(*ids, std::vector<std::string>{"signs-pss"});
+
+        const auto unknown = core.pkcs11().pssCertificates("reader-B", caller);
+        ASSERT_FALSE(unknown.has_value());
+        EXPECT_EQ(unknown.error(), Pkcs11Broker::CryptoOutcome::UnknownCard);
+    }
     fs::remove_all(dir);
 }

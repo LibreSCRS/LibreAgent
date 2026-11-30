@@ -118,6 +118,23 @@
       <arg name="active" type="b" direction="out"/>
     </method>
 
+    <!-- The certIds of the card in 'reader' whose key the agent signs
+         "rsa-pss-sha256", "rsa-pss-sha384" and "rsa-pss-sha512" with (SignRaw):
+         a subset of what Operation.Certificates1 lists for that card, whose
+         structure is unchanged. Answered at once from the agent's record of
+         the last completed read of the card; the card is never read for it.
+         Public data: no lease, no authorization, no PIN prompt.
+         An empty list is a verdict: the card was read and has no such key.
+         Error.UnknownCard: the reader has no card. Error.CommunicationError:
+         no read of this card has completed yet (or its record was dropped by
+         a PIN change or a key activation) - not a verdict; read the
+         certificates and ask again. An agent older than this method answers
+         org.freedesktop.DBus.Error.UnknownMethod: it signs RSA-PSS with no key. -->
+    <method name="PssCertificates">
+      <arg name="reader"  type="o"  direction="in"/>
+      <arg name="certIds" type="as" direction="out"/>
+    </method>
+
     <!-- Raw sign with the key, by the mechanism the caller names. mech:
          "rsa-pkcs" (a complete PKCS#1 v1.5 block the caller built, CKM_RSA_PKCS),
          "sha256-rsa-pkcs" (the raw message, hashed on the card,

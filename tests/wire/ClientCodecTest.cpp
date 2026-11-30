@@ -170,6 +170,9 @@ TEST(ClientCodec, EncodeRequestEveryTypeRoundTripsThroughServerParse)
     expectRequestRoundTrip(29, PkLoginState{"reader/0"});
     expectRequestRoundTrip(17, PkPublicKey{"reader/0", "certid"});
     expectRequestRoundTrip(18, PkSignRaw{"reader/0", "certid", "rsa-pkcs", {0xDE, 0xAD}});
+    expectRequestRoundTrip(32, PkSignRaw{"reader/0", "certid", "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)});
+    expectRequestRoundTrip(33, PkSignRaw{"reader/0", "certid", "rsa-pss-sha384", std::vector<std::uint8_t>(48, 0xAB)});
+    expectRequestRoundTrip(34, PkSignRaw{"reader/0", "certid", "rsa-pss-sha512", std::vector<std::uint8_t>(64, 0xAB)});
     expectRequestRoundTrip(19, PkDecrypt{"reader/0", "certid", "rsa-pkcs", {0xBE, 0xEF}});
     expectRequestRoundTrip(28, PkDerive{"reader/0", "certid", std::vector<std::uint8_t>(97, 0x04)});
     expectRequestRoundTrip(
@@ -267,6 +270,7 @@ CborValue::Map fullCertInfoMap()
     cert.emplace("keyType", CborValue("EC"));
     cert.emplace("keyBits", CborValue::uint(384));
     cert.emplace("canDerive", CborValue(true));
+    cert.emplace("canSignPss", CborValue(false));
     return cert;
 }
 
@@ -314,6 +318,46 @@ TEST(ClientCodec, CertInfoCarriesTheKeyFacts)
     rsa.certId = "piv";
     certList.certs = {ec, rsa};
     expectReplyRoundTrip(4, certList, [](std::uint64_t r, const CertListReply& a) { return makeReply(r, a); });
+}
+
+// Whether the agent signs RSA-PSS with the key survives the client decode in
+// both states: a decoder that defaulted the key would re-encode a key that
+// signs RSA-PSS as one that does not.
+TEST(ClientCodec, CertInfoCarriesTheRsaPssCapability)
+{
+    CertListReply certList;
+    CertInfo signsPss = makeSampleCertInfo();
+    signsPss.certId = "piv";
+    signsPss.canSignPss = true;
+    CertInfo plain = makeSampleCertInfo();
+    plain.certId = "plain";
+    plain.canSignPss = false;
+    certList.certs = {signsPss, plain};
+    expectReplyRoundTrip(4, certList, [](std::uint64_t r, const CertListReply& a) { return makeReply(r, a); });
+
+    auto map = fullCertInfoMap();
+    map.insert_or_assign("keyType", CborValue("RSA"));
+    map.insert_or_assign("canSignPss", CborValue(true));
+    const auto decoded = decodeOneCert(std::move(map));
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_TRUE(decoded->canSignPss);
+    const auto without = decodeOneCert(fullCertInfoMap());
+    ASSERT_TRUE(without.has_value());
+    EXPECT_FALSE(without->canSignPss);
+}
+
+// The capability is required, like every cert-info key: an entry without it is
+// malformed. A decoder that read "absent" as "does not sign RSA-PSS" would hide
+// that the agent on the other end is older than this client.
+TEST(ClientCodec, CertInfoWithoutTheRsaPssCapabilityIsRejected)
+{
+    ASSERT_TRUE(decodeOneCert(fullCertInfoMap()).has_value()) << "control: the complete map decodes";
+    auto cert = fullCertInfoMap();
+    cert.erase("canSignPss");
+    EXPECT_FALSE(decodeOneCert(std::move(cert)).has_value());
+    auto wrongType = fullCertInfoMap();
+    wrongType.insert_or_assign("canSignPss", CborValue::uint(1));
+    EXPECT_FALSE(decodeOneCert(std::move(wrongType)).has_value()) << "a number is not the capability";
 }
 
 // Every key fact is required, and keyId is never empty: an entry without one is

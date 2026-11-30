@@ -3,7 +3,7 @@
 # line in the change that adds tests; lowering one needs a reason.
 AddressedCancelTest 5
 AgentCoreQuiesceTest 9
-AgentCoreWiringTest 1
+AgentCoreWiringTest 2
 AgentShutdownUnderLoadTest 1
 AttemptContextTest 9
 AuthorizerTest 3
@@ -22,7 +22,7 @@ CborRoundTripTest 14
 CddlVocabularyTest 17
 CertDerExportTest 1
 CertReadFlowTest 25
-ClientCodecTest 92
+ClientCodecTest 94
 ClientQtAgentActivationTest 11
 ClientQtAgentCardTest 52
 ClientQtAgentDiscoveryTest 17
@@ -79,13 +79,13 @@ IdentityReadFlowTest 49
 IdentityTest 3
 KeyActivationFlowTest 10
 LeaseManagerTest 18
-LmCertReaderKatTest 20
+LmCertReaderKatTest 21
 LmRawCryptoTest 46
 LmSeamsCompileTest 1
 LmSeamsRoutingTest 14
 LmSigningRequestBuilderTest 8
 LmTrustVerifierTest 1
-MessagesRoundTripTest 25
+MessagesRoundTripTest 26
 MrzPayloadTest 18
 ObjectRegistryTest 16
 OperationBaseTest 8
@@ -94,7 +94,7 @@ OperationManagerTest 73
 OperationPhaseTest 2
 OperationStateTest 8
 PinChangeFlowTest 30
-Pkcs11BrokerTest 47
+Pkcs11BrokerTest 51
 Pkcs11LeaseInvalidationTest 4
 Pkcs11SecurityTest 9
 PresenceModelTest 21
@@ -112,7 +112,7 @@ PropertyChangedVocabGuardTest 2
 RateLimiterTest 4
 RawCryptoCaptureGuardTest 11
 RawCryptoFlowTest 34
-ReadCertificatesOperationTest 3
+ReadCertificatesOperationTest 5
 ReadIdentityOperationTest 12
 ReadTokenInfoOperationTest 6
 ReaderLabelsTest 19

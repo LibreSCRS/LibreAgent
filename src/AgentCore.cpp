@@ -355,6 +355,10 @@ Pkcs11Broker::Deps AgentCore::makeBrokerDeps(Pkcs11Broker::ResolveCardKeySeam re
                 runRawCryptoOnWorker(mechanism, reader, certId, bytes, requester, pinState, std::move(done));
             },
         .resolveCardKey = std::move(resolveCardKey),
+        .cachedCertificates = [this](const std::string& reader) -> std::optional<std::vector<CertSnapshot>> {
+            const auto rc = m_resolveReaderCard(reader);
+            return rc ? cardReadCache().getCertificates(rc->cardKey) : std::nullopt;
+        },
         // The broker's runCrypto completion wrapper re-checks this token (a
         // value-captured copy) immediately before its AuthFailed lease revoke —
         // its only raw broker deref — narrowing the window between the worker's

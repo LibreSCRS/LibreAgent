@@ -193,6 +193,32 @@ bool Pkcs11Broker::loginActive(const std::string& reader, const Caller& caller)
     return m_deps.lease->isActive(Pkcs11::LeaseKey{.caller = caller.busName, .card = *cardKey}, nowOr());
 }
 
+std::expected<std::vector<std::string>, Pkcs11Broker::CryptoOutcome>
+Pkcs11Broker::pssCertificates(const std::string& reader, const Caller& caller)
+{
+    // Public data, like CertDer: no consent, no lease, no authz -- and the
+    // same first step, so a bogus reader path is a clean UnknownCard.
+    const auto cardKey = m_deps.resolveCardKey(reader);
+    if (!cardKey) {
+        return std::unexpected(CryptoOutcome::UnknownCard);
+    }
+    // No entry means no read of this card has completed (or its entry was
+    // dropped): the agent does not know, which is not "no such key". The card
+    // is never read here to find out.
+    const auto certs = m_deps.cachedCertificates(reader);
+    if (!certs) {
+        return std::unexpected(CryptoOutcome::CardError);
+    }
+    std::vector<std::string> ids;
+    for (const auto& cert : *certs) {
+        if (cert.canSignPss) {
+            ids.push_back(cert.certId);
+        }
+    }
+    log::infof("pkcs11: PssCertificates card={} caller={} count={}", cardKey->value(), caller.label, ids.size());
+    return ids;
+}
+
 void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism> allowedMechanisms,
                              const CryptoSeam& seam, Mechanism mechanism, const MechanismParams& params,
                              const std::string& reader, const std::string& certId, std::span<const std::uint8_t> bytes,

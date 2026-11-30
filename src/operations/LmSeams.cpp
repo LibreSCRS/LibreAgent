@@ -457,6 +457,7 @@ CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd)
     snap.keyType = key.type;
     snap.keyBits = key.bits;
     snap.canDerive = cd.canDerive && key.type == KeyType::Ec;
+    snap.canSignPss = cd.canSignPss && key.type == KeyType::Rsa;
 
     GroupSnapshot subject = makeGroup("subject", "Subject");
     addText(subject, "cn", "Common Name", c.subject().commonName());

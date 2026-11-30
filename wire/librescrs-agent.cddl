@@ -487,7 +487,9 @@ card-state   = { handle: handle, reader: handle, caps: capabilities, preAuth: pr
 ; Mirror the canonical Certificates1.Result a(sba{sa{s(ssv)}}uasasubaysub) grouped
 ; shape — grouped fields (group -> field -> [labelKey, labelFallback, value]) plus
 ; keyUsageBits, ekus, chainSubjectCns, trustStatus, alwaysAuthenticate, keyId,
-; keyType, keyBits, canDerive. No DER on the wire.
+; keyType, keyBits, canDerive. No DER on the wire. canSignPss is this wire's
+; alone: the bus leaves that structure as it is and answers the same question
+; through Pkcs11_1.PssCertificates.
 ; `fields` group keys (dict-key growth is lawful and append-only on this
 ; map): subject | issuer | validity | publicKey | cert | ext |
 ; basicConstraints | san | ian | crlDp | aia | certificatePolicies | eku |
@@ -558,11 +560,16 @@ card-state   = { handle: handle, reader: handle, caps: capabilities, preAuth: pr
 ; key). Tolerance (client decode): a key-type token this client does not know
 ; decodes as "OTHER", never as an error. keyBits: RSA modulus bits, or 256/384/521; 0 for "OTHER". canDerive:
 ; the agent runs ECDH with this key (pk-derive).
+; canSignPss: the agent signs rsa-pss-sha256, rsa-pss-sha384 and rsa-pss-sha512
+; (pk-sign-mech) with this key -- an RSA key on a card whose plugin pads the
+; block; false for every other key. Required, like every key of this map: a
+; client refuses an entry without it rather than reading "absent" as false.
 cert-info    = { certId: cert-id, signingCapable: bool,
                  fields: { * tstr => { * tstr => cert-field } },
                  keyUsageBits: uint, ekus: [* tstr], chainSubjectCns: [* tstr], trustStatus: uint,
                  alwaysAuthenticate: bool,
-                 keyId: bstr, keyType: key-type, keyBits: uint, canDerive: bool }
+                 keyId: bstr, keyType: key-type, keyBits: uint, canDerive: bool,
+                 canSignPss: bool }
 key-type     = "RSA" / "EC" / "OTHER"
 cert-field   = [ labelKey: tstr, labelFallback: tstr, value: tstr ]   ; (ssv): value is UTF-8
 

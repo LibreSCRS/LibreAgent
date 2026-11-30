@@ -149,6 +149,11 @@ struct CertInfo
     KeyType keyType{KeyType::Other};
     std::uint32_t keyBits{0};
     bool canDerive{false};
+    /// @brief The agent signs `rsa-pss-sha256`, `rsa-pss-sha384` and
+    ///        `rsa-pss-sha512` with this key (an RSA key on a card whose
+    ///        plugin pads the block). Required on the wire, like every key
+    ///        of this map.
+    bool canSignPss{false};
     bool operator==(const CertInfo&) const = default;
 };
 
