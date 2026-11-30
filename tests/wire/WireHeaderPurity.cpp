@@ -100,3 +100,24 @@ static_assert(LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::Ecds
 static_assert(LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt) == "rsa-pkcs");
 static_assert(LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::EcdhDerive).empty());
 static_assert(LibreSCRS::Agent::kEcdhKdfNull == 1u); // CKD_NULL
+// The RSA-PSS signing mechanisms: appended to the table, each token its own
+// mechanism, none of them a decryption, each with its digest's length.
+static_assert(LibreSCRS::Agent::kSignMechanismTokens.size() == 6);
+static_assert(LibreSCRS::Agent::kSignMechanismTokens[3].token == "rsa-pss-sha256");
+static_assert(LibreSCRS::Agent::kSignMechanismTokens[4].token == "rsa-pss-sha384");
+static_assert(LibreSCRS::Agent::kSignMechanismTokens[5].token == "rsa-pss-sha512");
+static_assert(LibreSCRS::Agent::signMechanismFromToken("rsa-pss-sha256") ==
+              LibreSCRS::Agent::Mechanism::RsaPssSha256Sign);
+static_assert(LibreSCRS::Agent::signMechanismFromToken("rsa-pss-sha384") ==
+              LibreSCRS::Agent::Mechanism::RsaPssSha384Sign);
+static_assert(LibreSCRS::Agent::signMechanismFromToken("rsa-pss-sha512") ==
+              LibreSCRS::Agent::Mechanism::RsaPssSha512Sign);
+static_assert(LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPssSha256Sign) == "rsa-pss-sha256");
+static_assert(LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPssSha384Sign) == "rsa-pss-sha384");
+static_assert(LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPssSha512Sign) == "rsa-pss-sha512");
+static_assert(!LibreSCRS::Agent::decryptMechanismFromToken("rsa-pss-sha256").has_value());
+static_assert(LibreSCRS::Agent::rsaPssDigestLength(LibreSCRS::Agent::Mechanism::RsaPssSha256Sign) == 32u);
+static_assert(LibreSCRS::Agent::rsaPssDigestLength(LibreSCRS::Agent::Mechanism::RsaPssSha384Sign) == 48u);
+static_assert(LibreSCRS::Agent::rsaPssDigestLength(LibreSCRS::Agent::Mechanism::RsaPssSha512Sign) == 64u);
+static_assert(!LibreSCRS::Agent::rsaPssDigestLength(LibreSCRS::Agent::Mechanism::RsaPkcs1Sign).has_value());
+static_assert(!LibreSCRS::Agent::rsaPssDigestLength(LibreSCRS::Agent::Mechanism::EcdsaSign).has_value());

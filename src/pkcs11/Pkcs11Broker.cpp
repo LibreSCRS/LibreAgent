@@ -307,9 +307,11 @@ void Pkcs11Broker::signRaw(const std::string& reader, const std::string& certId,
                            const MechanismParams& params, std::span<const std::uint8_t> input, const Caller& caller,
                            Reply<CryptoOutcome, std::vector<std::uint8_t>> reply)
 {
-    // Three sign primitives are wired, each run as itself on MechParamsEmpty.
-    runCrypto("SignRaw", {Mechanism::RsaPkcs1Sign, Mechanism::Sha256RsaPkcs1Sign, Mechanism::EcdsaSign}, m_deps.signRaw,
-              mechanism, params, reader, certId, input, caller, std::move(reply));
+    // Six sign primitives are wired, each run as itself on MechParamsEmpty.
+    runCrypto("SignRaw",
+              {Mechanism::RsaPkcs1Sign, Mechanism::Sha256RsaPkcs1Sign, Mechanism::EcdsaSign,
+               Mechanism::RsaPssSha256Sign, Mechanism::RsaPssSha384Sign, Mechanism::RsaPssSha512Sign},
+              m_deps.signRaw, mechanism, params, reader, certId, input, caller, std::move(reply));
 }
 
 void Pkcs11Broker::decrypt(const std::string& reader, const std::string& certId, Mechanism mechanism,

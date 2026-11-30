@@ -26,6 +26,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <gtest/gtest.h>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -235,6 +237,8 @@ public:
     bool m_throwOnSign = false;
     // false: a DigestInfo card, which has no hash-on-card RSA_SHA256.
     bool m_signsHashOnCard = true;
+    // false: a plugin that pads no RSA-PSS block.
+    bool m_signsPss = true;
     // The length of the secret an ECDH answers with (a P-384 key's is 48).
     std::size_t m_ecdhSecretLength = 48;
     // Can: a PACE card whose RSA key hashes the message itself.
@@ -262,6 +266,12 @@ protected:
         }
         SignResult r;
         if (mechanism == SignMechanism::RSA_SHA256 && !m_signsHashOnCard) {
+            r.outcome = SignResultOutcome::NotImplemented;
+            return r;
+        }
+        const bool pss = mechanism == SignMechanism::RSA_PSS_SHA256 || mechanism == SignMechanism::RSA_PSS_SHA384 ||
+                         mechanism == SignMechanism::RSA_PSS_SHA512;
+        if (pss && !m_signsPss) {
             r.outcome = SignResultOutcome::NotImplemented;
             return r;
         }
@@ -990,6 +1000,150 @@ TEST(LmRawCrypto, PreflightGivesAnRsaKeyOnlyTheMechanismItsCardTakes)
         RawCryptoStatus::Ok);
     EXPECT_EQ(pace->m_signCalls + plain->m_signCalls + paceEc->m_signCalls, 0);
     EXPECT_TRUE(pace->m_credentialWrites.empty());
+}
+
+// --- RSA-PSS: the digest in, the mechanism of its hash out -------------------
+
+namespace {
+
+struct PssCase
+{
+    Mechanism mechanism;
+    SignMechanism pluginMechanism;
+    std::size_t digestLength;
+};
+
+const std::array<PssCase, 3> kPssCases{{
+    {Mechanism::RsaPssSha256Sign, SignMechanism::RSA_PSS_SHA256, 32},
+    {Mechanism::RsaPssSha384Sign, SignMechanism::RSA_PSS_SHA384, 48},
+    {Mechanism::RsaPssSha512Sign, SignMechanism::RSA_PSS_SHA512, 64},
+}};
+
+// An RSA key of @p bits whose card's plugin says whether it signs RSA-PSS.
+CertificateData rsaPssCert(unsigned bits, bool canSignPss)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    CertificateData cd;
+    cd.derBytes = T::selfSignedCert(T::rsaKey(bits).get(), "Pss", "critical,digitalSignature");
+    cd.keyFID = std::uint16_t{0x9A};
+    cd.canSignPss = canSignPss;
+    return cd;
+}
+
+} // namespace
+
+// An RSA key the plugin signs RSA-PSS with takes each of the three mechanisms
+// with the digest of that mechanism's hash, and with nothing else.
+TEST(LmRawCrypto, PreflightGivesRsaPssTheDigestOfItsHashAndNothingElse)
+{
+    const auto cert = rsaPssCert(2048, /*canSignPss=*/true);
+    const std::string certId = sha256Hex(cert.derBytes);
+    auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    for (const PssCase& c : kPssCases) {
+        const auto ok =
+            preflight({stub}, certId, c.mechanism, std::vector<std::uint8_t>(c.digestLength, 0x01), *session);
+        EXPECT_EQ(ok.status, RawCryptoStatus::Ok) << c.digestLength;
+        EXPECT_TRUE(ok.key.has_value()) << c.digestLength;
+        for (const std::size_t bad : {std::size_t{0}, std::size_t{20}, c.digestLength - 1, c.digestLength + 1}) {
+            EXPECT_EQ(preflight({stub}, certId, c.mechanism, std::vector<std::uint8_t>(bad, 0x01), *session).status,
+                      RawCryptoStatus::InvalidInput)
+                << "a " << bad << "-byte input under a " << c.digestLength << "-byte hash";
+        }
+    }
+    EXPECT_EQ(stub->m_signCalls, 0);
+    EXPECT_TRUE(stub->m_credentialWrites.empty()) << "a refusal asks for no PIN";
+}
+
+// The mechanism is refused, before any PIN, for a key the plugin does not sign
+// RSA-PSS with, for an EC key whatever a transport said about it, and for a
+// modulus too short to hold the block; it never runs as another mechanism.
+TEST(LmRawCrypto, PreflightRefusesRsaPssForAKeyThatDoesNotSignIt)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    const auto status = [&](const std::shared_ptr<RecordingStubPlugin>& stub, const CertificateData& cert,
+                            const PssCase& c) {
+        return preflight({stub}, sha256Hex(cert.derBytes), c.mechanism, std::vector<std::uint8_t>(c.digestLength, 0x01),
+                         *session)
+            .status;
+    };
+
+    const auto plain = rsaPssCert(2048, /*canSignPss=*/false);
+    auto plainStub = std::make_shared<RecordingStubPlugin>("opensc", plain);
+    // A PACE card's plugin never reports the capability for its RSA key.
+    auto paceStub = std::make_shared<RecordingStubPlugin>("pkcs15", plain);
+    paceStub->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
+    CertificateData ec;
+    ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature");
+    ec.keyFID = std::uint16_t{0x47};
+    ec.canSignPss = true; // a plugin's mistake must not make an EC key sign RSA-PSS
+    auto ecStub = std::make_shared<RecordingStubPlugin>("pkcs15", ec);
+    for (const PssCase& c : kPssCases) {
+        EXPECT_EQ(status(plainStub, plain, c), RawCryptoStatus::InvalidInput) << c.digestLength;
+        EXPECT_EQ(status(paceStub, plain, c), RawCryptoStatus::InvalidInput) << c.digestLength;
+        EXPECT_EQ(status(ecStub, ec, c), RawCryptoStatus::InvalidInput) << c.digestLength;
+    }
+
+    // 1024 bits hold a SHA-256 and a SHA-384 block (66 and 98 bytes of 128), not a SHA-512 one (130).
+    const auto small = rsaPssCert(1024, /*canSignPss=*/true);
+    auto smallStub = std::make_shared<RecordingStubPlugin>("opensc", small);
+    EXPECT_EQ(status(smallStub, small, kPssCases[0]), RawCryptoStatus::Ok);
+    EXPECT_EQ(status(smallStub, small, kPssCases[1]), RawCryptoStatus::Ok);
+    EXPECT_EQ(status(smallStub, small, kPssCases[2]), RawCryptoStatus::InvalidInput);
+
+    EXPECT_EQ(plainStub->m_signCalls + paceStub->m_signCalls + ecStub->m_signCalls + smallStub->m_signCalls, 0);
+    EXPECT_TRUE(plainStub->m_credentialWrites.empty());
+    EXPECT_TRUE(smallStub->m_credentialWrites.empty());
+}
+
+// The operation hands the plugin exactly the RSA-PSS mechanism of the hash the
+// caller named. A plugin that lacks it answers NotSupported; the digest is
+// never signed as a PKCS#1 v1.5 block instead.
+TEST(LmRawCrypto, SignRawRunsEachRsaPssMechanismAsItself)
+{
+    const auto cert = rsaPssCert(2048, /*canSignPss=*/true);
+    const std::string certId = sha256Hex(cert.derBytes);
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    LibreSCRS::Secure::String pin{"654321"};
+    for (const PssCase& c : kPssCases) {
+        const std::vector<std::uint8_t> digest(c.digestLength, 0x5A);
+        auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+        EXPECT_EQ(
+            signRaw(resolved({stub}, certId, *session), c.mechanism, digest, &pin, *session, LibreSCRS::CancelToken{})
+                .status,
+            RawCryptoStatus::Ok)
+            << c.digestLength;
+        EXPECT_EQ(stub->m_lastSignMechanism, c.pluginMechanism) << c.digestLength;
+        EXPECT_EQ(stub->m_signCalls, 1);
+
+        auto without = std::make_shared<RecordingStubPlugin>("opensc", cert);
+        without->m_signsPss = false;
+        EXPECT_EQ(signRaw(resolved({without}, certId, *session), c.mechanism, digest, &pin, *session,
+                          LibreSCRS::CancelToken{})
+                      .status,
+                  RawCryptoStatus::NotSupported)
+            << c.digestLength;
+        EXPECT_EQ(without->m_lastSignMechanism, c.pluginMechanism) << "asked for itself";
+        EXPECT_EQ(without->m_signCalls, 1) << "no second try with another mechanism";
+    }
+}
+
+// The card's consent rule holds for RSA-PSS as for every other signature: a
+// key marked for consent per operation is not used without this operation's PIN.
+TEST(LmRawCrypto, AMarkedKeyAsksForConsentUnderRsaPssToo)
+{
+    auto cert = rsaPssCert(2048, /*canSignPss=*/true);
+    cert.alwaysAuthenticate = true;
+    const std::string certId = sha256Hex(cert.derBytes);
+    auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    const std::vector<std::uint8_t> digest(48, 0x5A);
+    const auto r = signRaw(resolved({stub}, certId, *session), Mechanism::RsaPssSha384Sign, digest, nullptr, *session,
+                           LibreSCRS::CancelToken{});
+    EXPECT_EQ(r.status, RawCryptoStatus::ConsentRequired);
+    EXPECT_TRUE(r.alwaysAuthenticate);
+    EXPECT_EQ(stub->m_signCalls, 0);
 }
 
 // --- deriveRaw: ECDH with the resolved key ---------------------------------

@@ -78,7 +78,11 @@ struct RawCryptoPreflight
 //                   hashes the message itself, a message to hash on the card
 //                   for any other RSA key, an input of the wrong length
 //                   (ECDSA: 32/48/64; RSA-PKCS sign: 1..k-11;
-//                   SHA256-RSA-PKCS: not empty; RSA-PKCS decrypt: exactly k),
+//                   SHA256-RSA-PKCS: not empty; RSA-PKCS decrypt: exactly k;
+//                   RSA-PSS: exactly the digest of its hash), an RSA-PSS
+//                   mechanism for a key that is not RSA, that the plugin does
+//                   not sign RSA-PSS with, or whose modulus is shorter than
+//                   2 * digest + 2 bytes,
 //                   (derive) a peer point that is not 1 + 2*ceil(bits/8) bytes,
 //                   not uncompressed or not on the key's curve, or a key the
 //                   plugin does not derive with.
@@ -121,8 +125,9 @@ struct RawCryptoPreflight
 // @p mechanism: RsaPkcs1Sign -> SignMechanism::RSA_PKCS (the caller's complete
 // block), Sha256RsaPkcs1Sign -> RSA_SHA256 (the raw message, hashed on the
 // card), EcdsaSign -> ECDSA_SHA256/384/512 by the digest's length (answered as
-// r||s). A plugin that lacks the mechanism answers NotSupported; nothing else
-// is tried. Consent and PIN lifetime as described above.
+// r||s), RsaPssSha256/384/512Sign -> RSA_PSS_SHA256/384/512 (the digest of that
+// hash; the plugin pads the block). A plugin that lacks the mechanism answers
+// NotSupported; nothing else is tried. Consent and PIN lifetime as described above.
 [[nodiscard]] RawCryptoResult signRaw(const SigningSelection& key, Mechanism mechanism,
                                       std::span<const std::uint8_t> input, const LibreSCRS::Secure::String* pin,
                                       LibreSCRS::SmartCard::CardSession& session, LibreSCRS::CancelToken token);

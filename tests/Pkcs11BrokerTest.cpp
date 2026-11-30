@@ -699,7 +699,8 @@ TEST(Pkcs11Broker, ForwardsRsaPkcs1MechanismToSeam)
 }
 
 // Mechanism gate: the SignRaw path wires the sign primitives (RsaPkcs1Sign,
-// Sha256RsaPkcs1Sign, EcdsaSign); Decrypt wires RsaPkcs1Decrypt. Any arm
+// Sha256RsaPkcs1Sign, EcdsaSign, the three RsaPss*Sign); Decrypt wires
+// RsaPkcs1Decrypt. Any arm
 // outside the wired set is rejected NotSupported BEFORE the seam runs, so a
 // mechanism of another path can never be silently executed as the seam's
 // default primitive. The gate precedes the lease touch, so a live lease does
@@ -761,6 +762,73 @@ TEST(Pkcs11Broker, SignRawForwardsTheHashOnCardMechanism)
     EXPECT_EQ(signRawMechanismOutcome(obj, Mechanism::Sha256RsaPkcs1Sign, appCaller()),
               Pkcs11Broker::CryptoOutcome::Ok);
     EXPECT_EQ(h.signCalls, 1);
+}
+
+// The three RSA-PSS mechanisms are signatures like the others: each reaches
+// the seam as itself, on empty parameters, and only under a live lease.
+TEST(Pkcs11Broker, SignRawForwardsEachRsaPssMechanismAsItself)
+{
+    Harness h;
+    std::vector<Mechanism> saw;
+    bool allEmpty = true;
+    Pkcs11Broker obj{Pkcs11Broker::Deps{
+        .lease = h.lease,
+        .authorizer = h.authz,
+        .certDer = certDerSeam([&](const std::string&, const std::string&) { return h.certDerResult; }),
+        .publicKey = publicKeySeam([&](const std::string&, const std::string&) { return h.publicKeyResult; }),
+        .login = loginSeam([&](const std::string&) { return h.loginOutcome; }),
+        .signRaw =
+            [&](const std::string&, const std::string&, Mechanism m, const MechanismParams& p,
+                std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
+                std::function<void(Pkcs11Broker::CryptoResult)> done) {
+                saw.push_back(m);
+                allEmpty = allEmpty && std::holds_alternative<MechParamsEmpty>(p);
+                done(h.signResult);
+            },
+        .decrypt = [&](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+                       std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
+                       std::function<void(Pkcs11Broker::CryptoResult)> done) { done(h.decryptResult); },
+        .resolveCardKey = [&](const std::string&) { return h.cardKey; },
+        .now = [&]() { return h.clockNow; }}};
+    const std::vector<Mechanism> pss{Mechanism::RsaPssSha256Sign, Mechanism::RsaPssSha384Sign,
+                                     Mechanism::RsaPssSha512Sign};
+    for (const Mechanism m : pss) {
+        EXPECT_EQ(signRawMechanismOutcome(obj, m, appCaller()), Pkcs11Broker::CryptoOutcome::UserNotLoggedIn)
+            << "no lease, no signature";
+    }
+    EXPECT_TRUE(saw.empty()) << "the seam never runs without a lease";
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    for (const Mechanism m : pss) {
+        EXPECT_EQ(signRawMechanismOutcome(obj, m, appCaller()), Pkcs11Broker::CryptoOutcome::Ok);
+    }
+    EXPECT_EQ(saw, pss) << "each mechanism reaches the seam unchanged, never as another";
+    EXPECT_TRUE(allEmpty);
+}
+
+// A wrong PIN under an RSA-PSS signature ends the lease, as under any other.
+TEST(Pkcs11Broker, AnAuthFailureUnderRsaPssRevokesTheLease)
+{
+    Harness h;
+    h.signResult = Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::AuthFailed, {}};
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    EXPECT_EQ(signRawMechanismOutcome(obj, Mechanism::RsaPssSha384Sign, appCaller()),
+              Pkcs11Broker::CryptoOutcome::AuthFailed);
+    EXPECT_EQ(h.signCalls, 1);
+    EXPECT_FALSE(h.lease->isActive(Pkcs11::LeaseKey{.caller = CallerToken{":1.42"}, .card = *h.cardKey}, h.clockNow));
+}
+
+// An RSA-PSS signature is not a decryption: that path refuses all three before
+// its seam runs.
+TEST(Pkcs11Broker, DecryptRefusesTheRsaPssMechanisms)
+{
+    Harness h;
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    for (const Mechanism m : {Mechanism::RsaPssSha256Sign, Mechanism::RsaPssSha384Sign, Mechanism::RsaPssSha512Sign}) {
+        EXPECT_EQ(decryptMechanismOutcome(obj, m, appCaller()), Pkcs11Broker::CryptoOutcome::NotSupported);
+    }
+    EXPECT_EQ(h.decryptCalls, 0);
 }
 
 // A request the key refuses is the caller's mistake, not the card's: it

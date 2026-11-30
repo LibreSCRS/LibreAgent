@@ -240,6 +240,20 @@ RawCryptoPreflight preflight(const CandidateList& candidates, const std::string&
             return refuse(RawCryptoStatus::InvalidInput);
         }
         break;
+    case Mechanism::RsaPssSha256Sign:
+    case Mechanism::RsaPssSha384Sign:
+    case Mechanism::RsaPssSha512Sign: {
+        // The caller's digest, whole: the plugin pads it and the card signs the
+        // block. Only an RSA key whose plugin says it does that -- a card that
+        // hashes the message itself never does, so it needs no rule of its own
+        // here -- and only a modulus that holds digest + salt + 2 bytes.
+        const auto digestLength = rsaPssDigestLength(mechanism);
+        if (!digestLength || key.type != KeyType::Rsa || !selection->cert.canSignPss || input.size() != *digestLength ||
+            k < 2 * *digestLength + 2) {
+            return refuse(RawCryptoStatus::InvalidInput);
+        }
+        break;
+    }
     case Mechanism::RsaPkcs1Decrypt:
         if (key.type != KeyType::Rsa) {
             return refuse(RawCryptoStatus::InvalidInput);
@@ -292,6 +306,15 @@ RawCryptoResult signRaw(const SigningSelection& key, Mechanism mechanism, std::s
         break;
     case Mechanism::EcdsaSign:
         pluginMechanism = ecdsaMechanismForDigest(input.size());
+        break;
+    case Mechanism::RsaPssSha256Sign:
+        pluginMechanism = SM::RSA_PSS_SHA256;
+        break;
+    case Mechanism::RsaPssSha384Sign:
+        pluginMechanism = SM::RSA_PSS_SHA384;
+        break;
+    case Mechanism::RsaPssSha512Sign:
+        pluginMechanism = SM::RSA_PSS_SHA512;
         break;
     default:
         break;

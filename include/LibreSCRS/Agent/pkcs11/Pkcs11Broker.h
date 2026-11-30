@@ -279,8 +279,9 @@ private:
 
     // Shared SignRaw/Decrypt/Derive body: FIRST reject any @p mechanism NOT in the set
     // this path wires (fail-closed NotSupported). The signRaw seam runs exactly
-    // the mechanism it is handed — RsaPkcs1Sign, Sha256RsaPkcs1Sign or
-    // EcdsaSign, all on MechParamsEmpty; the decrypt seam runs RsaPkcs1Decrypt;
+    // the mechanism it is handed — RsaPkcs1Sign, Sha256RsaPkcs1Sign,
+    // EcdsaSign or one of the three RsaPss*Sign, all on MechParamsEmpty; the
+    // decrypt seam runs RsaPkcs1Decrypt;
     // the derive seam runs EcdhDerive (CKD_NULL, checked by derive()).
     // Any other arm stays rejected here: forwarding one would run it as the
     // seam's default primitive. Then lease-gate (touch) synchronously and

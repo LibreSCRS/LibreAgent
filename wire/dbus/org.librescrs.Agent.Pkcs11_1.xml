@@ -121,12 +121,17 @@
     <!-- Raw sign with the key, by the mechanism the caller names. mech:
          "rsa-pkcs" (a complete PKCS#1 v1.5 block the caller built, CKM_RSA_PKCS),
          "sha256-rsa-pkcs" (the raw message, hashed on the card,
-         CKM_SHA256_RSA_PKCS) or "ecdsa" (the digest, answered r||s,
-         CKM_ECDSA). The agent runs exactly the mechanism named and checks it
+         CKM_SHA256_RSA_PKCS), "ecdsa" (the digest, answered r||s,
+         CKM_ECDSA) or "rsa-pss-sha256" / "rsa-pss-sha384" / "rsa-pss-sha512"
+         (RSASSA-PSS over a digest the caller computed with that hash: the
+         input is the digest itself, 32, 48 or 64 bytes, MGF1 over the same
+         hash, a salt as long as the digest; CKM_RSA_PKCS_PSS with those
+         parameters). The agent runs exactly the mechanism named and checks it
          against the key before any PIN prompt. An unknown token, a mechanism of
-         the other family for the key, an input of the wrong length ->
-         Error.InvalidRequest, before any PIN prompt. Requires a live lease;
-         else Error.UserNotLoggedIn. -->
+         the other family for the key, an RSA-PSS mechanism for a key the
+         agent does not sign RSA-PSS with or whose modulus is too short for
+         the hash, an input of the wrong length -> Error.InvalidRequest, before
+         any PIN prompt. Requires a live lease; else Error.UserNotLoggedIn. -->
     <method name="SignRaw">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
       <arg name="reader"    type="o"  direction="in"/>

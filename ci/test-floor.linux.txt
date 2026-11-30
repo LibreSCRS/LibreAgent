@@ -80,7 +80,7 @@ IdentityTest 3
 KeyActivationFlowTest 10
 LeaseManagerTest 18
 LmCertReaderKatTest 20
-LmRawCryptoTest 42
+LmRawCryptoTest 46
 LmSeamsCompileTest 1
 LmSeamsRoutingTest 14
 LmSigningRequestBuilderTest 8
@@ -94,7 +94,7 @@ OperationManagerTest 73
 OperationPhaseTest 2
 OperationStateTest 8
 PinChangeFlowTest 30
-Pkcs11BrokerTest 44
+Pkcs11BrokerTest 47
 Pkcs11LeaseInvalidationTest 4
 Pkcs11SecurityTest 9
 PresenceModelTest 21

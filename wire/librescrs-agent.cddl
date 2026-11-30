@@ -178,7 +178,14 @@ pk-decrypt        = ( t: "Pkcs11.Decrypt",   reader: handle, cert: cert-id, mech
 ; card does not take that form: rsa-pkcs for the RSA key of a card that hashes
 ; it, sha256-rsa-pkcs for any other RSA key. (On a cold lease the prompt
 ; budget is charged when the request arrives, before the card is touched.)
-pk-sign-mech    = "rsa-pkcs" / "sha256-rsa-pkcs" / "ecdsa"
+; rsa-pss-sha256, rsa-pss-sha384, rsa-pss-sha512: RSASSA-PSS over a digest the
+; caller computed with that hash -- the input is the digest itself, exactly 32,
+; 48 or 64 bytes -- with MGF1 over the same hash and a salt as long as the
+; digest (CKM_RSA_PKCS_PSS with those parameters). Each is refused
+; (InvalidRequest, before any prompt) for a key that is not RSA, for a key
+; whose cert-info canSignPss is false, for an input of any other length, and
+; for a modulus too short for the hash (fewer than 2 * digest + 2 bytes).
+pk-sign-mech    = "rsa-pkcs" / "sha256-rsa-pkcs" / "ecdsa" / "rsa-pss-sha256" / "rsa-pss-sha384" / "rsa-pss-sha512"
 pk-decrypt-mech = "rsa-pkcs"
 ; Pkcs11.Derive: ECDH with the card's key against the peer's point (data:
 ; uncompressed 04||X||Y on the key's curve), CKD_NULL only -- answered with
