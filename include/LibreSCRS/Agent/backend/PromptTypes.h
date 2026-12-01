@@ -88,8 +88,18 @@ enum class PromptStatus : std::uint8_t {
     Error,
     // The prompter closed the window because the holder's entry time ran out.
     // Distinct from Cancelled deliberately: telling someone they cancelled what
-    // the clock took from them is the confusion this design removes. APPENDED,
-    // never inserted -- the values above are compiled into every consumer.
+    // the clock took from them is the confusion this design removes. Only the
+    // prompter's own word for that: a prompter that took the request and never
+    // answered is Error. APPENDED, never inserted -- the values above are
+    // compiled into every consumer.
+    //
+    // One consumer reports it as a cancellation all the same: the synchronous
+    // raw signature, decryption and key agreement (RawCryptoFlow). An
+    // asynchronous operation ends EntryExpired; that reply is a closed set
+    // with no name for an expired entry, and of the names it has, Cancelled is
+    // the one that says what happened -- nobody consented and nothing reached
+    // the card -- where the alternative, a device error, makes a client ask
+    // again and raise the next window.
     Timeout,
     // The prompter is present and serving, but too old to be told WHICH window
     // to dismiss -- so the agent refuses to raise one it could not close. A
@@ -118,8 +128,9 @@ enum class PromptStatus : std::uint8_t {
     case PromptReplyStatus::Cancelled:
         return PromptStatus::Cancelled;
     case PromptReplyStatus::Timeout:
-        // The window's own clock; never folded into Cancelled, which is the
-        // holder's act.
+        // The window's own clock; never folded into Cancelled here, which is
+        // the holder's act. (What the one synchronous flow without a name for
+        // it does with the status is said at PromptStatus::Timeout.)
         return PromptStatus::Timeout;
     case PromptReplyStatus::OkMrz:
         return mrzAlternativeOffered ? PromptStatus::Ok : PromptStatus::Error;

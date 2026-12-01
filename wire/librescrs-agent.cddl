@@ -339,7 +339,15 @@ err-info = { ( code: error-code // name: sync-error ), ? msgKey: tstr, ? msgFall
 ; person can act on directly ("you already have this list", "this one is older
 ; than what is installed"), and a caller that cannot tell it from a malformed
 ; file has to say nothing useful at the only moment saying something helps.
-; "Cancelled" is the person dismissing the prompt the request raised. It is the
+; "Cancelled" is the person dismissing the prompt the request raised -- a PIN
+; window, or the CAN/MRZ window a card behind PACE needs first. For
+; Pkcs11.SignRaw, Pkcs11.Decrypt and Pkcs11.Derive it is also such a window
+; closing because nobody answered it in time: these replies have no name for an
+; expired entry (an operation ends EntryExpired), and either way nobody
+; consented and nothing reached the card. A prompter that fails, never
+; answers, or is too old to show the window is CommunicationError for these
+; three, on the PIN window and on the CAN/MRZ window alike -- never
+; KeyNotFound, and never "Cancelled". "Cancelled" is the
 ; one refusal in this group that is not a failure at all, and it is named for
 ; that reason: an agent that answers a dismissed prompt with CommunicationError
 ; -- which is what this wire had a client do before this token existed -- tells

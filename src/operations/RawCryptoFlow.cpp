@@ -11,6 +11,7 @@
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
+#include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/Secure/String.h>
 #include <atomic>
 #include <cstdint>
@@ -147,24 +148,75 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     // the signing PIN is collected by the flow directly below. This is exactly
     // the read flows' provider (CAN/MRZ routed through the cache, AwaitingConsent
     // on a real prompt), so reuse FlowPrelude::makeReadCredentialProvider rather
-    // than re-rolling the lambda. A CAN/MRZ prompter failure surfaces through the
-    // failed channel establishment as CardError below (the raw path has no
-    // PrompterError outcome — the flag the helper requires is write-only here).
+    // than re-rolling the lambda.
+    //
+    // Set by the provider when the prompter itself failed on a CAN/MRZ window:
+    // it broke or never answered (prompterFailed), or is too old to show the
+    // window (helperTooOld). The channel then fails and the read or the
+    // operation that needed it reports a key or a card at fault. The request
+    // ends as the same fault on the PIN window ends it -- see
+    // channelWindowVerdict below.
     auto prompterFailed = std::make_shared<std::atomic<bool>>(false);
+    auto helperTooOld = std::make_shared<std::atomic<bool>>(false);
+    // Set by the provider when a CAN/MRZ window closed without a secret: the
+    // holder dismissed it, or its clock ran out. The channel then fails and
+    // the read or the operation that needed it reports a card or a key at
+    // fault, which nothing was.
+    auto userCancelled = std::make_shared<std::atomic<bool>>(false);
+    auto entryExpired = std::make_shared<std::atomic<bool>>(false);
     // Per-operation retry context, seeded from the generation read at publish
     // (see IdentityReadFlow's identical field for the full rationale).
     auto attempts = std::make_shared<AttemptContext>(m_deps.refusalGenerationAtPublish);
-    LibreSCRS::Auth::CredentialProvider provider = FlowPrelude::makeReadCredentialProvider(
-        cache, prompter, serializer, phaseSink, cardKey, requester, artifact, token, attempts, prompterFailed);
+    const auto channelPrompterFailed = [prompterFailed, helperTooOld] {
+        return prompterFailed->load(std::memory_order_relaxed) || helperTooOld->load(std::memory_order_relaxed);
+    };
+    // One read can ask for the channel more than once (a second candidate, the
+    // MRZ after the CAN), and a prompter that takes a request and never answers
+    // costs its whole deadline each time, with the reader held. Once it has
+    // failed it is not asked again in this run. Nothing can have filled the
+    // cache meanwhile: one card's operations run one at a time.
+    m_provider = [channelPrompterFailed,
+                  ask = FlowPrelude::makeReadCredentialProvider(
+                      cache, prompter, serializer, phaseSink, cardKey, requester, artifact, token, attempts,
+                      prompterFailed, userCancelled, /*providerMarkedWrong=*/{}, /*offerMrzAlternative=*/false,
+                      /*mrzChoice=*/{}, entryExpired,
+                      helperTooOld)](const LibreSCRS::Auth::AuthRequirement& req) -> LibreSCRS::Auth::CredentialResult {
+        if (channelPrompterFailed()) {
+            return LibreSCRS::Auth::CredentialResult::error(LibreSCRS::Auth::ErrorKeys::genericComm());
+        }
+        return ask(req);
+    };
+    const FlowPrelude::ProviderResetGuard providerReset{m_provider};
     // Install with a UAF scope guard: the provider captures the per-op phaseSink
     // by reference, but `session` is owned by the CardSessionHolder and outlives
     // this flow, so the guard resets the session's provider to a stateless no-op
     // on run()-scope exit (see FlowPrelude::installScopedReadProvider).
-    const auto providerGuard = FlowPrelude::installScopedReadProvider(session, std::move(provider));
+    const auto providerGuard = FlowPrelude::installScopedReadProvider(session, m_provider);
 
     if (m_deps.token.isCancelled()) {
         return makeCancelled();
     }
+
+    // What a CAN/MRZ window of this run says about a read or an operation that
+    // has just failed; empty when no window explains the failure.
+    //  * The prompter failed: CardError, as on the PIN window. Ranked first --
+    //    a fault is never reported as the holder's refusal.
+    //  * The window closed without a secret: Cancelled, for the dismissed
+    //    window and for the expired one alike. This synchronous reply has no
+    //    name for an expired entry (see PromptStatus::Timeout), nobody
+    //    consented, and a caller told the device failed asks again and raises
+    //    the next window.
+    // Asked before the lost-channel recovery below: neither is a lost channel,
+    // so the lease stays and no further window is raised.
+    const auto channelWindowVerdict = [&]() -> std::optional<Result> {
+        if (channelPrompterFailed()) {
+            return makeError(Outcome::CardError, "pkcs11: prompter unavailable for the channel secret");
+        }
+        if (userCancelled->load(std::memory_order_relaxed) || entryExpired->load(std::memory_order_relaxed)) {
+            return makeCancelled();
+        }
+        return std::nullopt;
+    };
 
     // Checked after the cold prompt was charged (above) and before any PIN is
     // asked for: the key is resolved off the card in the reader now -- the
@@ -180,6 +232,9 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     };
     RawCryptoPreflight checked = runPreflight();
     if (checked.status != RawCryptoStatus::Ok || !checked.key.has_value()) {
+        if (auto verdict = channelWindowVerdict()) {
+            return std::move(*verdict);
+        }
         return makeError(refusalOutcome(checked.status), "pkcs11: request refused before any PIN prompt");
     }
     // The terminal per-family raw op. None wired is a refusal as well, before
@@ -223,9 +278,22 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         if (charge && !promptAllowed()) {
             return makeError(Outcome::RateLimited, "pkcs11: PIN prompt refused by the per-caller limit");
         }
+        if (prompterFailed->load(std::memory_order_relaxed)) {
+            // The key resolved without the channel whose window the prompter
+            // failed on. This window would go to the same prompter, and one
+            // that never answers costs its whole deadline again. A prompter
+            // too old for that window answered at once, and is asked.
+            return makeError(Outcome::CardError, "pkcs11: prompter unavailable for PIN consent");
+        }
         auto [status, secret] = collectPin();
-        if (status == PromptStatus::Cancelled) {
-            // A user-declined consent is never a card fault.
+        if (status == PromptStatus::Cancelled || status == PromptStatus::Timeout) {
+            // A user-declined consent is never a card fault, and neither is an
+            // entry window the clock closed: nothing reached the card. Timeout
+            // is only ever the prompter saying its window's clock ran out (a
+            // prompter that never answered is Error), and this reply has no
+            // name for an expired entry -- the one place Timeout is reported
+            // as Cancelled, see PromptStatus::Timeout. A caller told the device
+            // failed reconnects and raises the next window.
             return makeCancelled();
         }
         if (status != PromptStatus::Ok || !secret.has_value()) {
@@ -269,6 +337,15 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     const LibreSCRS::Secure::String* pinPtr = pin ? &*pin : nullptr;
     RawCryptoResult result = terminal(*checked.key, mechanism, bytes, pinPtr, *session, m_deps.token);
     Outcome outcome = mapStatus(result.status);
+    // A channel that could not be had because its CAN/MRZ window closed empty,
+    // or never came up, is not the lost channel the recovery below answers
+    // with a PIN window.
+    const auto verdictAfterOp = [&]() -> std::optional<Result> {
+        return outcome == Outcome::CardError ? channelWindowVerdict() : std::nullopt;
+    };
+    if (auto verdict = verdictAfterOp()) {
+        return std::move(*verdict);
+    }
 
     // Two reasons a verify-skipped op needs the PIN after all, one retry for both:
     //  * the card marks this key for consent per operation (ConsentRequired;
@@ -301,6 +378,9 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
             // A fresh channel: resolve the key on it again, as the first try did.
             checked = runPreflight();
             if (checked.status != RawCryptoStatus::Ok || !checked.key.has_value()) {
+                if (auto verdict = channelWindowVerdict()) {
+                    return std::move(*verdict);
+                }
                 return makeError(refusalOutcome(checked.status), "pkcs11: request refused before any PIN prompt");
             }
         }
@@ -314,6 +394,9 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         pin = std::move(std::get<LibreSCRS::Secure::String>(got));
         result = terminal(*checked.key, mechanism, bytes, &*pin, *session, m_deps.token);
         outcome = mapStatus(result.status);
+        if (auto verdict = verdictAfterOp()) {
+            return std::move(*verdict);
+        }
         if (outcome == Outcome::Ok && !result.alwaysAuthenticate && m_deps.markPinVerified) {
             // The retry presented the PIN and succeeded: re-arm the lease
             // boolean -- never for a key the card marks. The human may have

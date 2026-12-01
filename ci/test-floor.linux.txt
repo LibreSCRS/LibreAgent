@@ -111,7 +111,7 @@ PrompterVocabularyTest 5
 PropertyChangedVocabGuardTest 2
 RateLimiterTest 4
 RawCryptoCaptureGuardTest 11
-RawCryptoFlowTest 34
+RawCryptoFlowTest 44
 ReadCertificatesOperationTest 5
 ReadIdentityOperationTest 12
 ReadTokenInfoOperationTest 6

@@ -6,6 +6,7 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
 #include "operations/LmRawCrypto.h"                       // RawCryptoResult
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Auth/CredentialProvider.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
@@ -163,11 +164,23 @@ public:
     // signature (whose preflight refuses what is not one).
     [[nodiscard]] Result run(Mechanism mechanism, std::span<const std::uint8_t> bytes);
 
+    // Observation seam (no production consumer): the credential provider this
+    // flow installs on the held session for the channel's CAN or MRZ. LM's
+    // CardSession has no accessor for an installed provider, so a hermetic
+    // test can reach it only here -- as CertReadFlow::credentialProvider()
+    // does, for the same reason. Bound for the length of a run and empty
+    // outside it (FlowPrelude::ProviderResetGuard).
+    [[nodiscard]] const LibreSCRS::Auth::CredentialProvider& credentialProvider() const noexcept
+    {
+        return m_provider;
+    }
+
 private:
     enum class Op { Sign, Decrypt, Derive };
     [[nodiscard]] Result runOp(Op op, Mechanism mechanism, std::span<const std::uint8_t> bytes);
 
     RawCryptoFlowDeps m_deps;
+    LibreSCRS::Auth::CredentialProvider m_provider;
 };
 
 } // namespace LibreSCRS::Agent::Operations

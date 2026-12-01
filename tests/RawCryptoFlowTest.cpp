@@ -111,13 +111,19 @@ public:
         }
         return pinResult;
     }
+    // The channel-secret windows (CAN, MRZ). The default answer is the one a
+    // prompter that broke gives; a test scripts a dismissed or an expired one.
+    int channelSecretCalls = 0;
+    PromptResult channelSecretResult{};
     PromptResult requestCan(const PromptOptions&) override
     {
-        return {};
+        ++channelSecretCalls;
+        return channelSecretResult;
     }
     PromptResult requestMrz(const PromptOptions&) override
     {
-        return {};
+        ++channelSecretCalls;
+        return channelSecretResult;
     }
 };
 
@@ -193,6 +199,12 @@ struct Harness
     std::vector<std::uint16_t> opKeyFIDs;
     std::string lastOp;    // which terminal the flow called: "sign", "decrypt" or "derive"
     std::string unwiredOp; // "sign", "decrypt" or "derive": the host hands the flow no such op
+    // Production LM calls the provider the flow installed from INSIDE the
+    // certificate read or the card operation, when the channel needs a CAN or
+    // an MRZ. CardSession has no accessor for an installed provider, so a test
+    // wires these to RawCryptoFlow::credentialProvider() to model that call.
+    std::function<void()> onPreflight;
+    std::function<void()> onOp;
 
     RawCryptoPreflightOp preflightOp()
     {
@@ -200,6 +212,9 @@ struct Harness
                       LibreSCRS::SmartCard::CardSession&) -> RawCryptoPreflight {
             ++preflightCalls;
             preflightMechanism = m;
+            if (onPreflight) {
+                onPreflight();
+            }
             if (preflightStatus != RawCryptoStatus::Ok) {
                 return RawCryptoPreflight{.status = preflightStatus, .key = std::nullopt};
             }
@@ -219,6 +234,9 @@ struct Harness
             opMechanism = m;
             opKeyFIDs.push_back(key.cert.keyFID.value_or(0));
             ++opCalls;
+            if (onOp) {
+                onOp();
+            }
             if (keyAlwaysAuthenticates && pin == nullptr) {
                 return RawCryptoResult{RawCryptoStatus::ConsentRequired, {}, true};
             }
@@ -300,6 +318,17 @@ bool contains(const std::vector<std::uint32_t>& v, std::uint32_t p)
 }
 
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03, 0x04};
+
+constexpr LibreSCRS::Auth::PaceSecretKind kChannelSecrets[] = {LibreSCRS::Auth::PaceSecretKind::Can,
+                                                               LibreSCRS::Auth::PaceSecretKind::Mrz};
+
+// Asks the provider the flow installed for a channel secret, the way LM does
+// when a channel needs one.
+void askForChannelSecret(const RawCryptoFlow& flow, LibreSCRS::Auth::PaceSecretKind kind)
+{
+    static_cast<void>(
+        flow.credentialProvider()(LibreSCRS::Auth::AuthRequirement::forPaceSecret(kind, LibreSCRS::LocalizedText{})));
+}
 
 } // namespace
 
@@ -639,6 +668,222 @@ TEST(RawCryptoFlow, PrompterCancelMapsCancelled)
     auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
     EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
     EXPECT_EQ(h.opCalls, 0) << "no card op attempted when consent was declined";
+}
+
+TEST(RawCryptoFlow, AnEntryWindowTheClockClosedMapsCancelled)
+{
+    // Nobody typed a PIN before the entry window's deadline. Nothing reached
+    // the card and nothing broke, so the caller is told what a dismissed prompt
+    // tells it: a device error makes a client reconnect and ask again, and the
+    // person who walked away comes back to one window after another.
+    Harness h;
+    h.prompter.pinResult = PromptResult{PromptStatus::Timeout, std::nullopt, ""};
+    auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
+    EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
+    EXPECT_EQ(h.prompter.pinCalls, 1);
+    EXPECT_EQ(h.opCalls, 0) << "no card op attempted when the entry window expired";
+}
+
+// The same flow raises a second kind of window: the CAN or MRZ a card behind
+// PACE needs before its certificates can be read. Closed without a secret, it
+// leaves the key unresolved, and the request must end the way a PIN window
+// closed without a PIN ends it -- not as the card or the key being at fault.
+TEST(RawCryptoFlow, AChannelSecretWindowTheHolderDismissedMapsCancelled)
+{
+    for (const auto kind : kChannelSecrets) {
+        Harness h;
+        h.prompter.channelSecretResult = PromptResult{PromptStatus::Cancelled, std::nullopt, ""};
+        h.preflightStatus = RawCryptoStatus::KeyNotFound; // no channel, so no certificate to find the key by
+        auto flow = h.make();
+        h.onPreflight = [&] { askForChannelSecret(flow, kind); };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+        EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window after the holder said no";
+        EXPECT_EQ(h.opCalls, 0);
+    }
+}
+
+TEST(RawCryptoFlow, AChannelSecretWindowTheClockClosedMapsCancelled)
+{
+    for (const auto kind : kChannelSecrets) {
+        Harness h;
+        h.prompter.channelSecretResult = PromptResult{PromptStatus::Timeout, std::nullopt, ""};
+        h.preflightStatus = RawCryptoStatus::KeyNotFound;
+        auto flow = h.make();
+        h.onPreflight = [&] { askForChannelSecret(flow, kind); };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+        EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window after the entry window expired";
+        EXPECT_EQ(h.opCalls, 0);
+    }
+}
+
+TEST(RawCryptoFlow, AChannelSecretWindowClosedDuringTheOperationMapsCancelled)
+{
+    // A verified lease runs the operation with no PIN window; the channel is
+    // gone, the card wants its CAN again, and the holder closes that window or
+    // lets it run out. Without the PIN that failure reads as a lost channel,
+    // whose remedy is a PIN window and a second try: two more windows for a
+    // person who has just declined one.
+    for (const auto status : {PromptStatus::Cancelled, PromptStatus::Timeout}) {
+        Harness h;
+        h.pinVerified = true;
+        h.channelVerified = true;
+        h.prompter.channelSecretResult = PromptResult{status, std::nullopt, ""};
+        h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
+        auto flow = h.make();
+        h.onOp = [&] { askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can); };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
+        EXPECT_EQ(h.opCalls, 1) << "no second try";
+        EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window after a channel-secret window closed empty";
+        EXPECT_TRUE(h.pinVerified) << "a window nobody answered says nothing about the lease";
+    }
+}
+
+TEST(RawCryptoFlow, AChannelSecretWindowClosedOnTheRecoveryReadMapsCancelled)
+{
+    // A verified lease, a channel that really was lost: the first try fails,
+    // the key is resolved again on the fresh channel, and it is that read which
+    // wants the CAN. The holder closes the window or lets it run out.
+    for (const auto status : {PromptStatus::Cancelled, PromptStatus::Timeout}) {
+        Harness h;
+        h.pinVerified = true; // the lease says verified, the channel is not
+        h.prompter.channelSecretResult = PromptResult{status, std::nullopt, ""};
+        auto flow = h.make();
+        h.onPreflight = [&] {
+            if (h.preflightCalls == 2) {
+                askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can);
+                h.preflightStatus = RawCryptoStatus::KeyNotFound; // no channel, so no certificate
+            }
+        };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
+        EXPECT_EQ(h.preflightCalls, 2);
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+        EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window after a channel-secret window closed empty";
+        EXPECT_EQ(h.opCalls, 1) << "no second try";
+    }
+}
+
+TEST(RawCryptoFlow, AChannelSecretWindowClosedDuringTheRecoveryRetryMapsCancelled)
+{
+    // The same lost channel, but the key resolves and the PIN is given; it is
+    // the second try that loses the channel and has its CAN window closed.
+    for (const auto status : {PromptStatus::Cancelled, PromptStatus::Timeout}) {
+        Harness h;
+        h.pinVerified = true;
+        h.prompter.channelSecretResult = PromptResult{status, std::nullopt, ""};
+        h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
+        auto flow = h.make();
+        h.onOp = [&] {
+            if (h.opCalls == 2) {
+                askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can);
+            }
+        };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
+        EXPECT_EQ(h.opCalls, 2);
+        EXPECT_EQ(h.prompter.pinCalls, 1);
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+        EXPECT_FALSE(h.pinVerified) << "nothing was signed, so the lease is not armed again";
+    }
+}
+
+// A prompter that broke, never answered or is too old to show the window is a
+// fault, not a refusal by the holder -- and not a missing key either. The
+// request ends the way the same fault on the PIN window ends it.
+TEST(RawCryptoFlow, AChannelSecretPrompterFailureIsNotACancellation)
+{
+    for (const auto status : {PromptStatus::Error, PromptStatus::HelperTooOld}) {
+        Harness h;
+        h.prompter.channelSecretResult = PromptResult{status, std::nullopt, "prompter gone"};
+        h.preflightStatus = RawCryptoStatus::KeyNotFound; // no channel, so no certificate to find the key by
+        auto flow = h.make();
+        h.onPreflight = [&] { askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can); };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::CardError) << "the key is there; the prompter is what failed";
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+        EXPECT_EQ(h.prompter.pinCalls, 0);
+        EXPECT_EQ(h.opCalls, 0);
+    }
+}
+
+TEST(RawCryptoFlow, AChannelSecretPrompterFailureDuringTheOperationKeepsTheLease)
+{
+    // Under a verified lease the failed operation looks like a lost channel,
+    // whose remedy clears the lease, reads the key again and asks for the PIN.
+    // The channel was not lost: the prompter failed. The lease stays, and the
+    // prompter that just failed is not asked for anything else.
+    for (const auto status : {PromptStatus::Error, PromptStatus::HelperTooOld}) {
+        Harness h;
+        h.pinVerified = true;
+        h.channelVerified = true;
+        h.prompter.channelSecretResult = PromptResult{status, std::nullopt, "prompter gone"};
+        h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
+        auto flow = h.make();
+        h.onOp = [&] { askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can); };
+        h.onPreflight = [&] {
+            if (h.preflightCalls > 1) {
+                askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can);
+            }
+        };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::CardError);
+        EXPECT_EQ(h.opCalls, 1) << "no second try";
+        EXPECT_EQ(h.preflightCalls, 1) << "no second read of the key";
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1) << "no second channel-secret window";
+        EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window";
+        EXPECT_TRUE(h.pinVerified) << "a prompter that failed says nothing about the lease";
+    }
+}
+
+TEST(RawCryptoFlow, AFailedChannelSecretPrompterIsAskedOncePerOperation)
+{
+    // One read can need the channel more than once (a second candidate, the
+    // MRZ after the CAN). A prompter that takes the request and never answers
+    // costs its whole deadline each time it is asked, with the reader held.
+    for (const auto status : {PromptStatus::Error, PromptStatus::HelperTooOld}) {
+        Harness h;
+        h.prompter.channelSecretResult = PromptResult{status, std::nullopt, "prompter gone"};
+        h.preflightStatus = RawCryptoStatus::KeyNotFound;
+        auto flow = h.make();
+        h.onPreflight = [&] {
+            for (const auto kind : kChannelSecrets) {
+                askForChannelSecret(flow, kind);
+                askForChannelSecret(flow, kind);
+            }
+        };
+        auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::CardError);
+        EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+    }
+}
+
+TEST(RawCryptoFlow, AFailedChannelSecretPrompterIsNotAskedForThePin)
+{
+    // The key resolved without the channel the prompter failed on (another
+    // candidate carried it). The PIN window would go to the same prompter.
+    Harness h;
+    h.prompter.channelSecretResult = PromptResult{PromptStatus::Error, std::nullopt, "prompter gone"};
+    auto flow = h.make();
+    h.onPreflight = [&] { askForChannelSecret(flow, LibreSCRS::Auth::PaceSecretKind::Can); };
+    auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+    EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::CardError);
+    EXPECT_EQ(h.prompter.channelSecretCalls, 1);
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.opCalls, 0);
+
+    // A prompter too old for the channel-secret window answered at once and
+    // can still show the PIN window.
+    Harness old;
+    old.prompter.channelSecretResult = PromptResult{PromptStatus::HelperTooOld, std::nullopt, ""};
+    auto oldFlow = old.make();
+    old.onPreflight = [&] { askForChannelSecret(oldFlow, LibreSCRS::Auth::PaceSecretKind::Can); };
+    EXPECT_EQ(oldFlow.runSign(Mechanism::EcdsaSign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    EXPECT_EQ(old.prompter.pinCalls, 1);
 }
 
 TEST(RawCryptoFlow, PrompterErrorMapsCardError)

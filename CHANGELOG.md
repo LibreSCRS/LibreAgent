@@ -462,6 +462,22 @@ Three targets ship, each independently usable:
   prompt.** Nothing reaches the card; key activation used to send an empty
   VERIFY.
 
+- **A PIN, CAN or MRZ window that closes without an answer during a raw
+  signature, decryption or key agreement ends the request as `Cancelled`**
+  (`CKR_FUNCTION_CANCELED` from the PKCS#11 module), whether you dismissed it
+  or its time ran out. An expired PIN window, and a CAN or MRZ window closed
+  either way, used to end as `CommunicationError` or `KeyNotFound`, which a
+  client reads as a failed device: it reconnected, asked again, and the person
+  who had walked away found one window after another. These three requests
+  answer at once and have no separate name for an expired window; every other
+  operation still reports one as `EntryExpired`. A prompter that fails, never
+  answers or is too old to show the window ends the request as
+  `CommunicationError` whichever of the three windows it was. On the CAN or
+  MRZ window that used to be `KeyNotFound`, and where the PIN had already
+  been verified the verification was dropped and a second window raised. A
+  prompter that broke or never answered is not asked again by the same
+  request.
+
 - **Raw signature and decryption requests carry a required `mech`**; the agent
   runs exactly that mechanism, and checks it against the key, the input's
   length and a key agreement's peer point. A mismatch — and an RSA mechanism
