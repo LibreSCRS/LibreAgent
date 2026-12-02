@@ -4,10 +4,13 @@
 #include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h>
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
+#include "util/Sha256Hex.h"
 
 #include <gtest/gtest.h>
 #include <chrono>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -65,6 +68,28 @@ CardReadSnapshot makeSnap(std::string cardType)
                                        .binaryValue = {0xFF, 0xD8, 0xFF, 0xE0}}}});
     return snap;
 }
+
+// Two certificates with their DER, each certId the SHA-256 of its DER as a real
+// read produces it: the DER is found by certId, so any other id never matches.
+struct CertsWithDer
+{
+    std::vector<std::uint8_t> derA{0x30, 0x03, 0x02, 0x01, 0x0A};
+    std::vector<std::uint8_t> derB{0x30, 0x03, 0x02, 0x01, 0x0B};
+    std::string idA = LibreSCRS::Agent::sha256Hex(derA);
+    std::string idB = LibreSCRS::Agent::sha256Hex(derB);
+
+    [[nodiscard]] std::vector<CertSnapshot> certs() const
+    {
+        auto a = makeCerts(idA);
+        auto b = makeCerts(idB);
+        a.push_back(std::move(b.front()));
+        return a;
+    }
+    [[nodiscard]] std::vector<std::vector<std::uint8_t>> ders() const
+    {
+        return {derA, derB};
+    }
+};
 
 } // namespace
 
@@ -162,7 +187,7 @@ TEST(CardReadCache, GetCertificatesReturnsNulloptWhenAbsent)
 TEST(CardReadCache, PutThenGetCertificatesWithinWindowReturnsCerts)
 {
     CardReadCache cache(30s);
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
     auto fetched = cache.getCertificates("card-A");
     ASSERT_TRUE(fetched.has_value());
     ASSERT_EQ(fetched->size(), 1u);
@@ -172,7 +197,7 @@ TEST(CardReadCache, PutThenGetCertificatesWithinWindowReturnsCerts)
 TEST(CardReadCache, GetCertificatesAfterTtlReturnsNullopt)
 {
     CardReadCache cache(10ms);
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
     std::this_thread::sleep_for(50ms);
     EXPECT_FALSE(cache.getCertificates("card-A").has_value()) << "certs past TTL must not be returned";
 }
@@ -180,7 +205,7 @@ TEST(CardReadCache, GetCertificatesAfterTtlReturnsNullopt)
 TEST(CardReadCache, InvalidateDropsCertificates)
 {
     CardReadCache cache(30s);
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
     cache.invalidate("card-A");
     EXPECT_FALSE(cache.getCertificates("card-A").has_value());
 }
@@ -188,8 +213,8 @@ TEST(CardReadCache, InvalidateDropsCertificates)
 TEST(CardReadCache, PutCertificatesReplacesExistingCerts)
 {
     CardReadCache cache(30s);
-    cache.putCertificates("card-A", makeCerts("first"));
-    cache.putCertificates("card-A", makeCerts("second"));
+    cache.putCertificates("card-A", makeCerts("first"), {});
+    cache.putCertificates("card-A", makeCerts("second"), {});
     auto a = cache.getCertificates("card-A");
     ASSERT_TRUE(a.has_value());
     ASSERT_EQ(a->size(), 1u);
@@ -202,7 +227,7 @@ TEST(CardReadCache, IdentityAndCertificatesCoexistUnderOneKey)
 {
     CardReadCache cache(30s);
     cache.put("card-A", makeSnap("rs-eid"));
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     auto id = cache.get("card-A");
     auto certs = cache.getCertificates("card-A");
@@ -222,7 +247,7 @@ TEST(CardReadCache, GettingCertificatesRefreshesTheSharedIdleWindow)
     auto now = std::make_shared<std::chrono::steady_clock::time_point>();
     CardReadCache cache(100ms, [now] { return *now; });
     cache.put("card-A", makeSnap("rs-eid"));
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     *now += 80ms; // within window: a cert get returns AND slides the shared timer
     ASSERT_TRUE(cache.getCertificates("card-A").has_value());
@@ -239,7 +264,7 @@ TEST(CardReadCache, GettingCertificatesRefreshesTheSharedIdleWindow)
 TEST(CardReadCache, IdentityMissDoesNotEraseCachedCertificates)
 {
     CardReadCache cache(30s);
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     EXPECT_FALSE(cache.get("card-A").has_value()) << "identity was never cached for this card";
     auto certs = cache.getCertificates("card-A");
@@ -254,7 +279,7 @@ TEST(CardReadCache, IdentityMissDoesNotEraseCachedCertificates)
 TEST(CardReadCache, PutIdentityPreservesCachedCertificates)
 {
     CardReadCache cache(30s);
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
     cache.put("card-A", makeSnap("rs-eid")); // identity write AFTER certs
     auto certs = cache.getCertificates("card-A");
     ASSERT_TRUE(certs.has_value()) << "put(identity) must not clobber the cert half";
@@ -266,7 +291,7 @@ TEST(CardReadCache, CertificatesIdleBeyondWindowExpiresAndErasesEntry)
 {
     auto now = std::make_shared<std::chrono::steady_clock::time_point>();
     CardReadCache cache(100ms, [now] { return *now; });
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     *now += 200ms; // idle past the window
     EXPECT_FALSE(cache.getCertificates("card-A").has_value());
@@ -287,7 +312,7 @@ TEST(CardReadCache, NoIdleExpiryKeepsEntryForTheCardLifetime)
     auto now = std::make_shared<std::chrono::steady_clock::time_point>();
     CardReadCache cache(CardReadCache::kNoIdleExpiry, [now] { return *now; });
     cache.put("card-A", makeSnap("rs-eid"));
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     // A card seated all day, never browsed: far past any ordinary idle window.
     *now += 24h;
@@ -307,7 +332,7 @@ TEST(CardReadCache, RetireDropsTheEntry)
 {
     CardReadCache cache;
     cache.put("card-A", makeSnap("rs-eid"));
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     cache.retire("card-A");
 
@@ -332,7 +357,7 @@ TEST(CardReadCache, PutCertificatesAfterRetireIsDropped)
     CardReadCache cache;
     cache.retire("card-A");
 
-    cache.putCertificates("card-A", makeCerts("abc123"));
+    cache.putCertificates("card-A", makeCerts("abc123"), {});
 
     EXPECT_FALSE(cache.getCertificates("card-A").has_value());
 }
@@ -373,4 +398,83 @@ TEST(CardReadCache, ClearForgetsRetiredKeys)
     cache.put("card-A", makeSnap("rs-eid"));
 
     EXPECT_TRUE(cache.get("card-A").has_value());
+}
+
+// --- the DER of each certificate, kept from the read that fetched it ---------
+
+TEST(CardReadCache, CertificateDerWrittenWithTheCertificatesIsServedByCertId)
+{
+    CardReadCache cache(30s);
+    const CertsWithDer f;
+    cache.putCertificates("card-A", f.certs(), f.ders());
+
+    const auto b = cache.certificateDer("card-A", f.idB);
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(*b, f.derB);
+    const auto a = cache.certificateDer("card-A", f.idA);
+    ASSERT_TRUE(a.has_value());
+    EXPECT_EQ(*a, f.derA);
+}
+
+TEST(CardReadCache, CertificateDerOfAnUnknownCertOrCardIsNullopt)
+{
+    CardReadCache cache(30s);
+    const CertsWithDer f;
+    cache.putCertificates("card-A", f.certs(), f.ders());
+
+    EXPECT_FALSE(cache.certificateDer("card-A", "0000").has_value()) << "an id no DER hashes to";
+    EXPECT_FALSE(cache.certificateDer("card-B", f.idA).has_value()) << "another card's entry is not this one";
+}
+
+TEST(CardReadCache, PutCertificatesReplacesTheDersToo)
+{
+    CardReadCache cache(30s);
+    const CertsWithDer f;
+    cache.putCertificates("card-A", f.certs(), f.ders());
+    cache.putCertificates("card-A", makeCerts(f.idB), {f.derB});
+
+    EXPECT_FALSE(cache.certificateDer("card-A", f.idA).has_value()) << "the replaced read's DER is gone";
+    EXPECT_TRUE(cache.certificateDer("card-A", f.idB).has_value());
+}
+
+TEST(CardReadCache, InvalidateDropsTheCertificateDer)
+{
+    CardReadCache cache(30s);
+    const CertsWithDer f;
+    cache.putCertificates("card-A", f.certs(), f.ders());
+    cache.invalidate("card-A");
+    EXPECT_FALSE(cache.certificateDer("card-A", f.idA).has_value());
+}
+
+TEST(CardReadCache, RetireDropsTheCertificateDer)
+{
+    CardReadCache cache(30s);
+    const CertsWithDer f;
+    cache.putCertificates("card-A", f.certs(), f.ders());
+    cache.retire("card-A");
+    EXPECT_FALSE(cache.certificateDer("card-A", f.idA).has_value());
+}
+
+TEST(CardReadCache, CertificateDerWrittenAfterRetireIsDropped)
+{
+    CardReadCache cache(30s);
+    const CertsWithDer f;
+    cache.retire("card-A");
+    cache.putCertificates("card-A", f.certs(), f.ders());
+    EXPECT_FALSE(cache.certificateDer("card-A", f.idA).has_value());
+}
+
+TEST(CardReadCache, CertificateDerRefreshesTheSharedIdleWindow)
+{
+    auto now = std::make_shared<std::chrono::steady_clock::time_point>();
+    CardReadCache cache(100ms, [now] { return *now; });
+    const CertsWithDer f;
+    cache.putCertificates("card-A", f.certs(), f.ders());
+
+    *now += 80ms;
+    ASSERT_TRUE(cache.certificateDer("card-A", f.idA).has_value());
+    *now += 70ms; // 150 ms since the write, 70 ms since the DER was served
+    EXPECT_TRUE(cache.getCertificates("card-A").has_value()) << "serving a DER keeps the entry warm";
+    *now += 200ms;
+    EXPECT_FALSE(cache.certificateDer("card-A", f.idA).has_value()) << "an idle entry expires with its DER";
 }

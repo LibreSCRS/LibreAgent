@@ -10,6 +10,7 @@
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
 #include <LibreSCRS/CancelToken.h>
+#include <LibreSCRS/Logging.h>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -171,7 +172,15 @@ void AgentCore::exportCertDerOnWorker(const std::string& reader, const std::stri
         done(std::nullopt);
         return;
     }
-    // Async hop: enqueue the read on the worker and return the caller thread
+    // The certificate read of this card kept each cert's DER: answer from it,
+    // inline, without the card and without waiting behind the reader's queue.
+    // Same match rule as the card path below (SHA-256 of the DER == certId).
+    if (auto der = cardReadCache().certificateDer(rc->cardKey, certId)) {
+        log::infof("certder: served from the certificate read cert={}", certId.substr(0, 8));
+        done(std::move(der));
+        return;
+    }
+    // Miss -- async hop: enqueue the read on the worker and return the caller thread
     // immediately. The closure runs the export ON THE WORKER THREAD and invokes
     // @p done there; it value-captures certId + owns @p done, so both stay valid
     // after the enqueuing frame is gone. A backpressure rejection drops the
@@ -285,10 +294,11 @@ Pkcs11Broker::Deps AgentCore::makeBrokerDeps(Pkcs11Broker::ResolveCardKeySeam re
         .publicKey =
             [this](const std::string& reader, const std::string& certId,
                    std::function<void(std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>)> done) {
-                // Public data: export the cert DER (same worker-thread path as
-                // CertDer), then read the key off its SubjectPublicKeyInfo on the
-                // worker -- RSA (rsaEncryption) or EC on a NIST curve. Any other
-                // key has no public key on this surface.
+                // Public data: export the cert DER (same path as CertDer: from
+                // the certificate read when it kept it, else on the worker), then
+                // read the key off its SubjectPublicKeyInfo -- RSA (rsaEncryption)
+                // or EC on a NIST curve. Any other key has no public key on this
+                // surface.
                 exportCertDerOnWorker(reader, certId,
                                       [done = std::move(done)](std::optional<std::vector<std::uint8_t>> der) {
                                           if (!der) {

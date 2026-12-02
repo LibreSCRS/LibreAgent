@@ -83,9 +83,11 @@ void ReadCertificatesOperation::doWork()
         return;
     }
 
-    // Populate the cache so the next read serves from RAM. Past the
-    // shutdownRequested() gate above, so it never writes during teardown.
-    m_deps.readCache.putCertificates(m_deps.cardKey, result.certs);
+    // Populate the cache so the next read serves from RAM, and so does a request
+    // for one of these certs' DER. Past the shutdownRequested() gate above, so
+    // it never writes during teardown; before the result, so a client that asks
+    // for a DER as soon as it has the list finds it here.
+    m_deps.readCache.putCertificates(m_deps.cardKey, result.certs, std::move(result.derBytes));
 
     // Emit the typed certificate result BEFORE Finished (strict ordering
     // contract). Inline, but a channel can still fail to encode or post it:

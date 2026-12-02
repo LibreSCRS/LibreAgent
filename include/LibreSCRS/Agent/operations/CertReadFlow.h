@@ -10,6 +10,7 @@
 #include <LibreSCRS/Agent/operations/Seams.h>
 #include <LibreSCRS/Auth/CredentialProvider.h>
 #include <LibreSCRS/CancelToken.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -67,6 +68,11 @@ public:
         Outcome outcome{Outcome::Error};
         ErrorCode code{ErrorCode::CommunicationError};
         std::vector<CertSnapshot> certs;
+        // The DER each cert was read as, index-aligned with `certs` (as
+        // CertReadOutcome::derBytes). Agent-internal: kept in the read cache so
+        // a later request for a cert's DER does not read the card again; never
+        // the wire.
+        std::vector<std::vector<std::uint8_t>> derBytes;
         // Candidate plugin list resolved for the held session. Threaded for
         // capability-aware routing; not consumed by the current single-seam read.
         CandidateList candidates;

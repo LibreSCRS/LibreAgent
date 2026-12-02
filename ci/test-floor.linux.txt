@@ -3,7 +3,7 @@
 # line in the change that adds tests; lowering one needs a reason.
 AddressedCancelTest 5
 AgentCoreQuiesceTest 9
-AgentCoreWiringTest 2
+AgentCoreWiringTest 4
 AgentShutdownUnderLoadTest 1
 AttemptContextTest 9
 AuthorizerTest 3
@@ -12,7 +12,7 @@ CacheScrubOnRemovalTest 4
 CallerLabelTest 12
 CardKeyTrackerTest 9
 CardPluginRoutingTest 5
-CardReadCacheTest 25
+CardReadCacheTest 32
 CardReadSnapshotTest 7
 CardResolutionPolicyTest 17
 CardSessionHolderTest 20
@@ -21,7 +21,7 @@ CborRelocationTest 3
 CborRoundTripTest 14
 CddlVocabularyTest 17
 CertDerExportTest 1
-CertReadFlowTest 25
+CertReadFlowTest 26
 ClientCodecTest 94
 ClientQtAgentActivationTest 11
 ClientQtAgentCardTest 52
@@ -112,7 +112,7 @@ PropertyChangedVocabGuardTest 2
 RateLimiterTest 4
 RawCryptoCaptureGuardTest 11
 RawCryptoFlowTest 44
-ReadCertificatesOperationTest 5
+ReadCertificatesOperationTest 6
 ReadIdentityOperationTest 12
 ReadTokenInfoOperationTest 6
 ReaderLabelsTest 19

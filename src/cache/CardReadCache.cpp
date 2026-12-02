@@ -3,6 +3,7 @@
 #include <LibreSCRS/Agent/cache/CardReadCache.h>
 
 #include <LibreSCRS/Agent/SecureZero.h>
+#include "operations/CertDerExport.h"
 
 #include <cstdint>
 #include <string>
@@ -42,6 +43,10 @@ void CardReadCache::cleanseIdentity(Entry& entry) noexcept
 
 void CardReadCache::cleanseCerts(Entry& entry) noexcept
 {
+    for (auto& der : entry.certDers) {
+        secureZero(der);
+    }
+    entry.certDers.clear();
     if (!entry.certs) {
         return;
     }
@@ -108,18 +113,21 @@ std::optional<CardReadSnapshot> CardReadCache::get(const std::string& cardKey) c
     return entry->identity;
 }
 
-void CardReadCache::putCertificates(const std::string& cardKey, std::vector<CertSnapshot> certs)
+void CardReadCache::putCertificates(const std::string& cardKey, std::vector<CertSnapshot> certs,
+                                    std::vector<std::vector<std::uint8_t>> ders)
 {
     std::lock_guard lock(m_mutex);
     if (m_retired.contains(cardKey)) {
         Entry dropped;
         dropped.certs = std::move(certs);
+        dropped.certDers = std::move(ders);
         cleanseCerts(dropped);
         return;
     }
     Entry& entry = m_entries[cardKey];
     cleanseCerts(entry); // zeroize the cert half we are overwriting; identity survives
     entry.certs = std::move(certs);
+    entry.certDers = std::move(ders);
     entry.touchedAt = m_clock();
 }
 
@@ -132,6 +140,21 @@ std::optional<std::vector<CertSnapshot>> CardReadCache::getCertificates(const st
     }
     entry->touchedAt = m_clock(); // sliding window: shared with the identity half
     return entry->certs;
+}
+
+std::optional<std::vector<std::uint8_t>> CardReadCache::certificateDer(const std::string& cardKey,
+                                                                       const std::string& certId) const
+{
+    std::lock_guard lock(m_mutex);
+    Entry* entry = liveEntry(cardKey);
+    if (entry == nullptr) {
+        return std::nullopt;
+    }
+    auto der = Operations::matchCertDer(entry->certDers, certId);
+    if (der) {
+        entry->touchedAt = m_clock(); // sliding window: shared with both halves
+    }
+    return der;
 }
 
 void CardReadCache::invalidate(const std::string& cardKey)

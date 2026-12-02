@@ -5,6 +5,7 @@
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -17,18 +18,20 @@
 namespace LibreSCRS::Agent {
 
 // Per-card in-memory cache of one inserted card's reads: the identity snapshot
-// (which includes the face photo) and the enumerated signing certificates. Both
-// halves share one entry, so CardRemoved drops everything and a single sliding
-// idle window governs residency — read once per insertion, then serve browsing
-// and cert re-reads from RAM instead of re-walking the card.
+// (which includes the face photo) and the enumerated signing certificates with
+// the DER each was read as. Both halves share one entry, so CardRemoved drops
+// everything and a single sliding idle window governs residency — read once per
+// insertion, then serve browsing, cert re-reads and a certificate's DER from RAM
+// instead of re-walking the card.
 //
 // Residency follows active use: the window is refreshed on every successful get,
 // and an idle entry is erased + zeroized once it elapses. Every field buffer is
 // secureZero'd before a (half-)entry is dropped so no card PII lingers in
 // freed heap. Certificates are public but scrubbed uniformly. Never persisted.
 //
-// Thread-safe via an internal mutex. get()/getCertificates() are const but
-// self-clean expired entries (mutable map + clock).
+// Thread-safe via an internal mutex. get()/getCertificates()/certificateDer()
+// are const but self-clean expired entries (mutable map + clock). The DER
+// stays agent-side: CertSnapshot, the shape that reaches the wire, carries none.
 class CardReadCache
 {
 public:
@@ -57,9 +60,17 @@ public:
     [[nodiscard]] std::optional<CardReadSnapshot> get(const std::string& cardKey) const;
 
     // Certificate half: same window + scrub semantics, sharing the entry and the
-    // idle timer with the identity half.
-    void putCertificates(const std::string& cardKey, std::vector<CertSnapshot> certs);
+    // idle timer with the identity half. @p ders is the DER of the certificates
+    // the same read returned, written in the same step so the two never belong
+    // to different reads; it is looked up by certId, not by position.
+    void putCertificates(const std::string& cardKey, std::vector<CertSnapshot> certs,
+                         std::vector<std::vector<std::uint8_t>> ders);
     [[nodiscard]] std::optional<std::vector<CertSnapshot>> getCertificates(const std::string& cardKey) const;
+    // The DER whose SHA-256 is @p certId among those the last read of this card
+    // left (Operations::matchCertDer, the rule a read of the card answers by);
+    // refreshes the shared idle timer on a hit. nullopt when absent.
+    [[nodiscard]] std::optional<std::vector<std::uint8_t>> certificateDer(const std::string& cardKey,
+                                                                          const std::string& certId) const;
 
     void invalidate(const std::string& cardKey);
 
@@ -80,6 +91,8 @@ private:
     {
         std::optional<CardReadSnapshot> identity;
         std::optional<std::vector<CertSnapshot>> certs;
+        // Belongs to the cert half: written, replaced and scrubbed with it.
+        std::vector<std::vector<std::uint8_t>> certDers;
         std::chrono::steady_clock::time_point touchedAt;
     };
 

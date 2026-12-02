@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -58,9 +59,13 @@ public:
         if (const auto* certs = std::get_if<std::vector<CertSnapshot>>(&result)) {
             captured = *certs;
         }
+        if (onResult) {
+            onResult();
+        }
         return deliver;
     }
-    bool deliver = true; ///< false models a channel that fails to encode or post
+    bool deliver = true;            ///< false models a channel that fails to encode or post
+    std::function<void()> onResult; ///< runs as the result is emitted, before Finished
     std::vector<EmittedFinish> finishes;
     std::optional<std::vector<CertSnapshot>> captured;
 };
@@ -169,7 +174,7 @@ private:
 TEST(ReadCertificatesOperation, CacheHitSkipsFlowAndEmitsCertificates)
 {
     CardReadCache readCache;
-    readCache.putCertificates("card-A", certsFixture());
+    readCache.putCertificates("card-A", certsFixture(), {});
     auto holder = makeUnusedHolder();
     UnusedCertReader certReader;
     UnusedTrustVerifier trustVerifier;
@@ -467,4 +472,64 @@ TEST(ReadCertificatesOperation, ARsaPssAnswerAfterAReadThePluginFailsIsEmpty)
     const auto ids = broker.pssCertificates("reader", kModule);
     ASSERT_TRUE(ids.has_value());
     EXPECT_TRUE(ids->empty());
+}
+
+// The read leaves each certificate's DER in the cache, found by its certId, and
+// it is there by the time the client sees the result: a client that asks for a
+// DER the moment it has the list is answered from the read, not from the card.
+TEST(ReadCertificatesOperation, AReadLeavesEachCertificatesDerInTheCacheBeforeTheResult)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    LibreSCRS::Plugin::CertificateData rsa;
+    rsa.derBytes = T::selfSignedCert(T::rsaKey().get(), "Rsa", "critical,digitalSignature");
+    rsa.keyFID = std::uint16_t{0x9A};
+    LibreSCRS::Plugin::CertificateData ec;
+    ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec", "critical,digitalSignature");
+    ec.keyFID = std::uint16_t{0x47};
+    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{rsa, ec});
+    const auto rsaId = LibreSCRS::Agent::sha256Hex(rsa.derBytes);
+    const auto ecId = LibreSCRS::Agent::sha256Hex(ec.derBytes);
+
+    CardReadCache readCache;
+    auto holder = makeHolderOver(plugin);
+    LmCertificateReader certReader;
+    FixedTrustVerifier trustVerifier;
+    UnusedPrompter prompter;
+    PromptSerializer serializer;
+    CredentialCache credCache;
+    auto adaptor = std::make_unique<FakeOperationChannel>();
+    auto* raw = adaptor.get();
+    bool derAtResult = false;
+    raw->onResult = [&] {
+        const auto atResult = readCache.certificateDer("card-A", rsaId);
+        derAtResult = atResult.has_value() && *atResult == rsa.derBytes;
+    };
+    ReadCertificatesOperation op(std::move(adaptor),
+                                 ReadCertificatesOperation::Deps{
+                                     .holder = holder.get(),
+                                     .certReader = certReader,
+                                     .trustVerifier = trustVerifier,
+                                     .prompter = prompter,
+                                     .serializer = serializer,
+                                     .credentials = credCache,
+                                     .readCache = readCache,
+                                     .cardKey = "card-A",
+                                     .readerName = "FakeReader",
+                                     .requester = "test",
+                                     .artifact = "certificates",
+                                     .refusalGenerationAtPublish = LibreSCRS::Agent::PublishedRefusalGeneration{0},
+                                 },
+                                 std::make_shared<OperationState>());
+    op.runOnWorker();
+
+    ASSERT_EQ(raw->finishes.size(), 1u);
+    ASSERT_EQ(raw->finishes[0].status, static_cast<std::uint32_t>(OperationStatus::Ok));
+    EXPECT_TRUE(derAtResult) << "the DER is in the cache before the result reaches the client";
+    const auto rsaDer = readCache.certificateDer("card-A", rsaId);
+    ASSERT_TRUE(rsaDer.has_value());
+    EXPECT_EQ(*rsaDer, rsa.derBytes);
+    const auto ecDer = readCache.certificateDer("card-A", ecId);
+    ASSERT_TRUE(ecDer.has_value());
+    EXPECT_EQ(*ecDer, ec.derBytes);
+    EXPECT_EQ(plugin->m_readCalls, 1) << "one read of the card";
 }

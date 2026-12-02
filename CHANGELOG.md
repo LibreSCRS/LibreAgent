@@ -478,6 +478,17 @@ Three targets ship, each independently usable:
   prompter that broke or never answered is not asked again by the same
   request.
 
+- **A certificate's DER and public key are answered from the read that
+  fetched the certificates.** The agent keeps the DER of every certificate a
+  certificate read returned, for as long as the card stays inserted, and
+  answers `GetCertDer` / `CertDer` and `PublicKey` from it at once, without
+  the card and without waiting behind other work on the reader. Each such
+  request used to read every certificate off the card again, behind whatever
+  the reader was doing, and a client with a short deadline — a host
+  publishing the card's identities right after insertion — gave up and left
+  them unpublished. A certificate the read did not return still goes to the
+  card as before.
+
 - **Raw signature and decryption requests carry a required `mech`**; the agent
   runs exactly that mechanism, and checks it against the key, the input's
   length and a key agreement's peer point. A mismatch — and an RSA mechanism

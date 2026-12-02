@@ -304,6 +304,7 @@ agent_core_test(CardTypeArbitrationTest)
 # stable per-session key for routing, caching and holding, with no card I/O.
 foreach(_detached IN ITEMS
         AgentCoreQuiesceTest
+        AgentCoreWiringTest
         BatchSignFlowTest
         CardResolutionPolicyTest
         CardSessionHolderTest

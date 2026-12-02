@@ -239,7 +239,7 @@ CertSnapshot cachedCert(std::string certId, bool canSignPss)
 TEST(Pkcs11Broker, PssCertificatesNamesExactlyTheKeysThatSignRsaPss)
 {
     Harness h;
-    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true), cachedCert("pkcs1-only", false)});
+    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true), cachedCert("pkcs1-only", false)}, {});
     auto obj = h.make();
     const auto ids = obj.pssCertificates(kReader, appCaller());
     ASSERT_TRUE(ids.has_value());
@@ -254,13 +254,13 @@ TEST(Pkcs11Broker, PssCertificatesNamesExactlyTheKeysThatSignRsaPss)
 TEST(Pkcs11Broker, PssCertificatesOfACardWithNoSuchKeyIsAnEmptyAnswer)
 {
     Harness h;
-    h.readCache.putCertificates(kCacheKey, {cachedCert("pkcs1-only", false)});
+    h.readCache.putCertificates(kCacheKey, {cachedCert("pkcs1-only", false)}, {});
     auto obj = h.make();
     auto ids = obj.pssCertificates(kReader, appCaller());
     ASSERT_TRUE(ids.has_value());
     EXPECT_TRUE(ids->empty());
 
-    h.readCache.putCertificates(kCacheKey, {});
+    h.readCache.putCertificates(kCacheKey, {}, {});
     ids = obj.pssCertificates(kReader, appCaller());
     ASSERT_TRUE(ids.has_value()) << "a read that found no certificate is a completed read";
     EXPECT_TRUE(ids->empty());
@@ -285,7 +285,7 @@ TEST(Pkcs11Broker, PssCertificatesWithoutACompletedReadIsACardError)
 TEST(Pkcs11Broker, PssCertificatesWithNoCardIsUnknownCardAndNeverAsksTheCache)
 {
     Harness h;
-    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true)});
+    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true)}, {});
     h.cardKey = std::nullopt;
     auto obj = h.make();
     const auto ids = obj.pssCertificates(kReader, appCaller());

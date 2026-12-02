@@ -10,16 +10,28 @@
 // released its borrowed prompter share on destruction (reverse order, no leak).
 #include <LibreSCRS/Agent/AgentCore.h>
 #include <LibreSCRS/Agent/Identity.h>
+#include <LibreSCRS/Agent/Reply.h>
+#include <LibreSCRS/SmartCard/CardSession.h>
+#include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include "TestCertMint.h"
 #include "fakes/FakeAuthorizer.h"
+#include "fakes/FakeLogSink.h"
 #include "fakes/FakePrompter.h"
 #include "fakes/ScratchDir.h"
+#include "util/Sha256Hex.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace LibreSCRS::Agent;
@@ -140,9 +152,9 @@ TEST(AgentCoreWiring, TheBrokerReadsTheAggregatesOwnCertificateCache)
         signsPss.canSignPss = true;
         CertSnapshot other;
         other.certId = "pkcs1-only";
-        core.cardReadCache().putCertificates("card-K", {signsPss, other});
+        core.cardReadCache().putCertificates("card-K", {signsPss, other}, {});
         // Another card's entry is not this reader's answer.
-        core.cardReadCache().putCertificates("card-other", {other});
+        core.cardReadCache().putCertificates("card-other", {other}, {});
 
         const auto ids = core.pkcs11().pssCertificates("reader-A", caller);
         ASSERT_TRUE(ids.has_value());
@@ -153,4 +165,127 @@ TEST(AgentCoreWiring, TheBrokerReadsTheAggregatesOwnCertificateCache)
         EXPECT_EQ(unknown.error(), Pkcs11Broker::CryptoOutcome::UnknownCard);
     }
     fs::remove_all(dir);
+}
+
+namespace {
+
+// One card in "reader-A" under the cache key "card-K", and a session factory
+// that counts every session the reader's worker opens: a request answered
+// without the card opens none.
+struct CertDerCore
+{
+    std::filesystem::path dir = uniqueDir();
+    NeutralResolver resolver;
+    FakeAuthorizer authorizer;
+    std::shared_ptr<Operations::FakePrompter> prompter = std::make_shared<Operations::FakePrompter>();
+    FakeLogSink log; // declared before the core: it outlives every line the core writes
+    std::atomic<int> opens{0};
+    std::optional<AgentCore> core;
+
+    CertDerCore()
+    {
+        log.install();
+        core.emplace(
+            resolver, authorizer, prompter, dir / "agent.conf", dir / "cache",
+            [](const std::string& reader) -> std::optional<ReaderCard> {
+                if (reader != "reader-A") {
+                    return std::nullopt;
+                }
+                return ReaderCard{.readerId = ObjectId{3}, .readerName = "Reader A", .cardKey = "card-K"};
+            },
+            [](const std::string& reader) -> std::optional<ObjectId> {
+                return reader == "reader-A" ? std::optional<ObjectId>{ObjectId{7}} : std::nullopt;
+            });
+        core->operationManager().setSessionFactoryForTest(
+            [this](const std::string& name)
+                -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
+                opens.fetch_add(1);
+                return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(name);
+            });
+    }
+    ~CertDerCore()
+    {
+        core.reset();
+        std::filesystem::remove_all(dir);
+    }
+
+    [[nodiscard]] bool logged(const std::string& needle) const
+    {
+        for (const auto& [level, line] : log.lines) {
+            if (line.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+const Pkcs11Broker::Caller kCaller{.busName = CallerToken{":1.5"}, .label = "test"};
+
+} // namespace
+
+// After the certificates were read, CertDer and PublicKey are answered from what
+// the read kept: before the call returns, with no session opened and nothing
+// queued on the reader.
+TEST(AgentCoreWiring, CertDerAndPublicKeyAfterAReadAreAnsweredWithoutTheCard)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using CO = Pkcs11Broker::CryptoOutcome;
+    CertDerCore h;
+    const auto der = T::selfSignedCert(T::rsaKey().get(), "Rsa", "critical,digitalSignature");
+    const auto certId = sha256Hex(der);
+    CertSnapshot snap;
+    snap.certId = certId;
+    h.core->cardReadCache().putCertificates("card-K", {snap}, {der});
+
+    std::optional<std::vector<std::uint8_t>> got;
+    std::optional<CO> derFailure;
+    h.core->pkcs11().certDer("reader-A", certId, kCaller,
+                             Reply<CO, std::vector<std::uint8_t>>{[&](const std::vector<std::uint8_t>& d) { got = d; },
+                                                                  [&](CO oc) { derFailure = oc; }, CO::CardError});
+    ASSERT_TRUE(got.has_value()) << "CertDer is answered before the call returns";
+    EXPECT_EQ(*got, der);
+    EXPECT_FALSE(derFailure.has_value());
+
+    bool keyAnswered = false;
+    std::optional<CO> keyFailure;
+    h.core->pkcs11().publicKey(
+        "reader-A", certId, kCaller,
+        Reply<CO, Pkcs11Broker::PublicKey>{[&](const Pkcs11Broker::PublicKey&) { keyAnswered = true; },
+                                           [&](CO oc) { keyFailure = oc; }, CO::CardError});
+    EXPECT_TRUE(keyAnswered) << "PublicKey is answered before the call returns";
+    EXPECT_FALSE(keyFailure.has_value());
+
+    EXPECT_EQ(h.opens.load(), 0) << "no session is opened for data the read already fetched";
+    EXPECT_TRUE(h.logged("certder: served from the certificate read cert=" + certId.substr(0, 8)));
+}
+
+// A certificate the read did not keep goes to the card as before: on the
+// reader's worker thread, through a session.
+TEST(AgentCoreWiring, CertDerTheReadDidNotKeepGoesToTheCardOnTheWorker)
+{
+    using CO = Pkcs11Broker::CryptoOutcome;
+    CertDerCore h;
+
+    std::mutex m;
+    std::condition_variable cv;
+    bool answered = false;
+    std::thread::id answeredOn;
+    const auto callerThread = std::this_thread::get_id();
+    auto note = [&] {
+        std::lock_guard lk(m);
+        answered = true;
+        answeredOn = std::this_thread::get_id();
+        cv.notify_all();
+    };
+    h.core->pkcs11().certDer("reader-A", std::string(64, 'a'), kCaller,
+                             Reply<CO, std::vector<std::uint8_t>>{[&](const std::vector<std::uint8_t>&) { note(); },
+                                                                  [&](CO) { note(); }, CO::CardError});
+    std::unique_lock lk(m);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds{5}, [&] { return answered; }));
+    EXPECT_NE(answeredOn, callerThread) << "a miss is answered on the reader's worker";
+    EXPECT_EQ(h.opens.load(), 1) << "a miss reads the card through a session";
+    lk.unlock();
+    h.core.reset(); // joins the worker, so the log is read with no writer left
+    EXPECT_FALSE(h.logged("certder: served from the certificate read"));
 }

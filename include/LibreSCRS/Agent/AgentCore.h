@@ -242,10 +242,11 @@ private:
     // initializer, when every member it reads is already constructed.
     [[nodiscard]] Pkcs11Broker::Deps makeBrokerDeps(Pkcs11Broker::ResolveCardKeySeam resolveCardKey);
 
-    // Enqueue a certificate-DER read on the resolved reader's worker; @p done is
-    // fulfilled exactly once (inline nullopt on an unresolved reader, on the
-    // worker with the export result otherwise, or fail-closed via the deferred
-    // reply when a backpressure rejection drops the closure).
+    // Serve a certificate's DER from the read that fetched it, else enqueue a
+    // certificate-DER read on the resolved reader's worker; @p done is fulfilled
+    // exactly once (inline with the cached DER, inline nullopt on an unresolved
+    // reader, on the worker with the export result otherwise, or fail-closed via
+    // the deferred reply when a backpressure rejection drops the closure).
     void exportCertDerOnWorker(const std::string& reader, const std::string& certId,
                                std::function<void(std::optional<std::vector<std::uint8_t>>)> done);
 

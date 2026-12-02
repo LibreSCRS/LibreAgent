@@ -233,6 +233,18 @@ TEST(CertReadFlow, HappyPathReturnsParsedCerts)
         << "the flow installs a credential provider on the held session (reset to a stateless no-op on exit)";
 }
 
+// The DER the read fetched travels with the result, one per cert and in the
+// same order, so the caller can keep it instead of reading the card again.
+TEST(CertReadFlow, ResultCarriesEachCertsDerAlignedWithTheCerts)
+{
+    Harness h;
+    auto result = h.make().run();
+    ASSERT_EQ(result.outcome, CertReadFlow::Outcome::Ok);
+    ASSERT_EQ(result.derBytes.size(), result.certs.size());
+    EXPECT_EQ(result.derBytes[0], (std::vector<std::uint8_t>{0xAA}));
+    EXPECT_EQ(result.derBytes[1], (std::vector<std::uint8_t>{0xBB}));
+}
+
 TEST(CertReadFlow, OpenErrorMapsToCommunicationError)
 {
     Harness h;
