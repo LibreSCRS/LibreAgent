@@ -12,6 +12,7 @@
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
 #include <LibreSCRS/Auth/ErrorKeys.h>
+#include <LibreSCRS/Certificate/ParsedCertificate.h>
 #include <LibreSCRS/Secure/String.h>
 #include <atomic>
 #include <cstdint>
@@ -245,6 +246,15 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         return makeError(Outcome::CardError, "pkcs11: no operation wired for the request");
     }
 
+    // A signature with a key whose certificate is qualified for electronic
+    // signatures is named so in the PIN prompt: on a card where one PIN
+    // unlocks every key, the prompt is the only place the holder sees it.
+    const bool qualified = op == Op::Sign && [&] {
+        const auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(checked.key->cert.derBytes);
+        return parsed.has_value() && parsed->isQualifiedESignature();
+    }();
+    const char* const pinArtifact = qualified ? "pkcs11-qualified" : artifact;
+
     // Collect the PIN-as-consent from the agent prompter + drive the watchdog
     // phases. Returns {Ok, pin} on success; on cancel/prompter-failure returns a
     // non-Ok PromptStatus and the caller maps it. The PIN is owned by the caller's
@@ -253,7 +263,7 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         SerializingPrompter gated{serializer, prompter, token, cardKey};
         PromptOptions opts;
         opts.requester = requester;
-        opts.artifact = artifact;
+        opts.artifact = pinArtifact;
         phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
         // SerializingPrompter reports an empty answer as Cancelled, so a PIN
         // that gets past here is never empty.

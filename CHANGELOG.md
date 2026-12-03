@@ -7,6 +7,13 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **A signature with a qualified key says so in the PIN prompt.** When a
+  PKCS#11 or Keychain signature uses a key whose certificate is qualified for
+  electronic signatures (`ParsedCertificate::isQualifiedESignature()`), the
+  prompt carries the operation token `pkcs11-qualified` instead of `pkcs11`.
+  On a card where one PIN unlocks every key, the prompt is the only place the
+  holder learns that the signature is a qualified one.
+
 - **The agent says when a quiesce ends.** The socket wire gains the event
   `AgentResumed { reason }` (same `quiesce-reason` as `AgentQuiesced`), and the
   D-Bus `org.librescrs.Agent.Manager1` gains the signals `Quiesced(u reason)`
