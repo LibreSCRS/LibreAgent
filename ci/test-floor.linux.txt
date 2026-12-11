@@ -90,7 +90,7 @@ MrzPayloadTest 18
 ObjectRegistryTest 16
 OperationBaseTest 8
 OperationLauncherTest 24
-OperationManagerTest 73
+OperationManagerTest 75
 OperationPhaseTest 2
 OperationStateTest 8
 PinChangeFlowTest 30

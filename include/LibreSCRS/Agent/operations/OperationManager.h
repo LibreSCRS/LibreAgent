@@ -118,9 +118,20 @@ public:
             m_byId.emplace(id, op.get());
         }
         Follower follower;
+        std::unique_ptr<OperationBase> refused;
         {
             std::lock_guard lock(worker->mutex);
-            follower = enqueueLocked(*worker, std::move(op));
+            if (worker->stopping) {
+                refused = std::move(op); // removeReader took the worker after workerFor
+            } else {
+                follower = enqueueLocked(*worker, std::move(op));
+            }
+        }
+        if (refused) {
+            // Ended as the card-removal hook ends a queued op, and handed to the
+            // cleanup grace: the caller gets the path only after this returns.
+            endQueuedOp(std::move(refused), &OperationBase::finishCardRemoved, EndShape::HandOff);
+            return id;
         }
         releaseFollower(std::move(follower)); // off every lock: it can emit
         return id;
@@ -365,6 +376,17 @@ public:
         std::lock_guard lk(handle->mutex);
         return handle->background == nullptr;
     }
+    // The same gap for enqueueOnReaderWorker: a card call reaching a stopped
+    // worker must not land in its queue. True iff the queue stayed empty.
+    [[nodiscard]] bool cardCallOnStoppedWorkerDroppedForTest(ObjectId reader,
+                                                             std::function<void(CardSessionHolder&)> fn)
+    {
+        auto handle = workerFor(reader, std::string{});
+        removeReader(reader);
+        static_cast<void>(enqueueCardCall(handle, std::move(fn)));
+        std::lock_guard lk(handle->mutex);
+        return handle->queue.empty();
+    }
     // Run ONE synchronous cleanup-grace sweep aging out EVERY finished op (grace 0),
     // exercising the exact scrub the 5 s cleanup worker runs — so a test can assert
     // the normal-completion route scrubs all three tracking tables (not just m_byId)
@@ -567,6 +589,9 @@ private:
     // is refused or replaced is destroyed after every lock is released.
     void installBackground(std::shared_ptr<ReaderWorker> worker, std::unique_ptr<OperationBase> op,
                            std::chrono::steady_clock::duration settle);
+    // enqueueOnReaderWorker after the worker is resolved: queue @p fn on @p worker.
+    [[nodiscard]] bool enqueueCardCall(const std::shared_ptr<ReaderWorker>& worker,
+                                       std::function<void(CardSessionHolder&)> fn);
     [[nodiscard]] OperationId nextOperationId();
 
     // Tear a worker down without ever blocking the caller. If the worker

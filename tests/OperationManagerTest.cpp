@@ -2110,3 +2110,45 @@ TEST(OperationManagerCardRemoved, AnotherReadersOperationsAreNotTouched)
     ASSERT_TRUE(waitUntil([&] { return otherQueued.flags->returned.load(); }));
     EXPECT_TRUE(completedAs(otherQueued, OperationStatus::Ok, ErrorCode::None));
 }
+
+// --- Work that reaches a worker its reader's removal has already stopped -------
+
+// publish takes the reader's worker first, builds the operation, then queues it.
+// A reader removed in between hands publish a worker that will never run again
+// and is gone from the map, so the operation ends there, as CardRemoved, and is
+// handed to the cleanup grace like any finished operation: the caller gets its
+// path back only after this, so the object must still be there to read. The
+// worker thread's own exit drain would catch an op queued while it is still
+// winding down, so the gap is measured after the thread is gone: then the queue
+// is freed with the worker, unfinished.
+TEST(OperationManagerStoppedWorker, APublishAfterTheReaderIsRemovedEndsAsCardRemoved)
+{
+    OperationManager mgr{nullptr};
+    Rig rig;
+    const CallerToken caller{":1.700"};
+    const OperationId id = mgr.publish(ObjectId{1}, "FakeReader", caller, [&](CardSessionHolder*, OperationId) {
+        mgr.removeReader(ObjectId{1});
+        std::this_thread::sleep_for(100ms); // the stopped worker's thread drains and exits
+        return makeProbe(rig);
+    });
+
+    EXPECT_TRUE(completedAs(rig, OperationStatus::Error, ErrorCode::CardRemoved));
+    EXPECT_FALSE(rig.flags->started.load()) << "a stopped worker runs nothing";
+    EXPECT_TRUE(mgr.isIdTrackedForTest(id)) << "still readable for the caller during the cleanup grace";
+    mgr.runCleanupSweepForTest();
+    EXPECT_FALSE(mgr.isIdTrackedForTest(id));
+    EXPECT_FALSE(mgr.isSenderTrackedForTest(caller));
+}
+
+// The same gap on the asynchronous card-call route: the call is dropped unrun,
+// so the reply it carries fails closed now instead of waiting in a dead queue.
+TEST(OperationManagerStoppedWorker, ACardCallAfterTheReaderIsRemovedIsDroppedUnrun)
+{
+    OperationManager mgr{nullptr};
+    std::atomic<bool> ran{false};
+    auto reply = std::make_shared<int>(0); // stands in for the deferred reply the closure owns
+    EXPECT_TRUE(
+        mgr.cardCallOnStoppedWorkerDroppedForTest(ObjectId{1}, [&ran, reply](CardSessionHolder&) { ran = true; }));
+    EXPECT_FALSE(ran.load());
+    EXPECT_EQ(reply.use_count(), 1) << "the closure, and the reply it carries, is destroyed";
+}

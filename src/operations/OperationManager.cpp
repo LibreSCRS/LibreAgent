@@ -702,7 +702,12 @@ bool OperationManager::enqueueOnReaderWorker(ObjectId reader, const std::string&
     // Pass the REAL reader name: workerFor only consults it when CREATING
     // the worker, so a first-touch async op does not build the cached holder with
     // an empty name (which would fail every CardSession::open on it).
-    auto worker = workerFor(reader, readerName);
+    return enqueueCardCall(workerFor(reader, readerName), std::move(fn));
+}
+
+bool OperationManager::enqueueCardCall(const std::shared_ptr<ReaderWorker>& worker,
+                                       std::function<void(CardSessionHolder&)> fn)
+{
     // Backpressure: reject (the caller maps false to a retryable rate-limited
     // error) before building the op so a flooding client cannot spawn unbounded
     // per-reader queue depth. Checked under the worker mutex that guards the queue
@@ -713,8 +718,16 @@ bool OperationManager::enqueueOnReaderWorker(ObjectId reader, const std::string&
         if (worker->queue.size() >= kMaxQueuedOpsPerReader) {
             return false;
         }
-        worker->queue.push_back(std::move(op));
-        worker->cv.notify_one();
+        if (!worker->stopping) {
+            worker->queue.push_back(std::move(op));
+            worker->cv.notify_one();
+        }
+    }
+    if (op) {
+        // The worker is stopping (removeReader took it after workerFor) and its
+        // thread may be past its exit drain. Dropped unrun: the closure's reply
+        // fails closed now. Untracked and with no bus object, so no hand-off.
+        endQueuedOp(std::move(op), &OperationBase::finishCardRemoved, EndShape::Destroy);
     }
     return true;
 }
@@ -799,7 +812,8 @@ void OperationManager::abandonOrJoin(std::shared_ptr<ReaderWorker> worker) noexc
         //
         // MOVE the queued ops out under worker->mutex so ONLY this thread owns
         // them afterwards: the worker has already been removed from m_workers
-        // (no new enqueues), and it is either wedged in doWork() (not touching
+        // (an enqueue that resolved it earlier sees `stopping` and ends its op
+        // itself), and it is either wedged in doWork() (not touching
         // the queue) or parked in cv.wait — neither pops the queue, and the
         // detached-worker exit path (workerLoop) only ever drains a queue it
         // owns, which after this move is empty. So no other thread can free or
