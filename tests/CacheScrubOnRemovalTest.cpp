@@ -172,3 +172,25 @@ TEST(CacheScrubOnRemoval, RemovalRetiresTheReadCacheKey)
 
     EXPECT_FALSE(readCache.get(cardPath).has_value()) << "a put after the removal hook must be dropped";
 }
+
+// The same late write for the credential caches: an operation that finishes after
+// the removal hook must not leave a secret, a refusal or a credential list under
+// the dead key.
+TEST(CacheScrubOnRemoval, RemovalRetiresTheCredentialKeys)
+{
+    CredentialCache credentials;
+    CardReadCache readCache;
+    CredentialSnapshotCache snapshots;
+    const std::string cardPath = "/org/librescrs/Agent/card/7";
+
+    invalidateCardRemovalCaches(credentials, readCache, snapshots, cardPath);
+    credentials.putCan(cardPath, Secret{"123456"});
+    credentials.putMrz(cardPath, Secret{"MRZ"});
+    credentials.noteRefusal(cardPath);
+    static_cast<void>(snapshots.put(cardPath, CredentialSnapshot{}));
+
+    EXPECT_FALSE(credentials.getCan(cardPath).has_value());
+    EXPECT_FALSE(credentials.getMrz(cardPath).has_value());
+    EXPECT_EQ(credentials.refusalGenerationFor(cardPath), 0U);
+    EXPECT_FALSE(snapshots.get(cardPath).has_value());
+}

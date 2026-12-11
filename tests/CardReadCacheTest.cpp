@@ -18,6 +18,7 @@ using LibreSCRS::Agent::CardReadCache;
 using LibreSCRS::Agent::CardReadSnapshot;
 using LibreSCRS::Agent::CertSnapshot;
 using LibreSCRS::Agent::FieldType;
+using LibreSCRS::Agent::RetiredKeys;
 using namespace std::chrono_literals;
 
 namespace {
@@ -377,7 +378,7 @@ TEST(CardReadCache, RetiredSetIsBoundedOldestFirst)
 {
     CardReadCache cache;
     const auto key = [](int i) { return "card-" + std::to_string(i); };
-    constexpr int capacity = static_cast<int>(CardReadCache::kRetiredCapacity);
+    constexpr int capacity = static_cast<int>(RetiredKeys::kCapacity);
     for (int i = 0; i <= capacity; ++i) {
         cache.retire(key(i));
     }

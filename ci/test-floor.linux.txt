@@ -8,7 +8,7 @@ AgentShutdownUnderLoadTest 1
 AttemptContextTest 9
 AuthorizerTest 3
 BatchSignFlowTest 19
-CacheScrubOnRemovalTest 4
+CacheScrubOnRemovalTest 5
 CallerLabelTest 12
 CardKeyTrackerTest 9
 CardPluginRoutingTest 5
@@ -56,13 +56,13 @@ ClientQtTransportParityTest 103
 ClientQtTypesTest 16
 ConfigStoreTest 32
 CredentialCacheRequestTest 46
-CredentialCacheTest 14
+CredentialCacheTest 18
 CredentialErrorMappingTest 6
 CredentialListFlowTest 9
 CredentialOperationContractTest 10
 CredentialRecordTest 17
 CredentialSeamTest 23
-CredentialSnapshotCacheTest 12
+CredentialSnapshotCacheTest 15
 CscaAnchorImportTest 47
 DerLengthTest 7
 ErrorTaxonomyTest 5

@@ -176,14 +176,7 @@ void CardReadCache::retire(const std::string& cardKey)
         scrub(it->second);
         m_entries.erase(it);
     }
-    if (!m_retired.insert(cardKey).second) {
-        return; // already remembered; keep its original place in the order
-    }
-    m_retiredOrder.push_back(cardKey);
-    if (m_retiredOrder.size() > kRetiredCapacity) {
-        m_retired.erase(m_retiredOrder.front());
-        m_retiredOrder.pop_front();
-    }
+    m_retired.add(cardKey);
 }
 
 void CardReadCache::clear()
@@ -194,7 +187,6 @@ void CardReadCache::clear()
     }
     m_entries.clear();
     m_retired.clear();
-    m_retiredOrder.clear();
 }
 
 } // namespace LibreSCRS::Agent

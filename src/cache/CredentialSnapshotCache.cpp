@@ -79,6 +79,11 @@ CredentialSnapshotCache::Entry* CredentialSnapshotCache::liveEntry(const std::st
 std::uint64_t CredentialSnapshotCache::put(const std::string& cardKey, CredentialSnapshot snapshot)
 {
     std::lock_guard lock(m_mutex);
+    if (m_retired.contains(cardKey)) {
+        Entry dropped{.snapshot = std::move(snapshot), .touchedAt = {}};
+        scrub(dropped); // the card is gone: zero what the late list produced
+        return 0;
+    }
     const std::uint64_t version = m_nextVersion++;
     snapshot.version = version;
     Entry& entry = m_entries[cardKey]; // default-constructs an empty entry if absent
@@ -110,6 +115,16 @@ void CredentialSnapshotCache::invalidate(const std::string& cardKey)
     m_entries.erase(it);
 }
 
+void CredentialSnapshotCache::retire(const std::string& cardKey)
+{
+    std::lock_guard lock(m_mutex);
+    if (auto it = m_entries.find(cardKey); it != m_entries.end()) {
+        scrub(it->second);
+        m_entries.erase(it);
+    }
+    m_retired.add(cardKey);
+}
+
 void CredentialSnapshotCache::clear()
 {
     std::lock_guard lock(m_mutex);
@@ -117,6 +132,7 @@ void CredentialSnapshotCache::clear()
         scrub(entry);
     }
     m_entries.clear();
+    m_retired.clear();
 }
 
 } // namespace LibreSCRS::Agent

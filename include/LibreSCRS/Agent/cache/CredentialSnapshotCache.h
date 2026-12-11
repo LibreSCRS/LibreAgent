@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include <LibreSCRS/Agent/cache/RetiredKeys.h>
 #include <LibreSCRS/Agent/value/CredentialRecord.h> // CredentialSnapshot
 #include <chrono>
 #include <cstdint>
@@ -54,6 +55,7 @@ public:
     // version and returning that version. Both the STORED copy and the returned
     // value carry the stamp, so the list flow can stamp the snapshot it hands back
     // to the client to match the cached one. Replaces (scrubs) any prior snapshot.
+    // Under a retired key nothing is stored and 0 ("never cached") is returned.
     std::uint64_t put(const std::string& cardKey, CredentialSnapshot snapshot);
 
     // The cached snapshot (carrying its stamped version) and slide the idle timer;
@@ -61,11 +63,16 @@ public:
     [[nodiscard]] std::optional<CredentialSnapshot> get(const std::string& cardKey) const;
 
     // Drop + scrub this card's snapshot. Invoked by a mutation that reached the
-    // card and by the card-removal hook.
+    // card (card removal uses retire()).
     // Idempotent: a no-op when nothing is cached for @p cardKey.
     void invalidate(const std::string& cardKey);
 
-    // Drop + scrub everything (shutdown / idle-exit).
+    // Card removal: like invalidate(), and afterwards put() under this key stores
+    // nothing, so a list finishing after the card was pulled leaves no snapshot
+    // under the dead key (bounded: RetiredKeys).
+    void retire(const std::string& cardKey);
+
+    // Drop + scrub everything (shutdown / idle-exit) and forget the retired keys.
     void clear();
 
 private:
@@ -89,6 +96,7 @@ private:
     mutable std::unordered_map<std::string, Entry> m_entries;
     // Monotonic version source. Starts at 1; 0 is reserved for "never cached".
     std::uint64_t m_nextVersion = 1;
+    RetiredKeys m_retired; // under m_mutex
 };
 
 } // namespace LibreSCRS::Agent

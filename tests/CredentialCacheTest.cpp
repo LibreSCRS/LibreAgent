@@ -239,3 +239,53 @@ TEST(CredentialCache, ConcurrentGetPutInvalidateStress)
     ASSERT_TRUE(c.getCan("after").has_value());
     EXPECT_EQ(c.getCan("after")->view(), "999999");
 }
+
+// Card removal: keys are minted per insertion and never reused, so an operation
+// that finishes after the card was pulled must leave nothing under the dead key.
+TEST(CredentialCache, RetireDropsTheEntry)
+{
+    CredentialCache c;
+    c.putCan(kCardA, Secret{"123456"});
+    c.noteRefusal(kCardA);
+
+    c.retire(kCardA);
+
+    EXPECT_FALSE(c.getCan(kCardA).has_value());
+    EXPECT_EQ(c.refusalGenerationFor(kCardA), 0U);
+}
+
+TEST(CredentialCache, WritesAfterRetireAreDropped)
+{
+    CredentialCache c;
+    c.retire(kCardA);
+
+    c.putCan(kCardA, Secret{"123456"});
+    c.putMrz(kCardA, Secret{"MRZ"});
+    c.evictSecrets(kCardA);
+    c.noteLastPromptYieldedNothing(kCardA, true);
+    c.noteRefusal(kCardA, CredentialCache::RefusalKind::Cancelled);
+
+    EXPECT_FALSE(c.getCan(kCardA).has_value());
+    EXPECT_FALSE(c.getMrz(kCardA).has_value());
+    EXPECT_FALSE(c.lastPromptYieldedNothingFor(kCardA));
+    EXPECT_EQ(c.refusalGenerationFor(kCardA), 0U);
+    c.putCan(kCardB, Secret{"654321"});
+    EXPECT_TRUE(c.getCan(kCardB).has_value()) << "other keys are unaffected";
+}
+
+TEST(CredentialCache, InvalidateDoesNotRetire)
+{
+    CredentialCache c;
+    c.invalidate(kCardA);
+    c.putCan(kCardA, Secret{"123456"});
+    EXPECT_TRUE(c.getCan(kCardA).has_value()) << "the card is still seated after invalidate";
+}
+
+TEST(CredentialCache, ClearForgetsRetiredKeys)
+{
+    CredentialCache c;
+    c.retire(kCardA);
+    c.clear();
+    c.putCan(kCardA, Secret{"123456"});
+    EXPECT_TRUE(c.getCan(kCardA).has_value());
+}

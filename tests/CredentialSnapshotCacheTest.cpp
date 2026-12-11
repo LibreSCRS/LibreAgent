@@ -160,15 +160,48 @@ TEST(CredentialSnapshotCache, ClearDropsEverything)
     EXPECT_FALSE(cache.get("card-B").has_value());
 }
 
-// The removal hook (AgentService, a later task) calls snapshotCache.invalidate()
-// on the dropped card key exactly like this. Unit-tested against the cache here.
-TEST(CredentialSnapshotCache, RemovalDrivenInvalidateDropsSnapshot)
+// A mutation that reached the card drops the snapshot (card removal retires the
+// key instead: see the Retire cases below).
+TEST(CredentialSnapshotCache, InvalidateAfterAMutationDropsSnapshot)
 {
     CredentialSnapshotCache cache(30s);
     const std::string cardKey = "/org/librescrs/Agent/card/2";
     cache.put(cardKey, makeSnapshot());
     ASSERT_TRUE(cache.get(cardKey).has_value());
 
-    cache.invalidate(cardKey); // the removal hook's call
+    cache.invalidate(cardKey);
     EXPECT_FALSE(cache.get(cardKey).has_value());
+}
+
+// Card removal: a list that finishes after the card was pulled stores nothing
+// under the dead key, and its snapshot carries the "never cached" version.
+TEST(CredentialSnapshotCache, RetireDropsTheEntry)
+{
+    CredentialSnapshotCache cache(30s);
+    cache.put("card-A", makeSnapshot());
+
+    cache.retire("card-A");
+
+    EXPECT_FALSE(cache.get("card-A").has_value());
+}
+
+TEST(CredentialSnapshotCache, PutAfterRetireIsDropped)
+{
+    CredentialSnapshotCache cache(30s);
+    cache.retire("card-A");
+
+    EXPECT_EQ(cache.put("card-A", makeSnapshot()), 0U);
+
+    EXPECT_FALSE(cache.get("card-A").has_value());
+    EXPECT_GT(cache.put("card-B", makeSnapshot()), 0U);
+    EXPECT_TRUE(cache.get("card-B").has_value()) << "other keys are unaffected";
+}
+
+TEST(CredentialSnapshotCache, ClearForgetsRetiredKeys)
+{
+    CredentialSnapshotCache cache(30s);
+    cache.retire("card-A");
+    cache.clear();
+    cache.put("card-A", makeSnapshot());
+    EXPECT_TRUE(cache.get("card-A").has_value());
 }

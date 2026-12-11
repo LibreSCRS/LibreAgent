@@ -5,6 +5,7 @@
 #include <LibreSCRS/Agent/backend/PrompterWire.h>    // shared pin/can/mrz kind vocabulary
 #include <LibreSCRS/Agent/cache/AttemptContext.h>    // per-operation retry context
 #include <LibreSCRS/Agent/cache/MrzPayload.h>        // parseMrzPayload, MrzParts (A1)
+#include <LibreSCRS/Agent/cache/RetiredKeys.h>       // keys of removed cards
 #include <LibreSCRS/Agent/operations/PromptPolicy.h> // kMaxPaceAttempts
 #include <LibreSCRS/Auth/AuthRequirement.h>          // AuthRequirement
 #include <LibreSCRS/Auth/CredentialResult.h>         // CredentialResult, CredentialEntry
@@ -114,15 +115,21 @@ public:
     [[nodiscard]] std::optional<Secret> getCan(const std::string& cardKey) const;
     [[nodiscard]] std::optional<Secret> getMrz(const std::string& cardKey) const;
 
-    // Drop everything stored for one card (e.g. on CardRemoved / ReaderRemoved):
-    // a full entry erase, so it ALSO drops @ref refusalGenerationFor's counter
+    // Drop everything stored for one card (card removal uses retire()): a full
+    // entry erase, so it ALSO drops @ref refusalGenerationFor's counter
     // and the lastPromptYieldedNothing flag -- a re-presented card starts over
     // on every card-level fact this cache still keeps, not just the secrets.
     // Only the card leaving ends that history; a failed secret does not (see
     // @ref evictSecrets).
     void invalidate(const std::string& cardKey);
 
-    // Drop everything (shutdown / idle-exit).
+    // Card removal: like invalidate(), and afterwards every write that would
+    // create an entry under this key (a secret, a refusal, an empty prompt) is
+    // dropped, so an operation finishing after the card was pulled leaves
+    // nothing under the dead key (bounded: RetiredKeys).
+    void retire(const std::string& cardKey);
+
+    // Drop everything (shutdown / idle-exit) and forget the retired keys.
     void clear();
 
     // Drop the cached CAN and MRZ for @p cardKey, keep what the card's own
@@ -303,6 +310,7 @@ private:
     };
     mutable std::mutex m_mutex;
     std::map<std::string, Entry> m_entries;
+    RetiredKeys m_retired; // under m_mutex
 
     // Populate @p opts.attempt / @p opts.lastError from THIS OPERATION's retry
     // context, iff it has recorded a rejection. Leaves @p opts untouched on a

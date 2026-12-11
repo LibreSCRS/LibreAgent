@@ -8,12 +8,18 @@ namespace LibreSCRS::Agent {
 void CredentialCache::putCan(const std::string& cardKey, Secret can)
 {
     std::lock_guard lock(m_mutex);
+    if (m_retired.contains(cardKey)) {
+        return; // the card is gone; the secret is cleansed as `can` is destroyed
+    }
     m_entries[cardKey].can = std::move(can);
 }
 
 void CredentialCache::putMrz(const std::string& cardKey, Secret mrz)
 {
     std::lock_guard lock(m_mutex);
+    if (m_retired.contains(cardKey)) {
+        return;
+    }
     m_entries[cardKey].mrz = std::move(mrz);
 }
 
@@ -51,15 +57,26 @@ void CredentialCache::invalidate(const std::string& cardKey)
     m_entries.erase(cardKey);
 }
 
+void CredentialCache::retire(const std::string& cardKey)
+{
+    std::lock_guard lock(m_mutex);
+    m_entries.erase(cardKey);
+    m_retired.add(cardKey);
+}
+
 void CredentialCache::clear()
 {
     std::lock_guard lock(m_mutex);
     m_entries.clear();
+    m_retired.clear();
 }
 
 void CredentialCache::evictSecrets(const std::string& cardKey)
 {
     std::lock_guard lock(m_mutex);
+    if (m_retired.contains(cardKey)) {
+        return; // nothing to evict, and no entry is created under a dead key
+    }
     // Not an erase: the refusal generation and kind, and the "last prompt
     // yielded nothing" flag, describe the card and must survive the secrets.
     auto& entry = m_entries[cardKey]; // default-constructs on first failure for this card
@@ -86,12 +103,18 @@ void CredentialCache::noteLastPromptYieldedNothing(const std::string& cardKey, b
         }
         return;
     }
+    if (m_retired.contains(cardKey)) {
+        return;
+    }
     m_entries[cardKey].lastPromptYieldedNothing = true;
 }
 
 void CredentialCache::noteRefusal(const std::string& cardKey, RefusalKind kind)
 {
     std::lock_guard lock(m_mutex);
+    if (m_retired.contains(cardKey)) {
+        return;
+    }
     auto& entry = m_entries[cardKey]; // default-constructs on first refusal
     ++entry.refusalGeneration;
     entry.refusalKind = kind;
