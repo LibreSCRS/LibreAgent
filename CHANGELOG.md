@@ -381,6 +381,14 @@ Three targets ship, each independently usable:
 
 ### Changed
 
+- **`Pkcs11Agent::AgentClient` has a new pure virtual,
+  `closeInheritedTransport()`.** The PKCS#11 module calls it in a forked child
+  so the child's copy of the parent's connection to the agent is closed. Every
+  transport built on the installed `LibreSCRS/Agent/pkcs11/AgentClient.h` must
+  implement it: close the inherited descriptor and nothing else (no lock, no
+  free, no I/O; async-signal-safe), or leave it empty if the transport has no
+  connection of its own.
+
 - **The client counts the agent reachable again when every announced quiesce
   has ended.** On both transports `AgentClient` takes the agent as unavailable
   from the first `AgentQuiesced` / `Quiesced` and available again when the
@@ -546,6 +554,67 @@ Three targets ship, each independently usable:
   shared PC/SC client while the card stays powered.
 
 ### Fixed
+
+- **The PKCS#11 module no longer crashes an application that shuts it down
+  while exiting.** An application that closes its crypto library from an exit
+  handler (`pdfsig` does) reached the module after the module's own state was
+  gone. The module now lets go in an orderly way when the process exits.
+  After that every supported function answers `CKR_CRYPTOKI_NOT_INITIALIZED`,
+  except `C_Initialize`, which fails with `CKR_FUNCTION_FAILED`, and
+  `C_GetFunctionList`, which still answers. Once initialized, the module stays
+  loaded for the life of the process.
+
+- **An application that exits during a call to the PKCS#11 module waits for
+  it.** If one thread is inside a call to the agent when the application
+  exits, the module waits for the calls already under way instead of crashing:
+  up to 30 seconds in total, whatever the calls are and however many. A call
+  still running after that is left to finish on its own, and from then on
+  the module answers as it does after any exit: `CKR_CRYPTOKI_NOT_INITIALIZED`
+  from every supported function but `C_Initialize` (`CKR_FUNCTION_FAILED`) and
+  `C_GetFunctionList`. The bound is on the module's own wait: an application
+  that calls `C_Finalize` itself from an exit handler registered after
+  `C_Initialize` waits as `C_Finalize` always has, without the module's 30 s
+  bound. No call to the agent starts once the process is exiting: a
+  signature, decryption, key agreement, login, or a slot or token query (the
+  slot list, slot, token and mechanism information, opening a session) is
+  refused with `CKR_CRYPTOKI_NOT_INITIALIZED`. A read of card data fails with
+  `CKR_DEVICE_REMOVED` unless the module itself already holds the value: a
+  certificate it has read is still served, but a public key is not, even one
+  read before, and a search that has to read one fails the same way.
+  Known limitation: a child process forked while its parent is exiting must
+  leave with `_exit()` or `exec`. On glibc 2.41 and later `exit()` never
+  returns in such a child, because the C library's exit lock is inherited
+  locked; the module cannot undo that, and its wait at exit makes the window
+  as long as that wait.
+
+- **A forked child starts with the PKCS#11 module uninitialized.** Until its
+  own `C_Initialize` every call answers `CKR_CRYPTOKI_NOT_INITIALIZED`, and it
+  no longer shares the parent's connection to the agent.
+
+- **A PKCS#11 object search compares every attribute it is given.** A search
+  by an attribute the module did not compare — a certificate's `CKA_VALUE`, a
+  label, a usage flag — returned every object of the class, so an application
+  could pick the wrong certificate and, through it, the wrong key. An object
+  now matches only when each attribute of the template equals what
+  `C_GetAttributeValue` returns for it; an attribute it does not have matches
+  nothing.
+
+- **A PKCS#11 object search that cannot read an object fails instead of
+  finding nothing.** When the agent or the card cannot be reached while a
+  search is comparing a value that has to be read (a certificate's DER or
+  names, a public key's modulus or point), `C_FindObjectsInit` returns the
+  device or token error of that read (`CKR_DEVICE_ERROR`,
+  `CKR_DEVICE_REMOVED`, `CKR_TOKEN_NOT_PRESENT`) and starts no search. An
+  object that can never be read still matches nothing and does not stop the
+  search.
+
+- **A public key's attributes report an unreachable agent as a device
+  error.** `C_GetAttributeValue` for `CKA_MODULUS`, `CKA_PUBLIC_EXPONENT` or
+  `CKA_EC_POINT` answered `CKR_ATTRIBUTE_TYPE_INVALID` while the agent or the
+  card could not be reached, as if the key had no such attribute. It now
+  answers what a certificate's value does: `CKR_DEVICE_ERROR`,
+  `CKR_DEVICE_REMOVED`, or `CKR_TOKEN_NOT_PRESENT` for a card the agent no
+  longer knows.
 
 - **A request queued behind an access-number window of the same card gets that
   window's answer.** Cancelling the window, or letting it expire, ends the

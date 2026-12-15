@@ -118,10 +118,10 @@ struct SocketAgentClient::Impl
 
     void closeSocket() noexcept
     {
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
+        // Forgotten before it is closed: a child forked in between then leaks a
+        // copy instead of closing a number the parent has reused.
+        if (const int old = std::exchange(fd, -1); old >= 0)
+            ::close(old);
         handshakeOk = false;
     }
 
@@ -316,6 +316,18 @@ SocketAgentClient::SocketAgentClient(std::string socketPath, SocketTimeouts time
 }
 
 SocketAgentClient::~SocketAgentClient() = default;
+
+void SocketAgentClient::closeInheritedTransport() noexcept
+{
+    // close(2) and two stores, nothing that waits: callMutex may be held by a
+    // thread that stayed in the parent. The connection itself is the parent's
+    // and stays open there.
+    if (m_impl->fd >= 0) {
+        (void)::close(m_impl->fd);
+        m_impl->fd = -1;
+    }
+    m_impl->handshakeOk = false;
+}
 
 bool SocketAgentClient::connected() const noexcept
 {

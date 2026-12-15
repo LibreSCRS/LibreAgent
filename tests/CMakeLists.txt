@@ -46,7 +46,7 @@ if(LIBREAGENT_BUILD_CORE AND (PROJECT_IS_TOP_LEVEL OR LIBREAGENT_BUILD_TEST_SUPP
         install(TARGETS SyntheticMasterList
             EXPORT LibreAgentTestSupportTargets
             ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-        install(FILES SyntheticMasterList.h AllowAllAuthorizer.h AgentClientContract.h
+        install(FILES SyntheticMasterList.h AllowAllAuthorizer.h AgentClientContract.h ModuleLifetimeProbe.h
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/LibreSCRS/AgentTestSupport)
         install(EXPORT LibreAgentTestSupportTargets
             FILE LibreAgentTestSupportTargets.cmake

@@ -200,6 +200,17 @@ public:
     {
         return m_path;
     }
+    /// @brief Connections accepted so far.
+    [[nodiscard]] int connectionsOpened() const noexcept
+    {
+        return m_opened.load();
+    }
+    /// @brief Connections that have ended: the peer's last copy of the
+    ///        descriptor was closed, or the peer stopped speaking the contract.
+    [[nodiscard]] int connectionsClosed() const noexcept
+    {
+        return m_closed.load();
+    }
     /// @brief How many requests of @p call have been served.
     [[nodiscard]] int callCount(Call call) const;
     /// @brief The bytes of the most recent PkSignRaw. A canned signature alone
@@ -245,6 +256,8 @@ private:
     std::string m_path;
     int m_listen = -1;
     std::atomic<bool> m_running{false};
+    std::atomic<int> m_opened{0};
+    std::atomic<int> m_closed{0};
     std::thread m_acceptor;
     std::vector<std::thread> m_conns;
 

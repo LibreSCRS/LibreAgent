@@ -82,6 +82,7 @@ public:
                                       std::span<const std::uint8_t> ciphertext) override;
     [[nodiscard]] BytesResult derive(const std::string& reader, const std::string& certId,
                                      std::span<const std::uint8_t> peerPoint) override;
+    void closeInheritedTransport() noexcept override;
 
 private:
     struct Impl;

@@ -57,6 +57,10 @@ public:
     {
         return m_inner->logout(reader);
     }
+    void closeInheritedTransport() noexcept override
+    {
+        m_inner->closeInheritedTransport();
+    }
     std::optional<bool> loginActive(const std::string& reader) override
     {
         return m_inner->loginActive(reader);

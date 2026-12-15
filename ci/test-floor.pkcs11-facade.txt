@@ -5,7 +5,7 @@ CborRelocationTest 3
 CborRoundTripTest 14
 CddlVocabularyTest 17
 ClientCodecTest 94
-DerivedKeysTest 18
+DerivedKeysTest 25
 EcEncodingTest 7
 EcInteropTest 2
 FakeSocketAgentTest 6
@@ -13,9 +13,9 @@ FdHarvestTest 5
 FeatureTokensGuardTest 3
 FrameReassemblerTest 8
 FramingTest 11
-LoadModuleTest 4
+LoadModuleTest 5
 MessagesRoundTripTest 26
-ModuleAbiTest 71
+ModuleAbiTest 81
 ObjectModelTest 31
 PropertyChangedVocabGuardTest 2
 RealCardCryptoVerifyTest 4
@@ -27,4 +27,5 @@ SocketAgentClientTest 27
 WireBoundedFdReadTest 8
 WireHeadersTest 7
 WireSocketLocationTest 3
+module_lifetime_socket.sh 9
 pkcs11_tool_rpc_socket.sh 1

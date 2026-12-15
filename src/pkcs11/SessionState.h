@@ -20,6 +20,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <functional>
 #include <map>
 #include <optional>
 #include <vector>
@@ -76,6 +78,10 @@ struct Session
     ///        cursors cannot be mutated under the running RPC.
     bool rpcInFlight = false;
 };
+
+/// @brief Serves one attribute of a card object by the module's buffer protocol:
+///        what C_GetAttributeValue answers for it.
+using ObjectAttributeReader = std::function<CK_RV(const Object&, CK_ATTRIBUTE&)>;
 
 /// @brief Per-process session/object state behind the C_* ABI.
 class SessionState
@@ -134,10 +140,15 @@ public:
     /// @brief Decode -> the Object* on the given session's slot (nullptr if stale).
     [[nodiscard]] const Object* resolveObject(CK_SLOT_ID slot, CK_OBJECT_HANDLE h) const;
 
-    /// @brief Object handles on @p slot matching @p tmpl (CKA_CLASS, CKA_ID, CKA_TOKEN, CKA_KEY_TYPE, CKA_PRIVATE):
-    ///        the card's objects, then the derived keys @p session may see.
-    [[nodiscard]] std::vector<CK_OBJECT_HANDLE> findMatches(CK_SESSION_HANDLE session, CK_SLOT_ID slot,
-                                                            CK_ATTRIBUTE_PTR tmpl, CK_ULONG count) const;
+    /// @brief Object handles on @p slot that serve every attribute of @p tmpl with exactly its bytes
+    ///        (see TemplateMatch.h): the card's objects, read through @p read, then the derived keys
+    ///        @p session may see.
+    /// @return The handles, or the first error a read failed with that is the device's or the token's
+    ///         state (TemplateMatch.h stopsSearch): an object that could not be read just now is not
+    ///         reported as absent. Any other failed read is no match.
+    [[nodiscard]] std::expected<std::vector<CK_OBJECT_HANDLE>, CK_RV>
+    findMatches(CK_SESSION_HANDLE session, CK_SLOT_ID slot, CK_ATTRIBUTE_PTR tmpl, CK_ULONG count,
+                const ObjectAttributeReader& read) const;
 
     // --- derived keys (C_DeriveKey) -----------------------------------------
     /// @brief The high bit marks a derived key's handle; the card objects'

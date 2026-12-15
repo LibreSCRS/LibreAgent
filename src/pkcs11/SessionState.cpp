@@ -3,9 +3,8 @@
 
 #include "pkcs11/SessionState.h"
 
-#include <LibreSCRS/Agent/KeyType.h>
+#include "pkcs11/TemplateMatch.h"
 
-#include <cstring>
 #include <string>
 #include <utility>
 
@@ -182,8 +181,10 @@ const Object* SessionState::resolveObject(CK_SLOT_ID slot, CK_OBJECT_HANDLE h) c
     return &s->objects[objIndex];
 }
 
-std::vector<CK_OBJECT_HANDLE> SessionState::findMatches(CK_SESSION_HANDLE session, CK_SLOT_ID slot,
-                                                        CK_ATTRIBUTE_PTR tmpl, CK_ULONG count) const
+std::expected<std::vector<CK_OBJECT_HANDLE>, CK_RV> SessionState::findMatches(CK_SESSION_HANDLE session,
+                                                                              CK_SLOT_ID slot, CK_ATTRIBUTE_PTR tmpl,
+                                                                              CK_ULONG count,
+                                                                              const ObjectAttributeReader& read) const
 {
     std::vector<CK_OBJECT_HANDLE> out;
     const Slot* s = slotById(slot);
@@ -192,75 +193,24 @@ std::vector<CK_OBJECT_HANDLE> SessionState::findMatches(CK_SESSION_HANDLE sessio
 
     for (std::size_t i = 0; i < s->objects.size(); ++i) {
         const Object& obj = s->objects[i];
-        bool match = true;
-        for (CK_ULONG a = 0; a < count && tmpl; ++a) {
-            const CK_ATTRIBUTE& attr = tmpl[a];
-            switch (attr.type) {
-            case CKA_CLASS: {
-                if (attr.pValue && attr.ulValueLen == sizeof(CK_OBJECT_CLASS)) {
-                    CK_OBJECT_CLASS cls = 0;
-                    std::memcpy(&cls, attr.pValue, sizeof(cls));
-                    if (cls != obj.cls)
-                        match = false;
-                }
-                break;
-            }
-            case CKA_ID: {
-                if (attr.pValue) {
-                    const auto* p = static_cast<const std::uint8_t*>(attr.pValue);
-                    std::vector<std::uint8_t> want(p, p + attr.ulValueLen);
-                    if (want != obj.ckaId)
-                        match = false;
-                }
-                break;
-            }
-            case CKA_TOKEN: {
-                // All our objects are token objects (CK_TRUE). A request for
-                // session objects (CK_FALSE) matches nothing.
-                if (attr.pValue && attr.ulValueLen == sizeof(CK_BBOOL)) {
-                    CK_BBOOL want = *static_cast<CK_BBOOL*>(attr.pValue);
-                    if (want != CK_TRUE)
-                        match = false;
-                }
-                break;
-            }
-            case CKA_KEY_TYPE: {
-                // Only key objects have a key type; a certificate never matches.
-                if (attr.pValue && attr.ulValueLen == sizeof(CK_KEY_TYPE)) {
-                    CK_KEY_TYPE want = 0;
-                    std::memcpy(&want, attr.pValue, sizeof(want));
-                    const bool isKey = obj.cls == CKO_PUBLIC_KEY || obj.cls == CKO_PRIVATE_KEY;
-                    const CK_KEY_TYPE have = (obj.keyType == LibreSCRS::Agent::KeyType::Ec) ? CKK_EC : CKK_RSA;
-                    if (!isKey || want != have)
-                        match = false;
-                }
-                break;
-            }
-            case CKA_PRIVATE: {
-                if (attr.pValue && attr.ulValueLen == sizeof(CK_BBOOL)) {
-                    const CK_BBOOL want = *static_cast<CK_BBOOL*>(attr.pValue);
-                    const CK_BBOOL have = (obj.cls == CKO_PRIVATE_KEY) ? CK_TRUE : CK_FALSE;
-                    if (want != have)
-                        match = false;
-                }
-                break;
-            }
-            default:
-                // Unhandled selector attributes are ignored (permissive match,
-                // matching common token behaviour for NSS/pkcs11-tool probes).
-                break;
-            }
-            if (!match)
-                break;
-        }
-        if (match)
+        bool matched = false;
+        if (const CK_RV rv = matchTemplate(
+                tmpl, count, [&](CK_ATTRIBUTE& attr) { return read(obj, attr); }, matched);
+            rv != CKR_OK)
+            return std::unexpected(rv);
+        if (matched)
             out.push_back(encodeHandle(slot, i));
     }
 
     // The application's derived keys on this slot, private: only a logged-in
     // session sees them.
     for (const auto& [h, key] : m_derived) {
-        if (derivedKey(session, h) != nullptr && derivedKeyMatches(key, tmpl, count))
+        if (derivedKey(session, h) == nullptr)
+            continue;
+        bool matched = false;
+        if (const CK_RV rv = matchDerivedKey(key, tmpl, count, matched); rv != CKR_OK)
+            return std::unexpected(rv);
+        if (matched)
             out.push_back(h);
     }
     return out;

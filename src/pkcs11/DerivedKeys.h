@@ -71,9 +71,8 @@ struct DerivedKey
 ///        CKA_VALUE of a sensitive or unextractable key is CKR_ATTRIBUTE_SENSITIVE.
 [[nodiscard]] CK_RV serveDerivedKeyAttribute(const DerivedKey& key, CK_ATTRIBUTE& attr);
 
-/// @brief True if @p key matches every attribute of @p tmpl this module
-///        compares (class, key type, token, private, ID, label); any other is
-///        permissive, as for the card's objects.
-[[nodiscard]] bool derivedKeyMatches(const DerivedKey& key, const CK_ATTRIBUTE* tmpl, CK_ULONG count);
+/// @brief The search rule on @p key (see TemplateMatch.h matchTemplate): the
+///        verdict in @p matched, or the error a read failed with.
+[[nodiscard]] CK_RV matchDerivedKey(const DerivedKey& key, const CK_ATTRIBUTE* tmpl, CK_ULONG count, bool& matched);
 
 } // namespace LibreSCRS::Pkcs11Agent

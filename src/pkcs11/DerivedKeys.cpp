@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include "pkcs11/DerivedKeys.h"
+#include "pkcs11/TemplateMatch.h"
 
 #include <LibreSCRS/Agent/SecureZero.h>
 
@@ -244,43 +245,10 @@ CK_RV serveDerivedKeyAttribute(const DerivedKey& key, CK_ATTRIBUTE& attr)
     }
 }
 
-bool derivedKeyMatches(const DerivedKey& key, const CK_ATTRIBUTE* tmpl, CK_ULONG count)
+CK_RV matchDerivedKey(const DerivedKey& key, const CK_ATTRIBUTE* tmpl, CK_ULONG count, bool& matched)
 {
-    for (CK_ULONG i = 0; i < count && tmpl != nullptr; ++i) {
-        const CK_ATTRIBUTE& a = tmpl[i];
-        switch (a.type) {
-        case CKA_CLASS:
-            if (const auto c = scalarOf<CK_OBJECT_CLASS>(a); c && *c != CKO_SECRET_KEY)
-                return false;
-            break;
-        case CKA_KEY_TYPE:
-            if (const auto k = scalarOf<CK_KEY_TYPE>(a); k && *k != key.attributes.keyType)
-                return false;
-            break;
-        case CKA_TOKEN:
-            if (const auto b = boolOf(a); b && *b != CK_FALSE)
-                return false;
-            break;
-        case CKA_PRIVATE:
-            if (const auto b = boolOf(a); b && *b == CK_FALSE)
-                return false;
-            break;
-        case CKA_ID:
-            if (a.pValue != nullptr && std::vector<std::uint8_t>(static_cast<const std::uint8_t*>(a.pValue),
-                                                                 static_cast<const std::uint8_t*>(a.pValue) +
-                                                                     a.ulValueLen) != key.attributes.id)
-                return false;
-            break;
-        case CKA_LABEL:
-            if (a.pValue != nullptr &&
-                std::string(static_cast<const char*>(a.pValue), a.ulValueLen) != key.attributes.label)
-                return false;
-            break;
-        default:
-            break; // permissive, as for the card's objects
-        }
-    }
-    return true;
+    return matchTemplate(
+        tmpl, count, [&key](CK_ATTRIBUTE& attr) { return serveDerivedKeyAttribute(key, attr); }, matched);
 }
 
 } // namespace LibreSCRS::Pkcs11Agent

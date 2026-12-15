@@ -130,4 +130,54 @@ if(LIBREAGENT_BUILD_PKCS11_SOCKET_CLIENT)
     set_tests_properties(Pkcs11ToolRpcSocketTest PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 120)
+
+    # The module at the moments it does not choose: called from a loader's exit
+    # handler, the process exiting mid-call, the process forking, another
+    # exporter of the entry point in the process -- and what it leaves registered
+    # to run at exit. A plain program, because what is measured is the order of
+    # exit handlers.
+    find_package(Threads REQUIRED)
+    add_executable(ModuleLifetimeProbe ModuleLifetimeProbeMain.cpp)
+    target_include_directories(ModuleLifetimeProbe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        $<TARGET_PROPERTY:LibreAgentPkcs11Facade,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_features(ModuleLifetimeProbe PRIVATE cxx_std_23)
+    target_link_libraries(ModuleLifetimeProbe PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    # The probe counts exit registrations by defining __cxa_atexit itself; a
+    # library loaded later binds to that only if the program exports its symbols.
+    set_target_properties(ModuleLifetimeProbe PROPERTIES ENABLE_EXPORTS ON)
+    add_library(EntryPointDecoy MODULE EntryPointDecoy.cpp)
+    add_dependencies(ModuleLifetimeProbe librescrs-pkcs11-agent FakeSocketAgentMain EntryPointDecoy)
+
+    function(librescrs_module_lifetime_socket_test name)
+        add_test(NAME ModuleLifetimeSocketTest.${name}
+            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/module_lifetime_socket.sh
+                    $<TARGET_FILE:FakeSocketAgentMain> $<TARGET_FILE:librescrs-pkcs11-agent>
+                    $<TARGET_FILE:ModuleLifetimeProbe> ${ARGN})
+        set_tests_properties(ModuleLifetimeSocketTest.${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endfunction()
+    librescrs_module_lifetime_socket_test(exit-sessions exit-sessions)
+    librescrs_module_lifetime_socket_test(exit-rpc exit-rpc)
+    librescrs_module_lifetime_socket_test(exit-fork exit-fork)
+    # At exit the module waits 30 s for a call in flight and then lets go of
+    # it: this signature takes 35. The wait is a constant of the module, so
+    # the test costs that long; this transport owns no thread, so the call
+    # that was let go still ends well.
+    librescrs_module_lifetime_socket_test(exit-abandon exit-abandon)
+    set_tests_properties(ModuleLifetimeSocketTest.exit-abandon PROPERTIES
+        ENVIRONMENT "LIBRESCRS_PROBE_SIGN_DELAY_MS=35000" TIMEOUT 120)
+    # The same 30 s, spent waiting for the module's own lock: this signature
+    # owns the client's one connection for 45 s (a PIN prompt nobody answers),
+    # and a read that waits for that connection holds the lock meanwhile.
+    librescrs_module_lifetime_socket_test(exit-held exit-held)
+    set_tests_properties(ModuleLifetimeSocketTest.exit-held PROPERTIES
+        ENVIRONMENT "LIBRESCRS_PROBE_SIGN_DELAY_MS=45000" TIMEOUT 120)
+    librescrs_module_lifetime_socket_test(fork fork)
+    librescrs_module_lifetime_socket_test(fork-finalize fork-finalize)
+    librescrs_module_lifetime_socket_test(interposed interposed $<TARGET_FILE:EntryPointDecoy>)
+    if(NOT APPLE)
+        # Observable only where a program's own __cxa_atexit comes first for
+        # the libraries it loads. This module registers nothing of its own at load.
+        librescrs_module_lifetime_socket_test(registrations registrations 0)
+    endif()
 endif()

@@ -352,6 +352,7 @@ void FakeSocketAgent::acceptLoop()
                 continue;
             break;
         }
+        ++m_opened;
         m_conns.emplace_back([this, fd] { serve(fd); });
     }
 }
@@ -372,6 +373,7 @@ void FakeSocketAgent::serve(int fd)
             break;
     }
     ::close(fd);
+    ++m_closed;
 }
 
 std::optional<W::SyncError> FakeSocketAgent::scriptedFailure(Call call) const

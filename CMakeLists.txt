@@ -394,6 +394,8 @@ if(LIBREAGENT_BUILD_PKCS11_FACADE)
     target_include_directories(LibreAgentPkcs11Facade PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
     target_compile_features(LibreAgentPkcs11Facade PUBLIC cxx_std_23)
+    # dladdr/dlopen pin the module in its process; in libc on current systems.
+    target_link_libraries(LibreAgentPkcs11Facade PRIVATE ${CMAKE_DL_LIBS})
     # Hidden, for the same reason LibreAgentWire is: this archive is folded
     # WHOLE into a shared module, and visibility is decided when an object is
     # COMPILED, so the module's own preset cannot reach objects arriving from a

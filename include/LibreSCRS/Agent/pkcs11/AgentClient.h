@@ -161,6 +161,21 @@ public:
     ///        signature. Z is a secret -- the caller wipes BytesResult::bytes.
     [[nodiscard]] virtual BytesResult derive(const std::string& reader, const std::string& certId,
                                              std::span<const std::uint8_t> peerPoint) = 0;
+
+    /// @brief Let go of this process's copy of the transport descriptor the
+    ///        object was forked with.
+    ///
+    /// Called only in a forked child, once, before anything else touches the
+    /// module there. The object belongs to the parent and is never used or
+    /// destroyed in the child; left alone, its descriptor would keep the
+    /// parent's connection open at the agent for as long as the child lives,
+    /// and with it the parent's login after the parent itself has let go.
+    ///
+    /// It closes the descriptor and does nothing else: no lock (a thread that
+    /// exists only in the parent may hold any of them), no free, no I/O on the
+    /// connection. It must be async-signal-safe. A transport without a
+    /// connection of its own implements it empty.
+    virtual void closeInheritedTransport() noexcept = 0;
 };
 
 } // namespace LibreSCRS::Pkcs11Agent

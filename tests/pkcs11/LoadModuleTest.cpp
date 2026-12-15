@@ -90,3 +90,29 @@ TEST(LoadModule, OnlyCGetFunctionListExported)
 
     dlclose(h);
 }
+
+// The module's state is never torn down by this image, so the image must not be
+// unmapped under it: a transport may own a thread, and a fork or exit handler
+// cannot be taken back. Once initialized, the module stays resident.
+TEST(LoadModule, AnInitializedModuleStaysLoadedAfterDlclose)
+{
+    void* h = openModule();
+    ASSERT_NE(h, nullptr) << dlerror();
+    auto getList = reinterpret_cast<CK_C_GetFunctionList>(dlsym(h, "C_GetFunctionList"));
+    ASSERT_NE(getList, nullptr);
+    CK_FUNCTION_LIST_PTR list = nullptr;
+    ASSERT_EQ(getList(&list), CKR_OK);
+    ASSERT_EQ(list->C_Initialize(nullptr), CKR_OK);
+    ASSERT_EQ(list->C_Finalize(nullptr), CKR_OK);
+    dlclose(h);
+
+    void* resident = dlopen(LIBRESCRS_PKCS11_MODULE_PATH, RTLD_NOLOAD | RTLD_LAZY);
+    ASSERT_NE(resident, nullptr) << "the module was unmapped by dlclose";
+    // The same image, in a clean state: a loader that reopens it initializes again.
+    auto again = reinterpret_cast<CK_C_GetFunctionList>(dlsym(resident, "C_GetFunctionList"));
+    ASSERT_EQ(again, getList);
+    ASSERT_EQ(again(&list), CKR_OK);
+    EXPECT_EQ(list->C_Initialize(nullptr), CKR_OK);
+    EXPECT_EQ(list->C_Finalize(nullptr), CKR_OK);
+    dlclose(resident);
+}

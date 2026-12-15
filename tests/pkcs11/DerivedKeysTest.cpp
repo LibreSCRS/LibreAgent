@@ -6,6 +6,7 @@
 #include <LibreSCRS/Agent/SecureZero.h>
 #include "pkcs11/DerivedKeys.h"
 #include "pkcs11/SessionState.h"
+#include "pkcs11/TemplateMatch.h"
 
 #include <gtest/gtest.h>
 
@@ -23,6 +24,15 @@ namespace {
 
 CK_BBOOL kTrue = CK_TRUE;
 CK_BBOOL kFalse = CK_FALSE;
+
+// The verdict of a search on @p key that no read may stop: the search rule
+// answers CKR_OK, and says whether the key matches.
+bool searchFinds(const DerivedKey& key, const CK_ATTRIBUTE* tmpl, CK_ULONG count)
+{
+    bool matched = false;
+    EXPECT_EQ(matchDerivedKey(key, tmpl, count, matched), CKR_OK);
+    return matched;
+}
 
 } // namespace
 
@@ -213,11 +223,168 @@ TEST(DerivedKeys, ASearchMatchesClassTypeTokenAndPrivate)
     CK_OBJECT_CLASS secret = CKO_SECRET_KEY;
     CK_OBJECT_CLASS priv = CKO_PRIVATE_KEY;
     CK_ATTRIBUTE bySecret[] = {{CKA_CLASS, &secret, sizeof(secret)}, {CKA_TOKEN, &kFalse, sizeof(kFalse)}};
-    EXPECT_TRUE(derivedKeyMatches(key, bySecret, 2));
+    EXPECT_TRUE(searchFinds(key, bySecret, 2));
     CK_ATTRIBUTE byPrivateKey[] = {{CKA_CLASS, &priv, sizeof(priv)}};
-    EXPECT_FALSE(derivedKeyMatches(key, byPrivateKey, 1));
+    EXPECT_FALSE(searchFinds(key, byPrivateKey, 1));
     CK_ATTRIBUTE byToken[] = {{CKA_TOKEN, &kTrue, sizeof(kTrue)}};
-    EXPECT_FALSE(derivedKeyMatches(key, byToken, 1));
+    EXPECT_FALSE(searchFinds(key, byToken, 1));
+}
+
+namespace {
+
+// A key with every attribute a template can give it, extractable and readable.
+DerivedKey readableKey()
+{
+    DerivedKey key;
+    key.attributes.keyType = CKK_AES;
+    key.attributes.sensitive = false;
+    key.attributes.extractable = true;
+    key.attributes.label = "session key";
+    key.attributes.id = {0x01, 0x02};
+    key.attributes.usage = {{CKA_ENCRYPT, CK_TRUE}};
+    key.value.assign(16, 0x5A);
+    return key;
+}
+
+std::vector<std::uint8_t> served(const DerivedKey& key, CK_ATTRIBUTE_TYPE type)
+{
+    CK_ATTRIBUTE a{type, nullptr, 0};
+    EXPECT_EQ(serveDerivedKeyAttribute(key, a), CKR_OK) << "attribute " << type;
+    std::vector<std::uint8_t> out(a.ulValueLen);
+    a.pValue = out.data();
+    EXPECT_EQ(serveDerivedKeyAttribute(key, a), CKR_OK);
+    return out;
+}
+
+} // namespace
+
+// What a search compares is what C_GetAttributeValue serves: every attribute, by its bytes.
+TEST(DerivedKeys, ASearchComparesEveryAttributeTheKeyServes)
+{
+    const DerivedKey key = readableKey();
+    for (const CK_ATTRIBUTE_TYPE type : {CKA_CLASS,
+                                         CKA_KEY_TYPE,
+                                         CKA_TOKEN,
+                                         CKA_LOCAL,
+                                         CKA_PRIVATE,
+                                         CKA_SENSITIVE,
+                                         CKA_ALWAYS_SENSITIVE,
+                                         CKA_EXTRACTABLE,
+                                         CKA_NEVER_EXTRACTABLE,
+                                         CKA_VALUE_LEN,
+                                         CKA_VALUE,
+                                         CKA_LABEL,
+                                         CKA_ID,
+                                         CKA_ENCRYPT,
+                                         CKA_DECRYPT,
+                                         CKA_WRAP,
+                                         CKA_UNWRAP,
+                                         CKA_SIGN,
+                                         CKA_VERIFY,
+                                         CKA_DERIVE}) {
+        SCOPED_TRACE(type);
+        auto value = served(key, type);
+        ASSERT_FALSE(value.empty());
+        CK_ATTRIBUTE same[] = {{type, value.data(), value.size()}};
+        EXPECT_TRUE(searchFinds(key, same, 1));
+        value.front() ^= 0x01;
+        CK_ATTRIBUTE other[] = {{type, value.data(), value.size()}};
+        EXPECT_FALSE(searchFinds(key, other, 1));
+    }
+}
+
+TEST(DerivedKeys, ASearchByAnAttributeTheKeyLacksFindsNothing)
+{
+    const DerivedKey key = readableKey();
+    std::uint8_t modulus[] = {0x01};
+    CK_ATTRIBUTE byModulus[] = {{CKA_MODULUS, modulus, sizeof(modulus)}};
+    EXPECT_FALSE(searchFinds(key, byModulus, 1));
+    CK_ATTRIBUTE byVendor[] = {{CKA_VENDOR_DEFINED | 0x4E534352UL, modulus, sizeof(modulus)}};
+    EXPECT_FALSE(searchFinds(key, byVendor, 1));
+}
+
+// A sensitive value is never served, so it is never compared either.
+TEST(DerivedKeys, ASearchNeverMatchesASensitiveValue)
+{
+    DerivedKey key = readableKey();
+    key.attributes.sensitive = true;
+    auto value = key.value;
+    CK_ATTRIBUTE byValue[] = {{CKA_VALUE, value.data(), value.size()}};
+    EXPECT_FALSE(searchFinds(key, byValue, 1));
+}
+
+TEST(DerivedKeys, ASearchByAMalformedAttributeFindsNothing)
+{
+    const DerivedKey key = readableKey();
+    CK_OBJECT_CLASS secret = CKO_SECRET_KEY;
+    CK_ATTRIBUTE shortClass[] = {{CKA_CLASS, &secret, 1}};
+    EXPECT_FALSE(searchFinds(key, shortClass, 1));
+    CK_ATTRIBUTE noValue[] = {{CKA_CLASS, nullptr, sizeof(secret)}};
+    EXPECT_FALSE(searchFinds(key, noValue, 1));
+    EXPECT_FALSE(searchFinds(key, nullptr, 1));
+    EXPECT_TRUE(searchFinds(key, nullptr, 0)) << "an empty template matches every object";
+}
+
+// --- the rule itself: a failed read is not a difference --------------------
+
+TEST(TemplateMatch, AReadTheDeviceFailedIsAnErrorNotAMismatch)
+{
+    CK_BBOOL yes = CK_TRUE;
+    CK_ATTRIBUTE byToken[] = {{CKA_TOKEN, &yes, sizeof(yes)}};
+    for (const CK_RV failure : {CK_RV{CKR_DEVICE_ERROR}, CK_RV{CKR_DEVICE_REMOVED}, CK_RV{CKR_DEVICE_MEMORY},
+                                CK_RV{CKR_TOKEN_NOT_PRESENT}, CK_RV{CKR_HOST_MEMORY}}) {
+        SCOPED_TRACE(failure);
+        bool matched = true;
+        EXPECT_EQ(matchTemplate(byToken, 1, [failure](CK_ATTRIBUTE&) { return failure; }, matched), failure);
+        EXPECT_FALSE(matched);
+    }
+    // The length is served, the value is not: the same error, from the second read.
+    bool matched = true;
+    const auto failsOnValue = [](CK_ATTRIBUTE& attr) {
+        if (attr.pValue != nullptr)
+            return CK_RV{CKR_DEVICE_ERROR};
+        attr.ulValueLen = sizeof(CK_BBOOL);
+        return CK_RV{CKR_OK};
+    };
+    EXPECT_EQ(matchTemplate(byToken, 1, failsOnValue, matched), CKR_DEVICE_ERROR);
+    EXPECT_FALSE(matched);
+}
+
+TEST(TemplateMatch, AnAttributeTheObjectLacksOrHidesIsAMismatch)
+{
+    CK_BBOOL yes = CK_TRUE;
+    CK_ATTRIBUTE byToken[] = {{CKA_TOKEN, &yes, sizeof(yes)}};
+    for (const CK_RV answer :
+         {CK_RV{CKR_ATTRIBUTE_SENSITIVE}, CK_RV{CKR_ATTRIBUTE_TYPE_INVALID}, CK_RV{CKR_BUFFER_TOO_SMALL}}) {
+        SCOPED_TRACE(answer);
+        bool matched = true;
+        EXPECT_EQ(matchTemplate(byToken, 1, [answer](CK_ATTRIBUTE&) { return answer; }, matched), CKR_OK);
+        EXPECT_FALSE(matched);
+    }
+    bool matched = false;
+    const auto servesTrue = [](CK_ATTRIBUTE& attr) {
+        attr.ulValueLen = sizeof(CK_BBOOL);
+        if (attr.pValue != nullptr)
+            *static_cast<CK_BBOOL*>(attr.pValue) = CK_TRUE;
+        return CK_RV{CKR_OK};
+    };
+    EXPECT_EQ(matchTemplate(byToken, 1, servesTrue, matched), CKR_OK);
+    EXPECT_TRUE(matched) << "the control: the same template against an object that serves it";
+}
+
+// Only the device's and the token's state stop a search. An object that fails
+// for a reason of its own -- for good, whatever the code -- has no such value.
+TEST(TemplateMatch, AnObjectsOwnFailureIsAMismatch)
+{
+    CK_BBOOL yes = CK_TRUE;
+    CK_ATTRIBUTE byToken[] = {{CKA_TOKEN, &yes, sizeof(yes)}};
+    for (const CK_RV failure : {CK_RV{CKR_GENERAL_ERROR}, CK_RV{CKR_KEY_HANDLE_INVALID},
+                                CK_RV{CKR_FUNCTION_NOT_SUPPORTED}, CK_RV{CKR_FUNCTION_FAILED}}) {
+        SCOPED_TRACE(failure);
+        bool matched = true;
+        EXPECT_EQ(matchTemplate(byToken, 1, [failure](CK_ATTRIBUTE&) { return failure; }, matched), CKR_OK);
+        EXPECT_FALSE(matched);
+    }
 }
 
 // --- the store: who sees a derived key, and what destroys it ---------------
@@ -268,7 +435,10 @@ std::vector<CK_OBJECT_HANDLE> secretsSeenBy(const SessionState& st, CK_SESSION_H
 {
     CK_OBJECT_CLASS secret = CKO_SECRET_KEY;
     CK_ATTRIBUTE bySecret[] = {{CKA_CLASS, &secret, sizeof(secret)}};
-    return st.findMatches(session, slot, bySecret, 1);
+    return st
+        .findMatches(session, slot, bySecret, 1,
+                     [](const Object&, CK_ATTRIBUTE&) { return CK_RV{CKR_ATTRIBUTE_TYPE_INVALID}; })
+        .value();
 }
 
 } // namespace

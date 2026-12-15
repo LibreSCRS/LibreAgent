@@ -19,8 +19,10 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace LibreSCRS::Agent::Test;
@@ -121,6 +123,51 @@ std::vector<std::uint8_t> attrBytes(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE s
     if (rvOut != nullptr)
         *rvOut = rv;
     return out;
+}
+
+CK_BBOOL kCkTrue = CK_TRUE;
+CK_BBOOL kCkFalse = CK_FALSE;
+
+std::vector<CK_OBJECT_HANDLE> findAll(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE session,
+                                      std::vector<CK_ATTRIBUTE> tmpl)
+{
+    EXPECT_EQ(fn->C_FindObjectsInit(session, tmpl.data(), static_cast<CK_ULONG>(tmpl.size())), CKR_OK);
+    CK_OBJECT_HANDLE objs[32];
+    CK_ULONG n = 0;
+    EXPECT_EQ(fn->C_FindObjects(session, objs, 32, &n), CKR_OK);
+    EXPECT_EQ(fn->C_FindObjectsFinal(session), CKR_OK);
+    return {objs, objs + n};
+}
+
+// Two certificates with their key pairs on one card, told apart by everything:
+// DER, names, label, CKA_ID.
+constexpr const char* kSecondCert = "cert-ca";
+const std::vector<std::uint8_t> kSecondKeyId{0xCA, 0x01};
+void seatTwoCertificates(FakeSocketAgent& f)
+{
+    f.setCertDer(kCertId, kTestLeafDer);
+    f.addCert(kCard0, kSecondCert, /*signingCapable=*/true, 0, "LibreSCRS Test CA");
+    f.setCertDer(kSecondCert, kTestCaDer);
+    f.setKeyFacts(kSecondCert, kSecondKeyId, LibreSCRS::Agent::KeyType::Rsa, 2048, /*canDerive=*/false);
+}
+
+// Searching by a value read from an object finds that object and only objects
+// that read the same; any other value of that length does not find it.
+void expectSearchableBy(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj,
+                        std::initializer_list<CK_ATTRIBUTE_TYPE> types)
+{
+    for (const CK_ATTRIBUTE_TYPE type : types) {
+        SCOPED_TRACE(type);
+        auto value = attrBytes(fn, session, obj, type);
+        ASSERT_FALSE(value.empty());
+        const auto found = findAll(fn, session, {{type, value.data(), value.size()}});
+        EXPECT_NE(std::find(found.begin(), found.end(), obj), found.end());
+        for (const CK_OBJECT_HANDLE h : found)
+            EXPECT_EQ(attrBytes(fn, session, h, type), value);
+        value.front() ^= 0x01;
+        const auto others = findAll(fn, session, {{type, value.data(), value.size()}});
+        EXPECT_EQ(std::find(others.begin(), others.end(), obj), others.end());
+    }
 }
 
 } // namespace
@@ -746,14 +793,6 @@ TEST(ModuleAbi, FindObjectsMatchesACertificateByItsNames)
     ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
     CK_SESSION_HANDLE session = 0;
     ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
-    const auto find = [&](std::vector<CK_ATTRIBUTE> tmpl) {
-        EXPECT_EQ(m.fn->C_FindObjectsInit(session, tmpl.data(), static_cast<CK_ULONG>(tmpl.size())), CKR_OK);
-        CK_OBJECT_HANDLE objs[16];
-        CK_ULONG n = 0;
-        EXPECT_EQ(m.fn->C_FindObjects(session, objs, 16, &n), CKR_OK);
-        EXPECT_EQ(m.fn->C_FindObjectsFinal(session), CKR_OK);
-        return std::vector<CK_OBJECT_HANDLE>(objs, objs + n);
-    };
     const auto derOf = [&](const std::vector<CK_OBJECT_HANDLE>& found) {
         return found.size() == 1 ? attrBytes(m.fn, session, found[0], CKA_VALUE) : std::vector<std::uint8_t>{};
     };
@@ -764,14 +803,15 @@ TEST(ModuleAbi, FindObjectsMatchesACertificateByItsNames)
     std::vector<std::uint8_t> nobody(kTestLeafSubject);
     nobody.back() ^= 0x01;
 
-    EXPECT_EQ(derOf(find({{CKA_SUBJECT, caSubject.data(), caSubject.size()}})), kTestCaDer)
+    EXPECT_EQ(derOf(findAll(m.fn, session, {{CKA_SUBJECT, caSubject.data(), caSubject.size()}})), kTestCaDer)
         << "the CA alone: not the certificate it issued, and no key";
-    EXPECT_EQ(derOf(find({{CKA_SUBJECT, leafSubject.data(), leafSubject.size()}})), kTestLeafDer);
-    EXPECT_EQ(derOf(find({{CKA_ISSUER, leafIssuer.data(), leafIssuer.size()},
-                          {CKA_SERIAL_NUMBER, leafSerial.data(), leafSerial.size()}})),
+    EXPECT_EQ(derOf(findAll(m.fn, session, {{CKA_SUBJECT, leafSubject.data(), leafSubject.size()}})), kTestLeafDer);
+    EXPECT_EQ(derOf(findAll(m.fn, session,
+                            {{CKA_ISSUER, leafIssuer.data(), leafIssuer.size()},
+                             {CKA_SERIAL_NUMBER, leafSerial.data(), leafSerial.size()}})),
               kTestLeafDer)
         << "the CA has the same issuer; the serial tells them apart";
-    EXPECT_TRUE(find({{CKA_SUBJECT, nobody.data(), nobody.size()}}).empty());
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_SUBJECT, nobody.data(), nobody.size()}}).empty());
 }
 
 // The template's length is the caller's word: one no certificate field can have
@@ -791,6 +831,311 @@ TEST(ModuleAbi, FindObjectsByANameOfImpossibleLengthFindsNothing)
     EXPECT_EQ(m.fn->C_FindObjects(session, objs, 4, &n), CKR_OK);
     EXPECT_EQ(n, 0u);
     EXPECT_EQ(m.fn->C_FindObjectsFinal(session), CKR_OK);
+}
+
+// A loader that holds a certificate looks its object up by the DER (NSS sends
+// CKA_CLASS and CKA_VALUE, in either order). Each search finds its own
+// certificate and nothing else -- from there the loader takes the key by CKA_ID.
+TEST(ModuleAbi, FindObjectsByValueFindsThatCertificateAndNoOther)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    CK_OBJECT_CLASS cert = CKO_CERTIFICATE;
+    for (const auto* der : {&kTestLeafDer, &kTestCaDer}) {
+        auto value = *der;
+        const auto classFirst =
+            findAll(m.fn, session, {{CKA_CLASS, &cert, sizeof(cert)}, {CKA_VALUE, value.data(), value.size()}});
+        ASSERT_EQ(classFirst.size(), 1u);
+        EXPECT_EQ(attrBytes(m.fn, session, classFirst[0], CKA_VALUE), *der);
+        EXPECT_EQ(findAll(m.fn, session, {{CKA_VALUE, value.data(), value.size()}, {CKA_CLASS, &cert, sizeof(cert)}}),
+                  classFirst);
+        EXPECT_TRUE(findAll(m.fn, session, {{CKA_VALUE, value.data(), value.size() - 1}}).empty());
+        value.back() ^= 0x01;
+        EXPECT_TRUE(findAll(m.fn, session, {{CKA_VALUE, value.data(), value.size()}}).empty());
+    }
+}
+
+// Whatever an RSA certificate or key reads, a search by that value finds it;
+// a search by another value of the same length does not.
+TEST(ModuleAbi, FindObjectsComparesEveryAttributeAnRsaObjectServes)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_OBJECT_HANDLE cert = findOne(m.fn, session, CKO_CERTIFICATE);
+    const CK_OBJECT_HANDLE pub = findOne(m.fn, session, CKO_PUBLIC_KEY);
+    const CK_OBJECT_HANDLE priv = findOne(m.fn, session, CKO_PRIVATE_KEY);
+    ASSERT_NE(cert, CK_INVALID_HANDLE);
+    ASSERT_NE(pub, CK_INVALID_HANDLE);
+    ASSERT_NE(priv, CK_INVALID_HANDLE);
+    {
+        SCOPED_TRACE("certificate");
+        expectSearchableBy(m.fn, session, cert,
+                           {CKA_CLASS, CKA_ID, CKA_LABEL, CKA_TOKEN, CKA_PRIVATE, CKA_CERTIFICATE_TYPE, CKA_VALUE,
+                            CKA_SERIAL_NUMBER, CKA_ISSUER, CKA_SUBJECT});
+    }
+    {
+        SCOPED_TRACE("public key");
+        expectSearchableBy(m.fn, session, pub,
+                           {CKA_CLASS, CKA_ID, CKA_LABEL, CKA_TOKEN, CKA_PRIVATE, CKA_KEY_TYPE, CKA_DERIVE, CKA_MODULUS,
+                            CKA_PUBLIC_EXPONENT, CKA_MODULUS_BITS});
+    }
+    {
+        SCOPED_TRACE("private key");
+        expectSearchableBy(m.fn, session, priv,
+                           {CKA_CLASS, CKA_ID, CKA_LABEL, CKA_TOKEN, CKA_PRIVATE, CKA_KEY_TYPE, CKA_SIGN, CKA_DECRYPT,
+                            CKA_DERIVE, CKA_UNWRAP, CKA_EXTRACTABLE, CKA_SENSITIVE, CKA_ALWAYS_AUTHENTICATE,
+                            CKA_MODULUS, CKA_PUBLIC_EXPONENT});
+    }
+}
+
+// The same for what only an EC key reads: its type, its curve and its point.
+TEST(ModuleAbi, FindObjectsComparesEveryAttributeAnEcObjectServes)
+{
+    SocketFixture agent(true, "Can", [](FakeSocketAgent& f) { seatEcKey(f, kCertId); });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_OBJECT_HANDLE pub = findOne(m.fn, session, CKO_PUBLIC_KEY);
+    const CK_OBJECT_HANDLE priv = findOne(m.fn, session, CKO_PRIVATE_KEY);
+    ASSERT_NE(pub, CK_INVALID_HANDLE);
+    ASSERT_NE(priv, CK_INVALID_HANDLE);
+    {
+        SCOPED_TRACE("public key");
+        expectSearchableBy(m.fn, session, pub, {CKA_KEY_TYPE, CKA_EC_PARAMS, CKA_EC_POINT});
+    }
+    {
+        SCOPED_TRACE("private key");
+        expectSearchableBy(m.fn, session, priv, {CKA_KEY_TYPE, CKA_EC_PARAMS});
+    }
+}
+
+// An attribute no object of the module reads matches no object: the search is
+// valid and empty, never "every object" (NSS asks by e-mail, by trust, ...).
+TEST(ModuleAbi, FindObjectsByAnAttributeNoObjectHasFindsNothing)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_ATTRIBUTE_TYPE nssEmail = CKA_VENDOR_DEFINED | 0x4E534352UL; // CKA_NSS_EMAIL
+    std::vector<std::uint8_t> email{'a', '@', 'b', '.', 'r', 's'};
+    CK_OBJECT_CLASS pub = CKO_PUBLIC_KEY;
+    EXPECT_TRUE(findAll(m.fn, session, {{nssEmail, email.data(), email.size()}}).empty());
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_TRUSTED, &kCkTrue, sizeof(kCkTrue)}}).empty());
+    EXPECT_TRUE(
+        findAll(m.fn, session, {{CKA_CLASS, &pub, sizeof(pub)}, {CKA_VERIFY, &kCkTrue, sizeof(kCkTrue)}}).empty());
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_MODIFIABLE, &kCkFalse, sizeof(kCkFalse)}}).empty());
+}
+
+// A template that cannot be read is refused and leaves no search behind; one
+// that can be read and matches nothing is a search with no results.
+TEST(ModuleAbi, FindObjectsRefusesAMalformedTemplate)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    CK_OBJECT_CLASS cert = CKO_CERTIFICATE;
+    CK_OBJECT_HANDLE objs[4];
+    CK_ULONG n = 0;
+
+    // Readable templates that match nothing, and the empty one: plain searches.
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_CLASS, &cert, 1}}).empty()) << "a class cut to one byte";
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_LABEL, nullptr, 0}}).empty()) << "no object has an empty label";
+    // A value longer than the attribute is not that value, whatever it starts with.
+    CK_ULONG wideTrue = CK_TRUE;
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_TOKEN, &wideTrue, sizeof(wideTrue)}}).empty());
+    EXPECT_EQ(findAll(m.fn, session, {}).size(), 6u) << "the empty template: every object";
+
+    // Each refusal is followed by an unchecked C_FindObjectsFinal, so a search
+    // one of them wrongly leaves behind is not what the next row measures.
+    EXPECT_EQ(m.fn->C_FindObjectsInit(session, nullptr, 1), CKR_ARGUMENTS_BAD);
+    EXPECT_EQ(m.fn->C_FindObjects(session, objs, 4, &n), CKR_OPERATION_NOT_INITIALIZED);
+    (void)m.fn->C_FindObjectsFinal(session);
+    CK_ATTRIBUTE noValue[] = {{CKA_CLASS, nullptr, sizeof(CK_OBJECT_CLASS)}};
+    EXPECT_EQ(m.fn->C_FindObjectsInit(session, noValue, 1), CKR_ATTRIBUTE_VALUE_INVALID);
+    EXPECT_EQ(m.fn->C_FindObjects(session, objs, 4, &n), CKR_OPERATION_NOT_INITIALIZED);
+    (void)m.fn->C_FindObjectsFinal(session);
+}
+
+// The searches a loader makes over two certificates each find what they found
+// before, and only that.
+TEST(ModuleAbi, FindObjectsKeepsALoadersSearchesWorking)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    CK_OBJECT_CLASS cert = CKO_CERTIFICATE;
+    CK_OBJECT_CLASS priv = CKO_PRIVATE_KEY;
+    CK_OBJECT_CLASS profile = CKO_PROFILE;
+    CK_OBJECT_CLASS nssTrust = CKO_VENDOR_DEFINED | (0x4E534350UL + 3); // CKO_NSS_TRUST
+    CK_CERTIFICATE_TYPE x509 = CKC_X_509;
+    auto subject = kTestLeafSubject;
+    auto issuer = kTestLeafIssuer;
+    auto serial = kTestLeafSerial;
+    const CK_OBJECT_HANDLE first = findOne(m.fn, session, CKO_CERTIFICATE);
+    ASSERT_NE(first, CK_INVALID_HANDLE);
+    auto label = attrBytes(m.fn, session, first, CKA_LABEL);
+    auto id = attrBytes(m.fn, session, first, CKA_ID);
+    ASSERT_GE(label.size(), 2u);
+    ASSERT_FALSE(id.empty());
+    auto labelNul = label; // the label in a buffer with its terminating zero
+    labelNul.push_back(0);
+
+    // What each search has to find, told by what the objects read -- not by a search.
+    using Handles = std::vector<CK_OBJECT_HANDLE>;
+    const auto classOf = [&](CK_OBJECT_HANDLE h) {
+        CK_OBJECT_CLASS cls = ~CK_OBJECT_CLASS{0};
+        CK_ATTRIBUTE a{CKA_CLASS, &cls, sizeof(cls)};
+        EXPECT_EQ(m.fn->C_GetAttributeValue(session, h, &a, 1), CKR_OK);
+        return cls;
+    };
+    Handles certs;
+    Handles leaf;
+    Handles key;
+    for (const CK_OBJECT_HANDLE h : findAll(m.fn, session, {})) {
+        if (classOf(h) == CKO_CERTIFICATE) {
+            certs.push_back(h);
+            if (attrBytes(m.fn, session, h, CKA_VALUE) == kTestLeafDer)
+                leaf.push_back(h);
+        } else if (classOf(h) == CKO_PRIVATE_KEY && attrBytes(m.fn, session, h, CKA_ID) == id) {
+            key.push_back(h);
+        }
+    }
+    ASSERT_EQ(certs.size(), 2u);
+    ASSERT_EQ(leaf, Handles{first}) << "the first certificate is the leaf";
+    ASSERT_EQ(key.size(), 1u);
+    ASSERT_EQ(attrBytes(m.fn, session, key[0], CKA_LABEL), label) << "a key carries its certificate's label";
+
+    const CK_ATTRIBUTE onToken{CKA_TOKEN, &kCkTrue, sizeof(kCkTrue)};
+    const CK_ATTRIBUTE isCert{CKA_CLASS, &cert, sizeof(cert)};
+    const CK_ATTRIBUTE isPriv{CKA_CLASS, &priv, sizeof(priv)};
+    const CK_ATTRIBUTE bySubject{CKA_SUBJECT, subject.data(), subject.size()};
+    const CK_ATTRIBUTE byIssuer{CKA_ISSUER, issuer.data(), issuer.size()};
+    const CK_ATTRIBUTE bySerial{CKA_SERIAL_NUMBER, serial.data(), serial.size()};
+    const CK_ATTRIBUTE byLabel{CKA_LABEL, label.data(), label.size()};
+    const CK_ATTRIBUTE byId{CKA_ID, id.data(), id.size()};
+    const auto find = [&](std::vector<CK_ATTRIBUTE> tmpl) { return findAll(m.fn, session, std::move(tmpl)); };
+
+    EXPECT_EQ(find({onToken, isCert}), certs);
+    EXPECT_EQ(find({onToken, isCert, bySubject}), leaf);
+    EXPECT_EQ(find({byLabel, onToken, isCert}), Handles{first});
+    EXPECT_EQ(find({{CKA_LABEL, labelNul.data(), labelNul.size()}, onToken, isCert}), Handles{})
+        << "the label and its terminating zero is another label";
+    EXPECT_EQ(find({{CKA_LABEL, label.data(), label.size() - 1}, onToken, isCert}), Handles{})
+        << "the start of the label is another label";
+    EXPECT_EQ(find({onToken, isCert, byIssuer, bySerial}), leaf);
+    EXPECT_EQ(find({byId, isCert}), Handles{first});
+    EXPECT_EQ(find({byId, isPriv}), key);
+    EXPECT_EQ(find({{CKA_CERTIFICATE_TYPE, &x509, sizeof(x509)}, isCert, bySubject}), Handles{first});
+    EXPECT_EQ(find({isPriv, onToken, byLabel}), key);
+    EXPECT_EQ(find({isPriv, byId, {CKA_SIGN, &kCkTrue, sizeof(kCkTrue)}}), key);
+    EXPECT_EQ(find({isPriv, {CKA_SIGN, &kCkFalse, sizeof(kCkFalse)}}), Handles{}) << "both keys sign";
+    EXPECT_EQ(find({onToken, {CKA_CLASS, &profile, sizeof(profile)}}), Handles{});
+    EXPECT_EQ(find({{CKA_CLASS, &nssTrust, sizeof(nssTrust)}, byIssuer, bySerial}), Handles{});
+}
+
+// A certificate the agent cannot hand over is not a certificate that differs: a
+// search that has to read it fails with the device's error and starts nothing,
+// so a failing read is never taken for "no such object on the token".
+TEST(ModuleAbi, FindObjectsByValueFailsWhenTheCertificateCannotBeRead)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    agent.fake->failCall(Call::GetCertDer, W::SyncError::UnknownCard);
+    CK_OBJECT_CLASS cert = CKO_CERTIFICATE;
+    auto der = kTestLeafDer;
+    EXPECT_EQ(findAll(m.fn, session, {{CKA_CLASS, &cert, sizeof(cert)}}).size(), 2u) << "both are still objects";
+    CK_ATTRIBUTE byValue[] = {{CKA_CLASS, &cert, sizeof(cert)}, {CKA_VALUE, der.data(), der.size()}};
+    EXPECT_EQ(m.fn->C_FindObjectsInit(session, byValue, 2), CKR_TOKEN_NOT_PRESENT);
+    CK_OBJECT_HANDLE h = CK_INVALID_HANDLE;
+    CK_ULONG n = 0;
+    EXPECT_EQ(m.fn->C_FindObjects(session, &h, 1, &n), CKR_OPERATION_NOT_INITIALIZED);
+}
+
+// A public key's value comes from the agent like a certificate's DER: while the
+// agent cannot be reached the attribute reads as the device's error, and a
+// search by it fails the same way instead of finding nothing.
+TEST(ModuleAbi, FindObjectsByAPublicKeyValueFailsWhenTheAgentCannotReadIt)
+{
+    SocketFixture agent;
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_OBJECT_HANDLE pub = findKeyOfType(m.fn, session, CKO_PUBLIC_KEY, CKK_RSA);
+    ASSERT_NE(pub, CK_INVALID_HANDLE);
+    agent.fake->failCall(Call::PkPublicKey, W::SyncError::CommunicationError);
+    CK_RV rv = CKR_OK;
+    (void)attrBytes(m.fn, session, pub, CKA_MODULUS, &rv);
+    EXPECT_EQ(rv, CKR_DEVICE_ERROR);
+    auto modulus = cannedModulus();
+    CK_ATTRIBUTE byModulus[] = {{CKA_MODULUS, modulus.data(), modulus.size()}};
+    EXPECT_EQ(m.fn->C_FindObjectsInit(session, byModulus, 1), CKR_DEVICE_ERROR);
+    CK_OBJECT_HANDLE h = CK_INVALID_HANDLE;
+    CK_ULONG n = 0;
+    EXPECT_EQ(m.fn->C_FindObjects(session, &h, 1, &n), CKR_OPERATION_NOT_INITIALIZED);
+}
+
+// A card the agent no longer knows is the token's state, for a public key as
+// for a certificate: the read says so, and a search by the key's value fails
+// with it instead of finding nothing.
+TEST(ModuleAbi, FindObjectsByAPublicKeyValueFailsWhenTheAgentNoLongerKnowsTheCard)
+{
+    SocketFixture agent;
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const CK_OBJECT_HANDLE pub = findKeyOfType(m.fn, session, CKO_PUBLIC_KEY, CKK_RSA);
+    ASSERT_NE(pub, CK_INVALID_HANDLE);
+    agent.fake->failCall(Call::PkPublicKey, W::SyncError::UnknownCard);
+    CK_RV rv = CKR_OK;
+    (void)attrBytes(m.fn, session, pub, CKA_MODULUS, &rv);
+    EXPECT_EQ(rv, CKR_TOKEN_NOT_PRESENT);
+    auto modulus = cannedModulus();
+    CK_ATTRIBUTE byModulus[] = {{CKA_MODULUS, modulus.data(), modulus.size()}};
+    EXPECT_EQ(m.fn->C_FindObjectsInit(session, byModulus, 1), CKR_TOKEN_NOT_PRESENT);
+    CK_OBJECT_HANDLE h = CK_INVALID_HANDLE;
+    CK_ULONG n = 0;
+    EXPECT_EQ(m.fn->C_FindObjects(session, &h, 1, &n), CKR_OPERATION_NOT_INITIALIZED);
+}
+
+// A certificate the card does not have a value for is that way for good: it
+// matches no value, and the search goes on to find the one that does.
+TEST(ModuleAbi, FindObjectsByValueSkipsACertificateThatWillNeverBeRead)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    CK_OBJECT_CLASS cert = CKO_CERTIFICATE;
+    std::string leafId{kCertId};
+    const auto leaf =
+        findAll(m.fn, session, {{CKA_CLASS, &cert, sizeof(cert)}, {CKA_ID, leafId.data(), leafId.size()}});
+    ASSERT_EQ(leaf.size(), 1u);
+    ASSERT_EQ(attrBytes(m.fn, session, leaf[0], CKA_VALUE), kTestLeafDer) << "read once, and kept";
+    agent.fake->failCall(Call::GetCertDer, W::SyncError::KeyNotFound);
+    auto leafDer = kTestLeafDer;
+    EXPECT_EQ(findAll(m.fn, session, {{CKA_VALUE, leafDer.data(), leafDer.size()}}), leaf);
+    auto caDer = kTestCaDer;
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_VALUE, caDer.data(), caDer.size()}}).empty());
+    EXPECT_GT(agent.fake->callCount(Call::GetCertDer), 1) << "the other certificate was asked for, and refused";
 }
 
 // Each certificate DER the agent sends is a read of the card -- over secure
@@ -1636,9 +1981,6 @@ CK_RV deriveWith(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE s, CK_OBJECT_HANDLE 
     CK_MECHANISM mech{CKM_ECDH1_DERIVE, &params, sizeof(params)};
     return fn->C_DeriveKey(s, &mech, base, tmpl, count, out);
 }
-
-CK_BBOOL kCkTrue = CK_TRUE;
-CK_BBOOL kCkFalse = CK_FALSE;
 
 } // namespace
 

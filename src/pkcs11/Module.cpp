@@ -27,28 +27,41 @@
 #include "pkcs11/EcEncoding.h"
 #include <LibreSCRS/Agent/pkcs11/ObjectModel.h>
 #include "pkcs11/SessionState.h"
+#include "pkcs11/TemplateMatch.h"
 #include <LibreSCRS/Agent/pkcs11/pkcs11.h>
 #include "util/DerLength.h"
 #include <LibreSCRS/Agent/util/DisplayText.h> // utf8PrefixLength
 
+#include <dlfcn.h>
+#include <pthread.h>
+
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 
 namespace {
 
 using namespace LibreSCRS::Pkcs11Agent;
 using LibreSCRS::Agent::KeyType;
 
-// PKCS#11 is a C API — C++ exceptions must never cross the boundary.
-#define PKCS11_TRY try {
+// PKCS#11 is a C API — C++ exceptions must never cross the boundary. And once
+// the exit handler is done the module has let go: the answer is given here,
+// ahead of the mutex, which a call that never returns may still be holding.
+#define PKCS11_TRY                                                                                                     \
+    if (g_processPhase.load() == ProcessPhase::Gone)                                                                   \
+        return CKR_CRYPTOKI_NOT_INITIALIZED;                                                                           \
+    try {
 #define PKCS11_CATCH                                                                                                   \
     }                                                                                                                  \
     catch (...)                                                                                                        \
@@ -68,8 +81,31 @@ struct Library
     std::map<std::string, std::vector<std::uint8_t>> certDers;
 };
 
-std::mutex g_mutex;
-std::unique_ptr<Library> g_lib;
+// Everything the C_* functions share, in one object that is built in place
+// when the module is loaded and never destroyed. A loader may call the module
+// from its own exit handler, after this image's static destructors have run,
+// and a thread may still be inside a call when the process exits: nothing here
+// may be torn down behind either. The PKCS#11 C ABI passes no context, so this
+// is the one piece of process-wide state the module has; nothing but the C_*
+// entry points reaches it.
+struct ModuleState
+{
+    std::mutex mutex;
+    std::condition_variable rpcDrained; // notified when rpcInFlight reaches 0
+    int rpcInFlight = 0;                // guarded by mutex
+    std::uint64_t snapshotsStarted = 0; // guarded by mutex
+    std::uint64_t snapshotPublished = 0;
+    // Destroyed by releaseLibrary() and by nothing else. Two paths abandon it
+    // without destroying it: the exit handler when its calls do not drain, and
+    // the forked child, which starts on a new state.
+    std::unique_ptr<Library> lib;
+};
+
+alignas(ModuleState) unsigned char g_stateStorage[sizeof(ModuleState)];
+ModuleState& g_state = *new (g_stateStorage) ModuleState;
+
+std::mutex& g_mutex = g_state.mutex;
+std::unique_ptr<Library>& g_lib = g_state.lib;
 
 // In-flight blocking-RPC accounting. The interactive C_* paths
 // (Login/Sign/Decrypt) release g_mutex across the blocking agent RPC so an
@@ -81,8 +117,13 @@ std::unique_ptr<Library> g_lib;
 // below) and have C_Finalize WAIT for the count to drain to zero before the
 // reset. g_rpcDrained is notified on each decrement; C_Finalize bounds its wait
 // and refuses (via the standard path) if the count cannot drain.
-int g_rpcInFlight = 0;                // guarded by g_mutex
-std::condition_variable g_rpcDrained; // notified when g_rpcInFlight hits 0
+//
+// The library pointer itself is read under g_mutex only. A call that runs with
+// the mutex released takes its AgentClient* first (clientForCall) and uses that:
+// C_Finalize never changes g_lib while a call is in flight, but the exit handler
+// lets a library go when its calls do not drain in time.
+int& g_rpcInFlight = g_state.rpcInFlight;
+std::condition_variable& g_rpcDrained = g_state.rpcDrained;
 
 // RAII for the per-session rpcInFlight flag AND the global in-flight RPC count.
 // Constructed UNDER g_mutex with the flag set + the count incremented; cleared on
@@ -137,11 +178,79 @@ private:
     CK_SESSION_HANDLE m_handle = 0;
 };
 
+// The two facts about the process, as opposed to the library: set under g_mutex,
+// never part of ModuleState -- a forked child starts from a fresh ModuleState
+// but inherits what was installed.
+bool g_processHooksInstalled = false;
+
+// Where the process is. Exiting: the exit handler has begun -- stored before it
+// asks for g_mutex, so a thread already waiting for the mutex sees it when it
+// gets there. Gone: the handler is done and the module has let go. Read without
+// the mutex; only forward, except in a forked child, which is a process of its
+// own. Atomic and trivially destructible: nothing runs at exit for it.
+enum class ProcessPhase : std::uint8_t { Running, Exiting, Gone };
+std::atomic<ProcessPhase> g_processPhase{ProcessPhase::Running};
+
+// How long C_Finalize waits for calls in flight, and how long the exit handler
+// has for everything it does.
+constexpr auto kDrainBudget = std::chrono::seconds{30};
+
+// How often the exit handler asks for the mutex while it does not get it.
+constexpr auto kExitLockPoll = std::chrono::milliseconds{10};
+
+// Keep this image mapped for the life of the process. dlopen on a name that is
+// already loaded only raises its flags (RTLD_NOLOAD never loads a second copy,
+// not even of a file replaced on disk); the handle is kept open on purpose.
+[[nodiscard]] bool pinModule() noexcept
+{
+    Dl_info self{};
+    if (dladdr(static_cast<const void*>(g_stateStorage), &self) == 0 || self.dli_fname == nullptr)
+        return false;
+    void* handle = dlopen(self.dli_fname, RTLD_NOLOAD | RTLD_LAZY | RTLD_NODELETE);
+    if (handle == nullptr)
+        return false;
+    // The same image, told by where its entry point lives -- never by comparing
+    // that address with our own C_GetFunctionList: the name is exported, and in
+    // a process with another exporter in its global scope "ours" resolves to theirs.
+    Dl_info entry{};
+    void* const symbol = dlsym(handle, "C_GetFunctionList");
+    if (symbol == nullptr || dladdr(symbol, &entry) == 0 || entry.dli_fbase != self.dli_fbase) {
+        dlclose(handle);
+        return false;
+    }
+    return true;
+}
+
+// The client for a call to the agent. Every such call takes it here, under the
+// mutex. A call that then runs with the mutex released uses this pointer and
+// nothing else: at process exit a library whose calls do not drain is let go
+// while they are still out, so g_lib is never read without the mutex. Null once
+// the process is exiting: no call to the agent starts then.
+// PRECONDITION: g_mutex is held and g_lib is set.
+[[nodiscard]] AgentClient* clientForCall() noexcept
+{
+    return g_processPhase.load() != ProcessPhase::Running ? nullptr : g_lib->client.get();
+}
+
+// The one way the library is released. A well-behaved application quiesces
+// first, but a blocking call may still be inside the agent on another thread,
+// and destroying the library under it is a use-after-free: wait, until
+// @p deadline, for the in-flight count to drain; the wait releases g_mutex so
+// those threads can take it to decrement. False when it did not drain -- the
+// library is then left exactly as it was. @p lk is held on entry and on return.
+[[nodiscard]] bool releaseLibrary(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point deadline)
+{
+    if (!g_rpcDrained.wait_until(lk, deadline, [] { return g_rpcInFlight == 0; }))
+        return false;
+    g_lib.reset();
+    return true;
+}
+
 // Snapshot ordering: a refresh publishes only if no refresh that STARTED later
 // has already published, so two overlapping refreshes cannot leave the older
 // view in place. Both guarded by g_mutex.
-std::uint64_t g_snapshotsStarted = 0;
-std::uint64_t g_snapshotPublished = 0;
+std::uint64_t& g_snapshotsStarted = g_state.snapshotsStarted;
+std::uint64_t& g_snapshotPublished = g_state.snapshotPublished;
 
 // Pull a fresh snapshot from the agent into the session state. Called on every
 // slot/token query so live reader/card changes are reflected.
@@ -155,7 +264,9 @@ std::uint64_t g_snapshotPublished = 0;
 // library was finalized while the lock was released.
 [[nodiscard]] bool refreshModel(std::unique_lock<std::mutex>& lk)
 {
-    AgentClient* client = g_lib->client.get();
+    AgentClient* client = clientForCall();
+    if (client == nullptr)
+        return false; // answered as an uninitialized module
     const std::uint64_t ticket = ++g_snapshotsStarted;
     std::optional<AgentSnapshot> snapshot;
     {
@@ -301,6 +412,61 @@ bool slotHasMechanism(const Slot& slot, CK_MECHANISM_TYPE mech)
     return false;
 }
 
+extern "C" {
+// Runs once, from exit(), before everything that was registered ahead of it is
+// torn down -- the transport library's own process-lifetime objects included.
+// It does what C_Finalize does, so that a loader reaching the module from a
+// later exit handler finds it uninitialized and touches nothing that is gone.
+// A call that does not return in time keeps its library: it is abandoned, never
+// destroyed under a running thread, and that call ends on the client it took.
+static void librescrsPkcs11AtProcessExit()
+{
+    try {
+        // Before the lock: from here on no call to the agent starts -- not by
+        // a thread that is already waiting for the mutex either -- so what is
+        // waited for below is only what is already out.
+        g_processPhase.store(ProcessPhase::Exiting);
+        const auto deadline = std::chrono::steady_clock::now() + kDrainBudget;
+        // The mutex is asked for, not waited for: a call that holds it across
+        // the agent -- a read queued behind someone's PIN prompt -- may not
+        // return for minutes. Without the mutex nothing here is touched; the
+        // library stays exactly as its holder has it.
+        std::unique_lock lk(g_mutex, std::try_to_lock);
+        while (!lk.owns_lock()) {
+            if (std::chrono::steady_clock::now() >= deadline)
+                break;
+            std::this_thread::sleep_for(kExitLockPoll);
+            (void)lk.try_lock();
+        }
+        if (lk.owns_lock() && g_lib && !releaseLibrary(lk, deadline))
+            (void)g_lib.release();
+    } catch (...) {
+        // An exit handler must not throw; whatever failed, the module is left
+        // as it was.
+    }
+    g_processPhase.store(ProcessPhase::Gone);
+}
+
+// The forked child is not the application that initialized the module: it
+// starts uninitialized. The parent's client owns a thread that does not exist
+// here and a connection that is the parent's, so its library is abandoned, never
+// destroyed; the mutex another parent thread may have held is a new one.
+//
+// Only the child's copy of the connection's descriptor is closed first: the
+// agent ends a login when its connection ends, and a child that kept a copy
+// would hold the parent's login past the parent's own C_Finalize. The pointer
+// is read without the mutex -- this is the only thread here, and the mutex may
+// be one a parent thread held.
+static void librescrsPkcs11AfterForkInChild()
+{
+    if (const Library* parents = g_lib.get(); parents != nullptr && parents->client)
+        parents->client->closeInheritedTransport();
+    ::new (static_cast<void*>(g_stateStorage)) ModuleState;
+    // The parent may have been exiting when it forked; this process is not.
+    g_processPhase.store(ProcessPhase::Running);
+}
+}
+
 } // namespace
 
 // ===========================================================================
@@ -309,8 +475,16 @@ bool slotHasMechanism(const Slot& slot, CK_MECHANISM_TYPE mech)
 
 CK_DECLARE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pInitArgs)
 {
+    // No new client over libraries that are shutting down. Ahead of the lock:
+    // in an exiting process a call that does not end may be holding it.
+    if (g_processPhase.load() != ProcessPhase::Running)
+        return CKR_FUNCTION_FAILED;
     PKCS11_TRY
     std::lock_guard lk(g_mutex);
+    // And again under it: the exit handler may have come and gone while this
+    // call waited for the mutex, and nothing would finalize a client made now.
+    if (g_processPhase.load() != ProcessPhase::Running)
+        return CKR_FUNCTION_FAILED;
     if (g_lib)
         return CKR_CRYPTOKI_ALREADY_INITIALIZED;
     if (pInitArgs != NULL_PTR) {
@@ -322,7 +496,22 @@ CK_DECLARE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pInitArgs)
         if (hasCustomMutex && !(args->flags & CKF_OS_LOCKING_OK))
             return CKR_CANT_LOCK;
     }
-    g_lib = std::make_unique<Library>();
+    if (!g_processHooksInstalled && !pinModule())
+        return CKR_GENERAL_ERROR; // an image that may be unmapped must not own a thread
+    auto lib = std::make_unique<Library>();
+    if (!g_processHooksInstalled) {
+        // After the client exists, on purpose: exit handlers run in reverse, so
+        // everything the transport has created by now outlives the module's own
+        // shutdown. A failure here leaves the image pinned, which is harmless.
+        // If atexit fails after pthread_atfork succeeded, the next C_Initialize
+        // registers the child handler a second time; it is idempotent, so
+        // running twice in a child is harmless.
+        if (pthread_atfork(nullptr, nullptr, &librescrsPkcs11AfterForkInChild) != 0 ||
+            std::atexit(&librescrsPkcs11AtProcessExit) != 0)
+            return CKR_HOST_MEMORY;
+        g_processHooksInstalled = true;
+    }
+    g_lib = std::move(lib);
     return CKR_OK;
     PKCS11_CATCH
 }
@@ -335,18 +524,8 @@ CK_DECLARE_FUNCTION(CK_RV, C_Finalize)(CK_VOID_PTR pReserved)
         return CKR_CRYPTOKI_NOT_INITIALIZED;
     if (pReserved != NULL_PTR)
         return CKR_ARGUMENTS_BAD;
-    // a well-behaved app quiesces before C_Finalize (PKCS#11 §5.6), but the
-    // narrowed locking means a misbehaving (or simply racing) app could leave a
-    // blocking RPC in flight on another thread. Destroying the library now would
-    // be a use-after-free on that thread. Wait (bounded) for the in-flight RPC
-    // count to drain to zero before the reset; the wait releases g_mutex so the
-    // RPC threads can re-take it to decrement. If it cannot drain within the
-    // bound (a genuinely wedged op), refuse via the standard path rather than
-    // free memory out from under a live RPC.
-    constexpr auto kDrainBudget = std::chrono::seconds{30};
-    if (!g_rpcDrained.wait_for(lk, kDrainBudget, [] { return g_rpcInFlight == 0; }))
-        return CKR_FUNCTION_FAILED; // could not quiesce; leave the library intact
-    g_lib.reset();
+    if (!releaseLibrary(lk, std::chrono::steady_clock::now() + kDrainBudget))
+        return CKR_FUNCTION_FAILED; // could not quiesce; the library is intact
     return CKR_OK;
     PKCS11_CATCH
 }
@@ -626,8 +805,11 @@ CK_DECLARE_FUNCTION(CK_RV, C_CloseSession)(CK_SESSION_HANDLE hSession)
     g_lib->state.closeSession(hSession);
     // On the last session for a slot, drop the agent lease (idempotent).
     if (!g_lib->state.slotHasSessions(slot)) {
-        if (const Slot* sl = g_lib->state.slotById(slot); sl)
-            (void)g_lib->client->logout(sl->readerPath);
+        if (const Slot* sl = g_lib->state.slotById(slot); sl) {
+            // Not while the process is exiting: the agent bounds the lease itself.
+            if (AgentClient* client = clientForCall())
+                (void)client->logout(sl->readerPath);
+        }
     }
     return CKR_OK;
     PKCS11_CATCH
@@ -640,8 +822,11 @@ CK_DECLARE_FUNCTION(CK_RV, C_CloseAllSessions)(CK_SLOT_ID slotID)
     if (!g_lib)
         return CKR_CRYPTOKI_NOT_INITIALIZED;
     g_lib->state.closeAllSessions(slotID);
-    if (const Slot* sl = g_lib->state.slotById(slotID); sl)
-        (void)g_lib->client->logout(sl->readerPath);
+    if (const Slot* sl = g_lib->state.slotById(slotID); sl) {
+        // Not while the process is exiting: the agent bounds the lease itself.
+        if (AgentClient* client = clientForCall())
+            (void)client->logout(sl->readerPath);
+    }
     return CKR_OK;
     PKCS11_CATCH
 }
@@ -658,6 +843,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_GetSessionInfo)(CK_SESSION_HANDLE hSession, CK_SESS
     CK_SLOT_ID slot = 0;
     std::uint64_t generation = 0;
     std::optional<RpcInFlightGuard> guard; // destroyed after the lock below is released
+    AgentClient* client = nullptr;
     {
         std::lock_guard lk(g_mutex);
         if (!g_lib)
@@ -671,20 +857,25 @@ CK_DECLARE_FUNCTION(CK_RV, C_GetSessionInfo)(CK_SESSION_HANDLE hSession, CK_SESS
         const auto now = std::chrono::steady_clock::now();
         const Slot* sl = g_lib->state.slotById(slot);
         if (sl && g_lib->state.loginCheckDue(slot, now)) {
-            reader = sl->readerPath;
-            generation = g_lib->state.loginGeneration(slot);
-            // Marked before asking, so callers on other threads do not pile up
-            // questions while this one is out.
-            g_lib->state.markLoginChecked(slot, now);
-            // No session flag: a question about the login does not occupy the
-            // session. Only the global count, so C_Finalize waits for it.
-            guard.emplace(nullptr);
+            // Asked only while the agent may still be asked; otherwise the
+            // session is described from what the module already knows.
+            client = clientForCall();
+            if (client != nullptr) {
+                reader = sl->readerPath;
+                generation = g_lib->state.loginGeneration(slot);
+                // Marked before asking, so callers on other threads do not pile up
+                // questions while this one is out.
+                g_lib->state.markLoginChecked(slot, now);
+                // No session flag: a question about the login does not occupy the
+                // session. Only the global count, so C_Finalize waits for it.
+                guard.emplace(nullptr);
+            }
         }
     }
 
     std::optional<bool> active;
     if (!reader.empty())
-        active = g_lib->client->loginActive(reader);
+        active = client->loginActive(reader);
 
     std::lock_guard lk(g_mutex);
     if (!g_lib)
@@ -741,6 +932,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_Login)
     // --- under lock: validate + capture the reader; mark in-flight ---
     std::string reader;
     std::optional<RpcInFlightGuard> guard;
+    AgentClient* client = nullptr;
     {
         std::lock_guard lk(g_mutex);
         if (!g_lib)
@@ -773,6 +965,10 @@ CK_DECLARE_FUNCTION(CK_RV, C_Login)
             return CKR_KEY_HANDLE_INVALID;
         // Login is per-card (the lease is (caller, card)-scoped, not per-cert).
         reader = slot->readerPath;
+        // No call to the agent starts once the process is exiting.
+        client = clientForCall();
+        if (client == nullptr)
+            return CKR_CRYPTOKI_NOT_INITIALIZED;
         // Arm the in-flight guard (sets s->rpcInFlight + bumps the global count)
         // so C_Finalize cannot reset the library mid-RPC, and the flag is cleared
         // on every exit path (including a throw before the RPC).
@@ -782,7 +978,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_Login)
 
     // --- lock RELEASED: the agent prompts for the PIN (human-paced) here, so no
     //     other C_* (even unrelated slots) is blocked app-wide. ---
-    const auto res = g_lib->client->login(reader);
+    const auto res = client->login(reader);
 
     // --- re-take the lock: record the outcome. The session may have been closed
     //     meanwhile; re-resolve by handle. The guard clears rpcInFlight + the
@@ -810,8 +1006,11 @@ CK_DECLARE_FUNCTION(CK_RV, C_Logout)(CK_SESSION_HANDLE hSession)
     if (!s)
         return CKR_SESSION_HANDLE_INVALID;
     const Slot* slot = g_lib->state.slotById(s->slot);
-    if (slot)
-        (void)g_lib->client->logout(slot->readerPath);
+    if (slot) {
+        // Not while the process is exiting: the agent bounds the lease itself.
+        if (AgentClient* client = clientForCall())
+            (void)client->logout(slot->readerPath);
+    }
     // The token's private session objects end with the login.
     g_lib->state.endLogin(s->slot);
     return CKR_OK;
@@ -947,7 +1146,10 @@ BytesResult certDerOf(const Slot& slot, const Object& obj)
 {
     if (const auto it = g_lib->certDers.find(obj.certId); it != g_lib->certDers.end())
         return {Status::Ok, it->second};
-    auto der = g_lib->client->certDer(slot.readerPath, obj.certId);
+    AgentClient* client = clientForCall();
+    if (client == nullptr)
+        return {Status::DeviceRemoved, {}}; // exiting: the agent is not asked
+    auto der = client->certDer(slot.readerPath, obj.certId);
     if (der.status == Status::Ok)
         g_lib->certDers.emplace(obj.certId, der.bytes);
     return der;
@@ -978,17 +1180,33 @@ CK_RV serveAttribute(const Slot& slot, const Object& obj, CK_ATTRIBUTE& attr)
 
     // Fetch the cert's public key (lazy, agent-served — the module holds no
     // crypto) and map the fetch status onto the PKCS#11 attribute protocol:
-    // KeyNotFound -> CKR_KEY_HANDLE_INVALID, anything else non-Ok (NotSupported /
-    // non-RSA / bus error) -> the attribute is absent (CKR_ATTRIBUTE_TYPE_INVALID).
+    // KeyNotFound -> CKR_KEY_HANDLE_INVALID; an agent or a card that cannot be
+    // reached, or a card the agent no longer knows -> the device or token error
+    // a certificate's DER gives for it, so the two agree and a search does not
+    // take it for an absent value; anything else non-Ok (NotSupported /
+    // non-RSA) -> the attribute is absent (CKR_ATTRIBUTE_TYPE_INVALID).
     // On success @p out holds the key and the helper returns CKR_OK so the caller
     // serves its own field. Shared by the CKA_MODULUS / CKA_PUBLIC_EXPONENT /
     // CKA_EC_POINT arms (each independently served, no extra round-trip — the
     // AgentClient caches the key per certId).
     auto fetchPubKeyOr = [&](PublicKeyResult& out) -> CK_RV {
-        out = g_lib->client->publicKey(slot.readerPath, obj.certId, obj.keyType);
-        if (!out)
-            return out.error() == Status::KeyNotFound ? CKR_KEY_HANDLE_INVALID : CKR_ATTRIBUTE_TYPE_INVALID;
-        return CKR_OK;
+        AgentClient* client = clientForCall();
+        if (client == nullptr) {
+            out = std::unexpected(Status::DeviceRemoved); // exiting: the client is not asked, its cache neither
+            return ckrFromStatus(Status::DeviceRemoved);
+        }
+        out = client->publicKey(slot.readerPath, obj.certId, obj.keyType);
+        if (out)
+            return CKR_OK;
+        switch (out.error()) {
+        case Status::KeyNotFound:
+        case Status::UnknownCard:
+        case Status::Communication:
+        case Status::DeviceRemoved:
+            return ckrFromStatus(out.error());
+        default:
+            return CKR_ATTRIBUTE_TYPE_INVALID;
+        }
     };
 
     switch (attr.type) {
@@ -1116,7 +1334,11 @@ CK_RV serveAttribute(const Slot& slot, const Object& obj, CK_ATTRIBUTE& attr)
             return CKR_ATTRIBUTE_TYPE_INVALID;
         auto der = certDerOf(slot, obj);
         if (der.status != Status::Ok)
-            return ckrFromStatus(der.status); // CKR_DEVICE_ERROR / _REMOVED per bus state
+            // The agent's own answer: CKR_DEVICE_ERROR / _REMOVED while it cannot
+            // be reached, CKR_TOKEN_NOT_PRESENT for a card it no longer knows
+            // (what the search test observes), CKR_KEY_HANDLE_INVALID for a
+            // certificate the card does not have.
+            return ckrFromStatus(der.status);
         return give(der.bytes.data(), der.bytes.size());
     }
     case CKA_SERIAL_NUMBER:
@@ -1210,33 +1432,22 @@ CK_DECLARE_FUNCTION(CK_RV, C_FindObjectsInit)(CK_SESSION_HANDLE hSession, CK_ATT
         return CKR_SESSION_HANDLE_INVALID;
     if (s->find.active)
         return CKR_OPERATION_ACTIVE;
-    s->find.matches = g_lib->state.findMatches(hSession, s->slot, pTemplate, ulCount);
-    // A certificate's names live in its DER, which the model does not hold:
-    // compare them as C_GetAttributeValue serves them, so a search by subject,
-    // or by issuer and serial, finds that certificate and nothing else.
-    if (const Slot* slot = g_lib->state.slotById(s->slot); slot != nullptr && pTemplate != NULL_PTR) {
-        std::erase_if(s->find.matches, [&](CK_OBJECT_HANDLE h) {
-            const Object* obj = SessionState::isDerivedHandle(h) ? nullptr : g_lib->state.resolveObject(s->slot, h);
-            for (CK_ULONG i = 0; i < ulCount; ++i) {
-                const CK_ATTRIBUTE& want = pTemplate[i];
-                if ((want.type != CKA_SUBJECT && want.type != CKA_ISSUER && want.type != CKA_SERIAL_NUMBER) ||
-                    want.pValue == NULL_PTR)
-                    continue;
-                if (obj == nullptr)
-                    return true;
-                // Size first: the template's length is the caller's, the field's is ours.
-                CK_ATTRIBUTE probe{want.type, NULL_PTR, 0};
-                if (serveAttribute(*slot, *obj, probe) != CKR_OK || probe.ulValueLen != want.ulValueLen)
-                    return true;
-                std::vector<std::uint8_t> have(probe.ulValueLen);
-                probe.pValue = have.data();
-                if (serveAttribute(*slot, *obj, probe) != CKR_OK ||
-                    std::memcmp(have.data(), want.pValue, have.size()) != 0)
-                    return true;
-            }
-            return false;
-        });
-    }
+    if (const CK_RV rv = checkSearchTemplate(pTemplate, ulCount); rv != CKR_OK)
+        return rv;
+    // What a search compares is what C_GetAttributeValue serves, read the same
+    // way: a certificate's DER and names come from the agent, once, and are kept.
+    // The reader is only called with a slot: findMatches returns before its
+    // loop when the session's slot is gone.
+    const Slot* slot = g_lib->state.slotById(s->slot);
+    const ObjectAttributeReader read = [slot](const Object& obj, CK_ATTRIBUTE& attr) {
+        return serveAttribute(*slot, obj, attr);
+    };
+    // A read the device failed is not "no such object": the search fails with
+    // that error and none is started.
+    auto matches = g_lib->state.findMatches(hSession, s->slot, pTemplate, ulCount, read);
+    if (!matches)
+        return matches.error();
+    s->find.matches = std::move(*matches);
     s->find.next = 0;
     s->find.active = true;
     return CKR_OK;
@@ -1391,6 +1602,7 @@ CK_RV doDecrypt(CK_SESSION_HANDLE hSession, const std::uint8_t* ct, std::size_t 
     std::uint32_t keyBits = 0;
     std::vector<std::uint8_t> accumulated; // the C_DecryptFinal multi-part buffer
     std::optional<RpcInFlightGuard> guard;
+    AgentClient* client = nullptr;
     {
         std::lock_guard lk(g_mutex);
         if (!g_lib)
@@ -1407,6 +1619,10 @@ CK_RV doDecrypt(CK_SESSION_HANDLE hSession, const std::uint8_t* ct, std::size_t 
         keyBits = s->decrypt.keyBits;
         if (useAccumulated)
             accumulated = s->decrypt.accumulated; // snapshot before releasing the lock
+        // No call to the agent starts once the process is exiting.
+        client = clientForCall();
+        if (client == nullptr)
+            return CKR_CRYPTOKI_NOT_INITIALIZED;
         // RAII: sets s->rpcInFlight + bumps the global in-flight count; cleared on
         // EVERY exit path, including a std::bad_alloc thrown by the ciphertext
         // buffer build below — otherwise the flag would leak and wedge the
@@ -1440,7 +1656,7 @@ CK_RV doDecrypt(CK_SESSION_HANDLE hSession, const std::uint8_t* ct, std::size_t 
         return CKR_OK;
     }
     std::vector<std::uint8_t> ciphertext(ct, ct + ctLen);
-    auto res = g_lib->client->decrypt(reader, certId, ciphertext);
+    auto res = client->decrypt(reader, certId, ciphertext);
     // The plaintext is the caller's once copied out; this copy is wiped on
     // every way out, as a derived secret is.
     const LibreSCRS::Agent::SecureZeroOnExit wipe{res.bytes};
@@ -1663,6 +1879,7 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
     std::uint32_t keyBits = 0;
     std::vector<std::uint8_t> accumulated; // the C_SignFinal multi-part buffer
     std::optional<RpcInFlightGuard> guard;
+    AgentClient* client = nullptr;
     {
         std::lock_guard lk(g_mutex);
         if (!g_lib)
@@ -1685,6 +1902,10 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
         keyBits = s->sign.keyBits;
         if (useAccumulated)
             accumulated = s->sign.accumulated; // snapshot before releasing the lock
+        // No call to the agent starts once the process is exiting.
+        client = clientForCall();
+        if (client == nullptr)
+            return CKR_CRYPTOKI_NOT_INITIALIZED;
         // RAII: sets s->rpcInFlight + bumps the global in-flight count; cleared on
         // EVERY exit path, including a std::bad_alloc thrown by buildSignInput
         // below — otherwise the flag would leak + wedge the session.
@@ -1733,7 +1954,7 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
     }
 
     std::vector<std::uint8_t> input = buildSignInput(data, len);
-    auto res = g_lib->client->signRaw(reader, certId, *agentMechanism, input);
+    auto res = client->signRaw(reader, certId, *agentMechanism, input);
     if (res.status != Status::Ok) {
         clearCursorIf(/*clearCursor=*/true);
         dropLoginOnLapsedLease(res.status, hSession);
@@ -2004,6 +2225,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
     DerivedKeyTemplate wanted;
     CK_SLOT_ID slotId = 0;
     std::optional<RpcInFlightGuard> guard;
+    AgentClient* client = nullptr;
     {
         std::lock_guard lk(g_mutex);
         if (!g_lib)
@@ -2054,6 +2276,9 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
         peerPoint = std::move(*point);
         wanted = std::move(*parsed);
         slotId = s->slot;
+        client = clientForCall();
+        if (client == nullptr)
+            return CKR_CRYPTOKI_NOT_INITIALIZED;
         guard.emplace(s);
         guard->setHandle(hSession);
     }
@@ -2061,7 +2286,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
     // --- lock RELEASED: the agent may ask for the PIN (human-paced). ---
     // Z and the key's value are wiped on every way out, an exception included;
     // what is kept is moved into the key, which wipes it when it goes.
-    BytesResult res = g_lib->client->derive(reader, certId, peerPoint);
+    BytesResult res = client->derive(reader, certId, peerPoint);
     const LibreSCRS::Agent::SecureZeroOnExit wipeSecret{res.bytes};
     if (res.status != Status::Ok) {
         dropLoginOnLapsedLease(res.status, hSession);
