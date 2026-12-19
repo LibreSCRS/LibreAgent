@@ -151,6 +151,7 @@ if(LIBREAGENT_BUILD_CORE)
         # operations/
         src/operations/LmSeams.cpp
         src/operations/LmRawCrypto.cpp
+        src/operations/CardView.cpp
         src/operations/FlowPrelude.cpp
         src/operations/CardSessionHolder.cpp
         src/operations/IdentityReadFlow.cpp
@@ -213,10 +214,12 @@ if(LIBREAGENT_BUILD_CORE)
             LibreSCRS::Plugin
         PRIVATE
             # PRIVATE: only the Lm* seam .cpp files + SigningEngineProvider.cpp
-            # consume LM X.509/Certificate + Signing/Trust types; no public header
-            # includes them -- LmSeams.h only declares ParsedCertificate, held
-            # by tests/LmSeamsHeaderBoundary.cpp -- which keeps consumers of this
-            # lib free of those definitions (the seam-boundary invariant).
+            # consume LM Signing/Trust types; no public header includes them --
+            # held by tests/LmSeamsHeaderBoundary.cpp -- which keeps consumers of
+            # this lib free of those definitions (the seam-boundary invariant).
+            # The X.509/Certificate library is used by the same .cpp files; its
+            # definitions also reach consumers through LibreSCRS::Plugin, whose
+            # key record is described with them.
             LibreSCRS::Certificate
             LibreSCRS::Signing
             LibreSCRS::Trust

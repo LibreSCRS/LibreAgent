@@ -6,6 +6,7 @@
 #include <LibreSCRS/Agent/util/DisplayText.h> // isDisplayableUtf8 (text-field display safety)
 #include <LibreSCRS/Agent/util/HexEncode.h>   // toHex (serial / extension presentation)
 #include <LibreSCRS/Logging.h>
+#include "operations/CardView.h"
 #include "LmSigningRequestBuilder.h" // buildSigningRequest (extracted, unit-testable)
 #include "LmSignResultMapping.h"     // mapSigningResultStatus (extracted, unit-testable)
 #include "operations/SignGate.h"
@@ -428,15 +429,31 @@ bool hasTypedGroup(const cert::ObjectIdentifier& oid)
     return std::find(kTypedOids.begin(), kTypedOids.end(), oid.dottedDecimal) != kTypedOids.end();
 }
 
-CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd)
+// The record of the key @p cd is offered with: the one of @p keys it names.
+// Null when the certificate offers no key, or names one the plugin does not
+// describe.
+const LibreSCRS::Plugin::KeyData* keyOf(const LibreSCRS::Plugin::CertificateData& cd,
+                                        std::span<const LibreSCRS::Plugin::KeyData> keys)
 {
+    if (!LibreSCRS::Plugin::offersKey(cd.pairing) || !cd.key) {
+        return nullptr;
+    }
+    const auto it = std::ranges::find(keys, *cd.key, &LibreSCRS::Plugin::KeyData::id);
+    return it == keys.end() ? nullptr : &*it;
+}
+
+CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd,
+                            std::span<const LibreSCRS::Plugin::KeyData> keys)
+{
+    const LibreSCRS::Plugin::KeyData* const cardKey = keyOf(cd, keys);
     CertSnapshot snap;
     snap.certId = sha256Hex(cd.derBytes);
     // The card's rule for the key, not the certificate's: it holds even when
     // the DER below does not parse.
-    snap.alwaysAuthenticate = cd.alwaysAuthenticate;
+    snap.alwaysAuthenticate = cardKey != nullptr && cardKey->alwaysAuthenticate;
     // The key's ID: the card's own when it names one, never empty otherwise.
-    snap.keyId = !cd.ckaId.empty() ? cd.ckaId : fallbackKeyIdFromCertDer(cd.derBytes);
+    snap.keyId =
+        cardKey != nullptr && !cardKey->cardId.empty() ? cardKey->cardId : fallbackKeyIdFromCertDer(cd.derBytes);
     snap.trustStatus = static_cast<std::uint32_t>(CertTrustStatus::Unknown); // chain verdict not yet wired
     // signingCapable is set AFTER parsing (it needs the keyUsage); it defaults
     // false so an unparseable cert is never reported as a usable signing handle.
@@ -456,8 +473,8 @@ CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd)
     const CertKeyClass key = classifyCertKey(c);
     snap.keyType = key.type;
     snap.keyBits = key.bits;
-    snap.canDerive = cd.canDerive && key.type == KeyType::Ec;
-    snap.canSignPss = cd.canSignPss && key.type == KeyType::Rsa;
+    snap.canDerive = cardKey != nullptr && cardKey->canDerive && key.type == KeyType::Ec;
+    snap.canSignPss = cardKey != nullptr && cardKey->canSignPss && key.type == KeyType::Rsa;
 
     GroupSnapshot subject = makeGroup("subject", "Subject");
     addText(subject, "cn", "Common Name", c.subject().commonName());
@@ -644,9 +661,9 @@ CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd)
             }
         }
     }
-    // signingCapable: pairs to an on-card private key AND the key
-    // usage permits signing. keyFID comes from the card's CDF<->key pairing.
-    snap.signingCapable = cd.keyFID.has_value() && kuSuitable;
+    // signingCapable: the certificate is offered with a key that signs AND
+    // the key usage permits signing.
+    snap.signingCapable = cardKey != nullptr && cardKey->canSign && kuSuitable;
 
     if (const auto eku = c.extendedKeyUsage()) {
         snap.ekuOids.reserve(eku->size());
@@ -682,9 +699,10 @@ CertKeyClass classifyCertKey(const LibreSCRS::Certificate::ParsedCertificate& ce
 
 // Exposed entry to the agent-side cert parser (the anon-namespace helpers stay
 // internal). LmCertificateReader::read and the LmSeams KAT both call this.
-CertSnapshot certSnapshotFromDer(const LibreSCRS::Plugin::CertificateData& cd)
+CertSnapshot certSnapshotFromDer(const LibreSCRS::Plugin::CertificateData& cd,
+                                 std::span<const LibreSCRS::Plugin::KeyData> keys)
 {
-    return toCertSnapshot(cd);
+    return toCertSnapshot(cd, keys);
 }
 
 // --- LmTrustVerifier --------------------------------------------------------
@@ -961,7 +979,7 @@ SignOutcome signFailure(SignOutcome::Status status, std::string msg)
 
 // Translate the SigningResult terminal status into the seam's hermetic
 // SignOutcome status. KeyAmbiguous is never the engine's answer: the key is
-// chosen here (selectSigningCandidate) and handed to it. Extracted out of the
+// resolved by the flow's card view and handed to it. Extracted out of the
 // anonymous namespace above (declared in LmSignResultMapping.h) so it is
 // unit-testable against a hand-built SigningResult, independent of
 // LmSigner::sign's live-engine call — see that header's own comment.
@@ -991,47 +1009,9 @@ SignOutcome::Status mapSigningResultStatus(const sign::SigningResult& r) noexcep
     return SignOutcome::Status::SigningEngineError;
 }
 
-std::expected<SigningSelection, SignOutcome::Status> selectSigningCandidate(const CandidateList& candidates,
-                                                                            const std::string& certId,
-                                                                            LibreSCRS::SmartCard::CardSession& session)
-{
-    // Route to the candidate that OWNS certId: the first whose readCertificates
-    // contains a cert hashing to certId, paired with a key, is the signing
-    // plugin. Applet switches between candidates ride their own SM-wrapped
-    // SELECT on the SAME session — never a new session. Two candidates that
-    // expose the same certificate expose the same key, so the first in priority
-    // order signs; one candidate that lists it under two different key handles
-    // names no key, and none is guessed. A listing with no key handle (an
-    // issuer's certificate) is no key at all. A plugin whose read throws reaches
-    // here as an empty listing (CardPlugin contains the throw), so it owns
-    // nothing and routing moves on.
-    for (const auto& cand : candidates) {
-        if (!cand) {
-            continue;
-        }
-        const std::vector<LibreSCRS::Plugin::CertificateData> certs = cand->readCertificates(session);
-        std::optional<LibreSCRS::Plugin::CertificateData> owned;
-        for (const auto& cd : certs) {
-            if (!cd.keyFID || cd.derBytes.empty() || sha256Hex(cd.derBytes) != certId) {
-                continue;
-            }
-            if (owned && owned->keyFID != cd.keyFID) {
-                return std::unexpected(SignOutcome::Status::KeyAmbiguous);
-            }
-            if (!owned) {
-                owned = cd;
-            }
-        }
-        if (owned) {
-            return SigningSelection{.plugin = cand, .cert = std::move(*owned), .cardCerts = std::move(certs)};
-        }
-    }
-    return std::unexpected(SignOutcome::Status::KeyNotFound);
-}
-
 sign::SigningRequest buildSigningRequest(const SignParams& params, sign::SignatureFormat format,
                                          sign::SignatureLevel level, sign::PackagingMode packaging,
-                                         const std::vector<std::uint8_t>& keyId, bool allowExpiredCert)
+                                         const LibreSCRS::Plugin::KeyId& keyId, bool allowExpiredCert)
 {
     sign::SigningRequest::Builder b;
     b.format(format).level(level).packaging(packaging).keyId(keyId);
@@ -1082,17 +1062,14 @@ sign::SigningRequest buildSigningRequest(const SignParams& params, sign::Signatu
 }
 
 SignOutcome LmSigner::sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const SignParams& params,
-                           const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
+                           const ResolvedKey& key, LibreSCRS::Auth::CredentialProvider credentials,
                            LibreSCRS::CancelToken token)
 {
     if (!session) {
         return signFailure(SignOutcome::Status::CommunicationError, "no session bound");
     }
-    if (candidates.empty()) {
-        // An empty signing-capable candidate set means the requested key/cert
-        // cannot exist on this card; SignOutcome has no UnsupportedCard, so
-        // KeyNotFound is the closest wire code.
-        return signFailure(SignOutcome::Status::KeyNotFound, "no signing-capable plugin on this card");
+    if (!key.plugin) {
+        return signFailure(SignOutcome::Status::KeyNotFound, "no plugin runs an operation with this key");
     }
     // Capture the engine AND its bound TSA URL atomically: tsaUsed is derived and
     // LastTsaUrl is recorded from THIS pair below, never from the live ConfigStore
@@ -1112,26 +1089,16 @@ SignOutcome LmSigner::sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSessi
     if (!format || !level || !packaging) {
         return signFailure(SignOutcome::Status::SigningEngineError, "unresolved signature parameters");
     }
-    // Resolve certId -> the exact on-card cert by iterating the candidate list and
-    // re-reading each candidate's certs off the live card, so the assertion is
-    // against the card present NOW (anti-TOCTOU). The re-read also
-    // (re)establishes the PACE channel for travel-document cards on the session
-    // the engine then signs on. It is the signature's only read: the engine is
-    // handed the chosen key and the certificates read with it.
-    // readCertificates takes no CancelToken (the card I/O — and any CAN prompt it
-    // drives — is itself uncancellable); honour a cancel observed up to this point
-    // before committing to the uncancellable readCertificates loop.
+    // The key, its certificate and the certificates read with it come from the
+    // flow's last read of the card: the assertion is against the card present
+    // NOW, and nothing is read or chosen again between that read and the
+    // signature. Honour a cancel observed up to this point before the card is
+    // used.
     if (token.isCancelled()) {
         return signFailure(SignOutcome::Status::Cancelled, "cancelled");
     }
-    auto selection = selectSigningCandidate(candidates, params.certId, *session);
-    if (!selection) {
-        return signFailure(selection.error(), selection.error() == SignOutcome::Status::KeyAmbiguous
-                                                  ? "certId names two keys on the present card"
-                                                  : "certId did not resolve on the present card");
-    }
-    const auto& signingPlugin = selection->plugin;
-    const auto& chosen = selection->cert;
+    const auto& signingPlugin = key.plugin;
+    const auto& chosen = key.certificate;
 
     // Per-level expired-cert gate. Authority is the cert's own notAfter; the
     // policy itself is the pure, unit-tested evaluateExpiredGate.
@@ -1169,7 +1136,7 @@ SignOutcome LmSigner::sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSessi
     std::string requestBuildError;
     try {
         requestBuild.emplace(
-            buildSigningRequest(params, *format, *level, *packaging, chosen.ckaId, forwardAllowExpired));
+            buildSigningRequest(params, *format, *level, *packaging, key.record.id, forwardAllowExpired));
     } catch (const std::invalid_argument& e) {
         // Entry validation (CardObject::Sign / SocketFrontend::handleSign) is
         // expected to have already rejected an invalid combination (visual +
@@ -1190,7 +1157,7 @@ SignOutcome LmSigner::sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSessi
     // LM TSA call so the watchdog can interrupt it is a later item.
     const sign::SigningResult result = engine->sign(
         request, std::span<const std::uint8_t>{params.inputDocument}, std::move(credentials), signingPlugin, session,
-        chosen, std::span<const LibreSCRS::Plugin::CertificateData>{selection->cardCerts});
+        chosen, key.record, std::span<const LibreSCRS::Plugin::CertificateData>{key.cardCertificates});
 
     SignOutcome out;
     out.status = mapSigningResultStatus(result);
@@ -1295,66 +1262,80 @@ bool LmCredentialDepositor::depositMrz(LibreSCRS::SmartCard::CardSession& sessio
     return accepted;
 }
 
-CertReadOutcome LmCertificateReader::read(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
-                                          LibreSCRS::CancelToken token)
+// --- LmCardViewSource ------------------------------------------------------
+
+std::shared_ptr<const CardView>
+LmCardViewSource::read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                       const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider /*credentials*/,
+                       LibreSCRS::CancelToken token)
 {
-    if (candidates.empty()) {
+    // The flow installed its provider on the session before it read: a plugin
+    // that needs an access number asks the session for it.
+    if (!session) {
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+    return resolveCardView(*session, candidates, CardViewPurpose::KeyUse, token);
+}
+
+std::shared_ptr<const CardView> LmCardViewSource::readForCertificateListing(
+    const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
+    LibreSCRS::Auth::CredentialProvider /*credentials*/, LibreSCRS::CancelToken token)
+{
+    if (!session) {
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+    return resolveCardView(*session, candidates, CardViewPurpose::CertificateListing, token);
+}
+
+std::shared_ptr<const CardView> LmCardViewSource::readForPinManagement(
+    const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
+    LibreSCRS::Auth::CredentialProvider /*credentials*/, LibreSCRS::CancelToken token)
+{
+    if (!session) {
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+    return resolveCardView(*session, candidates, CardViewPurpose::PinManagement, token);
+}
+
+// --- LmCertificateReader ---------------------------------------------------
+
+CertReadOutcome LmCertificateReader::read(const CardView& view)
+{
+    if (!view.readsKeys()) {
         return CertReadOutcome{CertReadOutcome::Status::UnsupportedCard, {}, "no PKI-capable plugin", {}};
     }
-    if (token.isCancelled()) {
-        return CertReadOutcome{CertReadOutcome::Status::Cancelled, {}, {}, {}};
+    // The list is the view's: the certificates of the first plugin that has
+    // any, each with the key the view offers it with. No certificate at all is
+    // Ok-with-no-certs. A certificate the view offers with no key is parsed
+    // with no key facts and is not signing capable -- the listing and an
+    // operation judge the same.
+    CertReadOutcome out;
+    out.status = CertReadOutcome::Status::Ok;
+    out.certs.reserve(view.certificates().size());
+    for (const auto& listed : view.certificates()) {
+        const std::span<const LibreSCRS::Plugin::KeyData> key =
+            listed.key ? std::span<const LibreSCRS::Plugin::KeyData>{&*listed.key, 1}
+                       : std::span<const LibreSCRS::Plugin::KeyData>{};
+        out.certs.push_back(certSnapshotFromDer(listed.certificate, key));
+        out.derBytes.push_back(listed.certificate.derBytes); // index-aligned with out.certs
     }
-    // Lazy fallback: the first candidate that yields a non-empty cert list is the
-    // active PKI applet. An empty list is Ok-with-no-certs (matching the prior
-    // single-plugin behaviour), so it is returned only when every candidate is
-    // empty. Candidate plugins switch applets via their own SM-wrapped SELECT on
-    // the SAME session — never open a new one. A plugin whose read throws
-    // reaches here as an empty list (CardPlugin contains the throw).
-    CertReadOutcome last{CertReadOutcome::Status::Ok, {}, {}, {}};
-    for (const auto& cand : candidates) {
-        if (!cand) {
-            continue;
-        }
-        if (token.isCancelled()) {
-            return CertReadOutcome{CertReadOutcome::Status::Cancelled, {}, {}, {}};
-        }
-        const std::vector<LibreSCRS::Plugin::CertificateData> raw = cand->readCertificates(session);
-        CertReadOutcome out;
-        out.status = CertReadOutcome::Status::Ok;
-        out.certs.reserve(raw.size());
-        for (const auto& cd : raw) {
-            if (token.isCancelled()) {
-                return CertReadOutcome{CertReadOutcome::Status::Cancelled, {}, {}, {}};
-            }
-            if (cd.derBytes.empty()) {
-                log::warn("cert-read: skipping a card certificate with empty DER");
-                continue; // never mint a certId that aliases the SHA-256("") constant
-            }
-            out.certs.push_back(certSnapshotFromDer(cd));
-            out.derBytes.push_back(cd.derBytes); // index-aligned with out.certs -- see CertReadOutcome::derBytes
-        }
-        if (!out.certs.empty()) {
-            return out; // first candidate with readable certs wins
-        }
-        last = std::move(out); // empty-but-Ok; keep looking for a non-empty one
-    }
-    return last;
+    return out;
 }
 
 // --- LmCredentialManager ---------------------------------------------------
 
 namespace {
 
-// Route a MUTATING PIN operation across the candidate list. Only a REAL
-// Unsupported (the LM base default — the plugin did not implement the flow, so
-// no card interaction happened) falls through to the next candidate; any other
-// outcome is the card's answer and returns immediately — a mutation is NEVER
-// retried on another candidate, so a failed attempt cannot burn a second retry
-// counter. A plugin that throws reaches here as PluginError (CardPlugin
-// contains the throw), which is not Unsupported, so it also stops routing:
-// after a throw mid-mutation the card state is unknown, so retrying elsewhere
-// would be unsafe. All-Unsupported (or an empty list) answers Unsupported —
-// the valid outcome for a card that advertises no credential management.
+// Ask the plugin a MUTATING PIN operation is addressed to. The flow hands in
+// the one plugin its card view names for the PIN or the key, so the list holds
+// one entry and that plugin's answer is the answer. A real Unsupported (the LM
+// base default -- the plugin did not implement the flow, so no card
+// interaction happened) passes to a next entry only where a caller hands in
+// more than one; any other outcome returns at once -- a mutation is NEVER
+// retried, so a failed attempt cannot burn a second retry counter. A plugin
+// that throws reaches here as PluginError (CardPlugin contains the throw):
+// after a throw mid-mutation the card state is unknown. An empty list answers
+// Unsupported.
 template <typename Op>
 LibreSCRS::Plugin::PINResult routePinMutation(const CandidateList& candidates, Op&& op)
 {
@@ -1374,54 +1355,61 @@ LibreSCRS::Plugin::PINResult routePinMutation(const CandidateList& candidates, O
 
 } // namespace
 
-CredentialListing LmCredentialManager::list(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates)
+CredentialListing LmCredentialManager::list(const CardView& view)
 {
-    // Lazy fallback, cert-reader style: the first candidate reporting a
-    // non-empty PIN list is the active applet — its identity is returned with
-    // the entries so the flow can bind the snapshot to the listing plugin.
-    // Candidate plugins switch applets via their own SM-wrapped SELECT on the
-    // SAME session — never open a new one. A plugin whose listing throws
-    // reaches here as an empty list (CardPlugin contains the throw) and is
-    // passed over like any other empty one.
-    for (const auto& cand : candidates) {
-        if (!cand) {
-            continue;
-        }
-        std::vector<LibreSCRS::Plugin::PinStatusEntry> entries = cand->getPINList(session);
-        if (!entries.empty()) {
-            return {std::move(entries), cand->pluginId()};
+    // The PINs the view lists, each as the plugin that decides for it
+    // publishes it, and the keys it lists, for the state of the key each PIN
+    // protects. The listing and the operation judge the same: a key the
+    // activation could not go through a plugin with is listed with no
+    // activation offered. Outside secure messaging that is a key the view
+    // does not offer. Under it no certificate is read, so no key is offered;
+    // an activation then goes to the plugin that decides for the key here,
+    // and the key is activatable when that plugin says so.
+    CredentialListing listing;
+    listing.entries = view.pins();
+    if (listing.entries.empty()) {
+        return listing;
+    }
+    listing.keys.reserve(view.keys().size());
+    for (const auto& key : view.keys()) {
+        listing.keys.push_back(key.record);
+        const bool usable = view.underSecureMessagingRules() ? key.plugin != nullptr : key.offered;
+        if (!usable) {
+            listing.keys.back().activatable = false;
         }
     }
-    return {};
+    return listing;
 }
 
 LibreSCRS::Plugin::PINResult LmCredentialManager::changePIN(LibreSCRS::SmartCard::CardSession& session,
-                                                            const CandidateList& candidates, std::string_view pinLabel,
+                                                            const CandidateList& candidates,
+                                                            const LibreSCRS::Plugin::PinId& pin,
                                                             const LibreSCRS::Secure::String& oldPin,
                                                             const LibreSCRS::Secure::String& newPin)
 {
     return routePinMutation(candidates, [&](const LibreSCRS::Plugin::CardPlugin& plugin) {
-        return plugin.changePIN(session, pinLabel, oldPin, newPin);
+        return plugin.changePIN(session, pin, oldPin, newPin);
     });
 }
 
 LibreSCRS::Plugin::PINResult LmCredentialManager::activateTransportPin(LibreSCRS::SmartCard::CardSession& session,
                                                                        const CandidateList& candidates,
-                                                                       std::string_view pinLabel,
+                                                                       const LibreSCRS::Plugin::PinId& pin,
                                                                        const LibreSCRS::Secure::String& transportValue,
                                                                        const LibreSCRS::Secure::String& newPin)
 {
     return routePinMutation(candidates, [&](const LibreSCRS::Plugin::CardPlugin& plugin) {
-        return plugin.activateTransportPin(session, pinLabel, transportValue, newPin);
+        return plugin.activateTransportPin(session, pin, transportValue, newPin);
     });
 }
 
 LibreSCRS::Plugin::PINResult LmCredentialManager::activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
                                                                      const CandidateList& candidates,
+                                                                     const LibreSCRS::Plugin::KeyId& key,
                                                                      const LibreSCRS::Secure::String& signPin)
 {
     return routePinMutation(candidates, [&](const LibreSCRS::Plugin::CardPlugin& plugin) {
-        return plugin.activateSigningKey(session, signPin);
+        return plugin.activateSigningKey(session, key, signPin);
     });
 }
 

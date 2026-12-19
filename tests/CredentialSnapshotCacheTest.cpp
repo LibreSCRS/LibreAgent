@@ -27,7 +27,7 @@ namespace {
 CredentialSnapshot makeSnapshot(std::string label = "Qualified signature PIN")
 {
     CredentialRecord record;
-    record.id = "sign:0x92";
+    record.id = "0x92@app";
     record.label = std::move(label);
     record.kind = "sign";
     record.state = "operational";
@@ -61,7 +61,7 @@ TEST(CredentialSnapshotCache, PutThenGetReturnsSnapshotWithStampedVersion)
     auto fetched = cache.get("card-A");
     ASSERT_TRUE(fetched.has_value());
     ASSERT_EQ(fetched->records.size(), 1u);
-    EXPECT_EQ(fetched->records.front().id, "sign:0x92");
+    EXPECT_EQ(fetched->records.front().id, "0x92@app");
     EXPECT_EQ(fetched->version, version) << "the stored snapshot carries the stamped version";
 }
 

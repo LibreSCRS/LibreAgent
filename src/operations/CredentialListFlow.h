@@ -29,6 +29,9 @@ class CardSessionHolder;
 struct CredentialListFlowDeps
 {
     CardSessionHolder& holder;
+    // The one read of the card for the sake of a key or a PIN: the flow
+    // hands it every plugin of the card, the resolution decides the rest.
+    CardViewSource& cardViews;
     CredentialManager& credentials;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
@@ -76,5 +79,11 @@ public:
 private:
     CredentialListFlowDeps m_deps;
 };
+
+// Writes into each record what @p view decided for it: the plugin that
+// decides for its PIN, the one that decides for its key, and whether the view
+// was read under the rules of secure messaging. A PIN the view refuses gets
+// no plugin.
+void recordDecisions(std::vector<CredentialRecord>& records, const CardView& view);
 
 } // namespace LibreSCRS::Agent::Operations

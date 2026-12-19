@@ -53,15 +53,14 @@ void ActivateSigningKeyOperation::doWork()
     }
     setPhase(static_cast<std::uint32_t>(OperationPhase::Connecting));
 
-    // Resolve the addressed record AND the snapshot's listing-plugin binding
-    // from the same latest listing: the activation is routed to the plugin
-    // whose listing produced the record, so another candidate cannot intercept
-    // the mutation.
+    // Resolve the addressed record from the latest listing; the flow finds
+    // the plugin that decides for its key on the card in the reader now.
     const std::optional<CredentialSnapshot> snapshot = m_deps.snapshotCache.get(m_deps.cardKey);
     CredentialRecord record = resolveKeyRecord(snapshot);
 
     const CredentialOpResult result = runKeyActivation(KeyActivationFlowDeps{
         .holder = *m_deps.holder,
+        .cardViews = m_deps.cardViews,
         .credentials = m_deps.credentials,
         .prompter = m_deps.prompter,
         .serializer = m_deps.serializer,
@@ -70,7 +69,6 @@ void ActivateSigningKeyOperation::doWork()
         .cardReadCache = m_deps.readCache,
         .phaseSink = *this,
         .record = std::move(record),
-        .listPluginId = snapshot ? snapshot->listPluginId : std::string{},
         .cardKey = m_deps.cardKey,
         .requester = m_deps.requester,
         .reader = m_deps.readerName,

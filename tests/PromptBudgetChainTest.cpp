@@ -23,6 +23,9 @@
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/SignFlow.h>
 
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
+
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
 #include <LibreSCRS/Auth/ErrorKeys.h>
@@ -140,38 +143,6 @@ public:
     void setPhase(std::uint32_t) noexcept override {}
 };
 
-class StubPlugin final : public LibreSCRS::Plugin::CardPlugin
-{
-public:
-    StubPlugin(std::string id, LibreSCRS::Plugin::CardCapabilities caps) : m_caps(caps)
-    {
-        setIdentity(std::move(id), 0);
-    }
-    LibreSCRS::Plugin::CardCapabilities capabilities() const override
-    {
-        return m_caps;
-    }
-    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
-    {
-        return {};
-    }
-
-protected:
-    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
-    {
-        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
-    }
-
-private:
-    LibreSCRS::Plugin::CardCapabilities m_caps;
-};
-
-CandidateList signingCandidate()
-{
-    return {std::make_shared<StubPlugin>("stub-plugin", LibreSCRS::Plugin::CardCapabilities::PKI |
-                                                            LibreSCRS::Plugin::CardCapabilities::PinManagement)};
-}
-
 std::unique_ptr<CardSessionHolder> makeHolder()
 {
     auto factory = [](const std::string& r)
@@ -179,7 +150,7 @@ std::unique_ptr<CardSessionHolder> makeHolder()
         return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
     };
     auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) {
-        return signingCandidate();
+        return SigningCard::candidates();
     };
     return std::make_unique<CardSessionHolder>("FakeReader", std::move(factory), std::move(resolver));
 }
@@ -212,7 +183,7 @@ public:
     int calls = 0;
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
-                     const CandidateList&, LibreSCRS::Auth::CredentialProvider credentials,
+                     const ResolvedKey&, LibreSCRS::Auth::CredentialProvider credentials,
                      LibreSCRS::CancelToken) override
     {
         ++calls;
@@ -230,7 +201,7 @@ public:
 SignParams baseParams()
 {
     SignParams p;
-    p.certId = "abc123";
+    p.certId = SigningCard::certId();
     p.inputDocument = {'%', 'P', 'D', 'F'};
     p.format = "pades";
     p.level = "b-b";
@@ -271,6 +242,7 @@ std::vector<PromptKind> runReadSeam(RecordingPrompter& prompter)
 std::vector<PromptKind> runSignSeam(RecordingPrompter& prompter, LibreSCRS::Auth::PaceSecretKind channelKind)
 {
     auto holder = makeHolder();
+    FakeCardViewSource cardViews;
     ChainDrivingSigner signer;
     signer.channelKind = channelKind;
     PromptSerializer serializer;
@@ -281,6 +253,7 @@ std::vector<PromptKind> runSignSeam(RecordingPrompter& prompter, LibreSCRS::Auth
     const auto before = prompter.chain.size();
     SignFlow flow{SignFlowDeps{
         .holder = *holder,
+        .cardViews = cardViews,
         .signer = signer,
         .prompter = prompter,
         .serializer = serializer,
@@ -301,6 +274,7 @@ std::vector<PromptKind> runSignSeam(RecordingPrompter& prompter, LibreSCRS::Auth
 std::vector<PromptKind> runBatchSeam(RecordingPrompter& prompter)
 {
     auto holder = makeHolder();
+    FakeCardViewSource cardViews;
     ChainDrivingSigner signer;
     PromptSerializer serializer;
     CredentialCache cache;
@@ -313,6 +287,7 @@ std::vector<PromptKind> runBatchSeam(RecordingPrompter& prompter)
     const auto before = prompter.chain.size();
     BatchSignFlow flow{BatchSignFlowDeps{
         .holder = *holder,
+        .cardViews = cardViews,
         .signer = signer,
         .prompter = prompter,
         .serializer = serializer,

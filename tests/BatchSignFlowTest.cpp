@@ -14,6 +14,9 @@
 #include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include <LibreSCRS/Agent/operations/BatchSignFlow.h>
+
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum, OperationPhaseSink
 #include <LibreSCRS/Agent/operations/PromptPolicy.h>  // kMaxPaceAttempts
@@ -45,38 +48,6 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
-
-class StubPlugin final : public LibreSCRS::Plugin::CardPlugin
-{
-public:
-    StubPlugin(std::string id, LibreSCRS::Plugin::CardCapabilities caps) : m_caps(caps)
-    {
-        setIdentity(std::move(id), 0);
-    }
-    LibreSCRS::Plugin::CardCapabilities capabilities() const override
-    {
-        return m_caps;
-    }
-    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
-    {
-        return {};
-    }
-
-protected:
-    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
-    {
-        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
-    }
-
-private:
-    LibreSCRS::Plugin::CardCapabilities m_caps;
-};
-
-std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> mkSigning(std::string id)
-{
-    return std::make_shared<StubPlugin>(std::move(id), LibreSCRS::Plugin::CardCapabilities::PKI |
-                                                           LibreSCRS::Plugin::CardCapabilities::PinManagement);
-}
 
 std::unique_ptr<CardSessionHolder> makeHolder(CandidateList candidates)
 {
@@ -158,7 +129,7 @@ public:
     std::vector<LibreSCRS::Auth::CredentialResult> canResults;
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
-                     const CandidateList&, LibreSCRS::Auth::CredentialProvider credentials,
+                     const ResolvedKey&, LibreSCRS::Auth::CredentialProvider credentials,
                      LibreSCRS::CancelToken) override
     {
         ++calls;
@@ -219,6 +190,7 @@ std::vector<BatchDocumentInput> threeDocuments()
 
 struct Harness
 {
+    FakeCardViewSource cardViews;
     std::unique_ptr<CardSessionHolder> holder;
     FakePrompter prompter;
     PromptSerializer serializer;
@@ -232,7 +204,7 @@ struct Harness
     SignParams baseParams()
     {
         SignParams p;
-        p.certId = "abc123";
+        p.certId = SigningCard::certId();
         p.format = "pades";
         p.level = "b-b";
         p.packaging = "enveloped";
@@ -241,9 +213,10 @@ struct Harness
 
     BatchSignFlow make()
     {
-        holder = makeHolder(CandidateList{mkSigning("stub-plugin")});
+        holder = makeHolder(SigningCard::candidates());
         return BatchSignFlow{BatchSignFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .signer = signer,
             .prompter = prompter,
             .serializer = serializer,

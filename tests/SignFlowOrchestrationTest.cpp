@@ -21,6 +21,9 @@
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum, OperationPhaseSink
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/SignFlow.h>
+
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
 #include <LibreSCRS/Agent/operations/SignOperation.h>
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
@@ -55,38 +58,6 @@ namespace {
 // Minimal CardPlugin stub: declares capabilities + an id; the rest of the
 // CardPlugin surface is unused by SignFlow (the FakeSigner never invokes the
 // plugin — the production LmSigner does, exercised by the HW smoke test).
-class StubPlugin final : public LibreSCRS::Plugin::CardPlugin
-{
-public:
-    StubPlugin(std::string id, LibreSCRS::Plugin::CardCapabilities caps) : m_caps(caps)
-    {
-        setIdentity(std::move(id), 0);
-    }
-    LibreSCRS::Plugin::CardCapabilities capabilities() const override
-    {
-        return m_caps;
-    }
-    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
-    {
-        return {};
-    }
-
-protected:
-    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
-    {
-        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
-    }
-
-private:
-    LibreSCRS::Plugin::CardCapabilities m_caps;
-};
-
-inline std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> mkSigning(std::string id)
-{
-    return std::make_shared<StubPlugin>(std::move(id), LibreSCRS::Plugin::CardCapabilities::PKI |
-                                                           LibreSCRS::Plugin::CardCapabilities::PinManagement);
-}
-
 inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::SmartCard::OpenError> failWith,
                                                      CandidateList candidates = {})
 {
@@ -147,7 +118,7 @@ public:
     int signCalls = 0;
     bool sawPin = false;
     SignParams captured;
-    CandidateList capturedCandidates; // the routed list the flow handed the signer
+    std::optional<ResolvedKey> capturedKey; // the key the flow handed the signer
 
     FakeSigner()
     {
@@ -158,12 +129,12 @@ public:
     }
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
-                     const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
+                     const ResolvedKey& key, LibreSCRS::Auth::CredentialProvider credentials,
                      LibreSCRS::CancelToken) override
     {
         ++signCalls;
         captured = params;
-        capturedCandidates = candidates;
+        capturedKey = key;
         if (drive == Drive::Pin) {
             auto req = LibreSCRS::Auth::AuthRequirement::forSigning();
             auto r = credentials(req);
@@ -193,8 +164,9 @@ struct Harness
     // FakeOpener.failWith); the holder is built lazily in make().
     std::optional<LibreSCRS::SmartCard::OpenError> failWith;
     // Set BEFORE make() to inject the resolved candidate plugin list the holder
-    // hands the flow (which the flow then capability-filters for the signer).
-    CandidateList candidates;
+    // hands the flow (the card view resolves the key among them).
+    CandidateList candidates = SigningCard::candidates();
+    FakeCardViewSource cardViews;
     std::unique_ptr<CardSessionHolder> holder;
     FakeSigner signer;
     FakePrompter prompter;
@@ -209,7 +181,7 @@ struct Harness
     SignParams params()
     {
         SignParams p;
-        p.certId = "abc123";
+        p.certId = SigningCard::certId();
         p.inputDocument = {'%', 'P', 'D', 'F'};
         p.format = "pades";
         p.level = level;
@@ -223,6 +195,7 @@ struct Harness
         holder = makeHolder(failWith, candidates);
         return SignFlow{SignFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .signer = signer,
             .prompter = prompter,
             .serializer = serializer,
@@ -271,23 +244,7 @@ TEST(SignFlow, SuccessReturnsBytesAndMeta)
     EXPECT_TRUE(acq->session->hasCredentialProvider())
         << "the flow installs its provider on the held session (reset to a stateless no-op on exit) so the "
            "holder-owned session never re-invokes the dangling flow-scoped lambda";
-    EXPECT_EQ(h.signer.captured.certId, "abc123");
-}
-
-TEST(SignFlow, RoutesSigningCandidatesToTheSigner)
-{
-    // Two signing-capable (PKI+PinManagement) candidates resolve for the card.
-    // The flow filters with signingCandidates() and hands the whole subset to the
-    // signer (which then routes to the certId owner inside the production seam).
-    Harness h;
-    h.candidates = CandidateList{mkSigning("pkcs15-a"), mkSigning("pkcs15-b")};
-    auto r = h.make().run();
-    EXPECT_EQ(r.outcome, SignFlow::Outcome::Ok);
-    ASSERT_EQ(h.signer.capturedCandidates.size(), 2u) << "both signing candidates reached the signer";
-    EXPECT_EQ(h.signer.capturedCandidates[0]->pluginId(), "pkcs15-a");
-    EXPECT_EQ(h.signer.capturedCandidates[1]->pluginId(), "pkcs15-b");
-    // The full (unfiltered) candidate list is still threaded into the Result.
-    EXPECT_EQ(r.candidates.size(), 2u);
+    EXPECT_EQ(h.signer.captured.certId, SigningCard::certId());
 }
 
 TEST(SignFlow, SignerCancelledMapsCancelled)
@@ -617,7 +574,8 @@ TEST(SignFlow, TsaUnreachableDoesNotEmitResult)
     // result — so no signed artifact reaches the channel (and thus the backend
     // recovery store the channel would populate stays empty). The op runs against
     // the same Fake seams as the flow tests.
-    auto holder = makeHolder(std::nullopt, {});
+    auto holder = makeHolder(std::nullopt, SigningCard::candidates());
+    FakeCardViewSource cardViews;
     FakeSigner signer;
     FakePrompter prompter;
     PromptSerializer serializer;
@@ -630,7 +588,7 @@ TEST(SignFlow, TsaUnreachableDoesNotEmitResult)
     prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{std::string{"1234"}}, ""};
 
     SignParams params;
-    params.certId = "abc123";
+    params.certId = SigningCard::certId();
     params.inputDocument = {'%', 'P', 'D', 'F'};
     params.format = "pades";
     params.level = "b-t";
@@ -639,6 +597,7 @@ TEST(SignFlow, TsaUnreachableDoesNotEmitResult)
 
     SignOperation::Deps deps{
         .holder = holder.get(),
+        .cardViews = cardViews,
         .signer = signer,
         .prompter = prompter,
         .serializer = serializer,

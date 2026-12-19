@@ -54,6 +54,7 @@ void ListCredentialsOperation::doWork()
 
     CredentialListFlow flow(CredentialListFlowDeps{
         .holder = *m_deps.holder,
+        .cardViews = m_deps.cardViews,
         .credentials = m_deps.credentials,
         .prompter = m_deps.prompter,
         .serializer = m_deps.serializer,

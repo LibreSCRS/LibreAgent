@@ -116,6 +116,22 @@ endfunction()
 agent_core_test(AddressedCancelTest)
 agent_core_test(FakeBackendsTest)
 
+# The scripted card the flow suites stand on, held to the card-plugin contract
+# of LibreMiddleware. It links the card stack and none of the agent: what it
+# has to get right is how a card plugin answers, and a suite that also needed
+# the core could not say whether the card or the core was wrong.
+add_executable(ScriptedCardPluginTest ScriptedCardPluginTest.cpp)
+target_link_libraries(ScriptedCardPluginTest PRIVATE
+    LibreSCRS::Plugin
+    LibreSCRS::SmartCard
+    LibreSCRS::Certificate
+    LibreSCRS::SmartCardTesting
+    OpenSSL::Crypto
+    GTest::gtest
+    GTest::gtest_main)
+target_include_directories(ScriptedCardPluginTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+gtest_discover_tests(ScriptedCardPluginTest)
+
 # Owning aggregate: construction wiring, live-member accessors, teardown order.
 agent_core_test(AgentCoreWiringTest)
 # Its system-lifecycle policy: what a sleep, a user switch or a lock forgets.
@@ -149,8 +165,9 @@ agent_core_test(LeaseManagerTest)
 agent_core_test(LmCertReaderKatTest)
 agent_core_test(LmRawCryptoTest)
 agent_core_test(LmSeamsCompileTest)
-# Compile-only: LmSeams.h keeps the privately linked certificate library's
-# definitions out of every host that includes it (static_assert inside).
+# Compile-only: LmSeams.h keeps the privately linked signing and trust
+# libraries' definitions out of every host that includes it (static_assert
+# inside).
 add_library(LmSeamsHeaderBoundary OBJECT LmSeamsHeaderBoundary.cpp)
 target_link_libraries(LmSeamsHeaderBoundary PRIVATE LibreAgent::Core)
 agent_core_test(LmSeamsRoutingTest)
@@ -176,6 +193,7 @@ agent_core_test(PromptStampTest)
 agent_core_test(PrompterConformanceTest)
 agent_core_test(RateLimiterTest)
 agent_core_test(RawCryptoFlowTest)
+agent_core_test(RawSignSecondDefenceTest)
 agent_core_test(ReaderLabelsTest)
 agent_core_test(BatchSignFlowTest)
 agent_core_test(RsaPublicKeyTest)
@@ -240,8 +258,12 @@ target_compile_definitions(PromptBudgetChainTest PRIVATE
 target_compile_definitions(IdentityReadFlowTest PRIVATE
     LIBREAGENT_LMSEAMS_CPP="${CMAKE_CURRENT_SOURCE_DIR}/../src/operations/LmSeams.cpp")
 
-# Credential lifecycle wire types: record/outcome mapping tables, id rule,
-# narrowing guard.
+# The text a PIN goes by on the wire: one per PinId, none for a PinId that
+# names nothing.
+agent_core_test(PinIdTextTest)
+
+# Credential lifecycle wire types: record/outcome mapping tables, the id of a
+# record, narrowing guard.
 agent_core_test(CredentialRecordTest)
 
 # Credential seam routing + multi-secret prompter seam.
@@ -255,6 +277,10 @@ agent_core_test(CredentialListFlowTest)
 # TU is in the top-level Core source list, so the test links it from
 # LibreAgent::Core.
 agent_core_test(KeyActivationFlowTest)
+
+# The one resolution of a card: which plugin decides for a certificate, a key
+# or a PIN, when two plugins agree, and what is read under secure messaging.
+agent_core_test(CardViewTest)
 
 # PIN-management flow (increment #1: change drives the seam; unblock/activate_pin
 # short-circuit to Unsupported) + entry validation. The flow TU is in the
@@ -308,6 +334,7 @@ foreach(_detached IN ITEMS
         BatchSignFlowTest
         CardResolutionPolicyTest
         CardSessionHolderTest
+        CardViewTest
         CertReadFlowTest
         CredentialListFlowTest
         CredentialOperationContractTest
@@ -326,6 +353,7 @@ foreach(_detached IN ITEMS
         PromptBudgetChainTest
         PrompterKeepAliveDrainTest
         RawCryptoFlowTest
+        RawSignSecondDefenceTest
         ReadCertificatesOperationTest
         ReadIdentityOperationTest
         ReadTokenInfoOperationTest
@@ -335,6 +363,34 @@ foreach(_detached IN ITEMS
         SignFlowTest
         TokenInfoReadFlowTest)
     target_link_libraries(${_detached} PRIVATE LibreSCRS::SmartCardTesting)
+endforeach()
+
+# These suites drive the scripted card (fakes/ScriptedCardPlugin.h), which
+# keeps real keys and certificates.
+foreach(_scripted IN ITEMS
+        BatchSignFlowTest
+        CardResolutionPolicyTest
+        CardViewTest
+        CertReadFlowTest
+        CredentialListFlowTest
+        CredentialOperationContractTest
+        CredentialSeamTest
+        KeyActivationFlowTest
+        LmRawCryptoTest
+        LmSeamsRoutingTest
+        OperationLauncherTest
+        OperationManagerTest
+        PinChangeFlowTest
+        PromptBudgetChainTest
+        PrompterKeepAliveDrainTest
+        RawCryptoFlowTest
+        RawSignSecondDefenceTest
+        ReadCertificatesOperationTest
+        SignBatchOperationTest
+        SignFlowOrchestrationTest
+        SignFlowPhaseTest
+        SignFlowTest)
+    target_link_libraries(${_scripted} PRIVATE LibreSCRS::Certificate OpenSSL::Crypto)
 endforeach()
 
 # LM-parity oracle for Manager1.LayoutVisualSignature/GetAppearanceFont —

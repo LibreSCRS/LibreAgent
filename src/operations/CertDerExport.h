@@ -16,8 +16,9 @@ namespace LibreSCRS::Agent::Operations {
 matchCertDer(const std::vector<std::vector<std::uint8_t>>& candidateDers, const std::string& certId);
 
 // Live export: re-read the PKI candidates off @p session and return the DER for
-// @p certId. Reuses the same candidate routing as selectSigningCandidate (the
-// applet self-activates on the live session). nullopt when no candidate owns it.
+// @p certId: the first plugin that lists it (the applet self-activates on
+// the live session). It resolves no key, so it does not go through the card
+// view. nullopt when no candidate owns it.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>>
 exportCertDer(const CandidateList& candidates, const std::string& certId, LibreSCRS::SmartCard::CardSession& session);
 

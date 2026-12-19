@@ -30,6 +30,9 @@
 #include <LibreSCRS/Agent/operations/OperationManager.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include "operations/RawCryptoFlow.h"
+#include "operations/CardView.h"
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
 #include "operations/SerializingPrompter.h"
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
 #include <LibreSCRS/Agent/pkcs11/Pkcs11Broker.h>
@@ -342,7 +345,10 @@ std::shared_ptr<CardSessionHolder> makeDetachedHolder()
         -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
         return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
     };
-    auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) { return CandidateList{}; };
+    // The signing card: the flow resolves the key the request names on it.
+    auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) {
+        return SigningCard::candidates();
+    };
     return std::make_shared<CardSessionHolder>("FakeReader", std::move(factory), std::move(resolver));
 }
 
@@ -385,7 +391,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
         worker = std::thread([pinState, credentials, serializer, prompter, holder, wedgeStatus, &latch,
                               &enteredTerminal, &completed] {
             auto terminalOp = [&latch, &enteredTerminal,
-                               wedgeStatus](const SigningSelection&, Mechanism, std::span<const std::uint8_t>,
+                               wedgeStatus](const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
                                             const LibreSCRS::Secure::String*, LibreSCRS::SmartCard::CardSession&,
                                             LibreSCRS::CancelToken) -> RawCryptoResult {
                 enteredTerminal.store(true, std::memory_order_release);
@@ -396,30 +402,30 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
                 return RawCryptoResult{wedgeStatus, {}};
             };
             NullPhaseSink phaseSink;
+            FakeCardViewSource cardViews;
             LibreSCRS::CancelSource flowCancel; // never cancelled: the flow proceeds past the gate into the terminal op
             RawCryptoFlow flow{RawCryptoFlowDeps{
                 .holder = *holder,
+                .cardViews = cardViews,
                 .prompter = *prompter,
                 .serializer = *serializer,
                 .cache = *credentials,
                 .phaseSink = phaseSink,
                 .cardKey = "card-A",
                 .requester = "test-client",
-                .certId = "abc123",
-                .preflight =
-                    [](const CandidateList&, const std::string&, Mechanism, std::span<const std::uint8_t>,
-                       LibreSCRS::SmartCard::CardSession&) {
-                        return RawCryptoPreflight{.status = RawCryptoStatus::Ok,
-                                                  .key = SigningSelection{.plugin = nullptr, .cert = {}}};
-                    },
+                .certId = SigningCard::certId(),
+                .preflight = [](const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
+                                LibreSCRS::SmartCard::CardSession&) { return RawCryptoStatus::Ok; },
                 .signOp = terminalOp,
                 .decryptOp = terminalOp,
                 .deriveOp = terminalOp,
                 .token = flowCancel.token(),
+                .anyPinVerified = pinState.anyVerified,
                 .isPinVerified = pinState.isVerified,
                 .markPinVerified = pinState.markVerified,
                 .clearPinVerified = pinState.clearVerified,
                 .allowPrompt = pinState.allowPrompt,
+                .promptBudgetLeft = pinState.promptBudgetLeft,
                 .refusalGenerationAtPublish = LibreSCRS::Agent::PublishedRefusalGeneration{0},
             }};
             static_cast<void>(flow.runSign(Mechanism::RsaPkcs1Sign, kWedgeInput));

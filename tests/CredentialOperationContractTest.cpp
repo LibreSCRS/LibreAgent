@@ -29,6 +29,9 @@
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
+#include <LibreSCRS/Agent/value/PinIdText.h>
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <expected>
@@ -118,22 +121,24 @@ public:
     LibreSCRS::Plugin::PINResult changePinResult{.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     LibreSCRS::Plugin::PINResult activateSigningKeyResult{.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
 
-    CredentialListing list(LibreSCRS::SmartCard::CardSession&, const CandidateList&) override
+    CredentialListing list(const CardView&) override
     {
-        return {listResult, listResult.empty() ? std::string{} : std::string{"fake-listing-plugin"}};
+        return {listResult, {}};
     }
-    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList&, std::string_view,
-                                           const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
+    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
+                                           const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
+                                           const LibreSCRS::Secure::String&) override
     {
         return changePinResult;
     }
     LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
-                                                      std::string_view, const LibreSCRS::Secure::String&,
+                                                      const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
                                                       const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
     LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
+                                                    const LibreSCRS::Plugin::KeyId&,
                                                     const LibreSCRS::Secure::String&) override
     {
         return activateSigningKeyResult;
@@ -149,16 +154,29 @@ inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::Sm
         }
         return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
     };
-    auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) { return CandidateList{}; };
+    // The signing card: the PIN and the key the snapshot names are on it.
+    auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) {
+        return SigningCard::candidates();
+    };
     return std::make_unique<CardSessionHolder>("FakeReader", std::move(factory), std::move(resolver));
 }
 
-// A single-record snapshot: a changeable UserPIN addressed by "user:0x01"; the
-// activatable variant flips the key-activation capability on instead.
+// The id of the signing card's PIN.
+std::string pinIdOfTheCard()
+{
+    return *pinIdText(SigningCard::card().pin);
+}
+
+// A single-record snapshot: the signing card's changeable PIN; the activatable
+// variant is that PIN as the PIN of a key that can be activated instead.
 CredentialSnapshot makeSnapshot(bool keyActivatable = false)
 {
     CredentialRecord r;
-    r.id = keyActivatable ? "sign:0x92" : "user:0x01";
+    r.pin = SigningCard::card().pin;
+    r.id = pinIdOfTheCard();
+    if (keyActivatable) {
+        r.activationKey = SigningCard::card().key;
+    }
     r.label = keyActivatable ? "SignPIN" : "UserPIN";
     r.kind = keyActivatable ? "sign" : "user";
     r.state = "operational";
@@ -174,7 +192,7 @@ CredentialSnapshot makeSnapshot(bool keyActivatable = false)
 
 PinManageRequest changeReq()
 {
-    return PinManageRequest{.cardKey = "card-A", .pinId = "user:0x01", .verb = "change", .activateKey = false};
+    return PinManageRequest{.cardKey = "card-A", .pinId = pinIdOfTheCard(), .verb = "change", .activateKey = false};
 }
 
 // Fields are ASSIGNED, not designated-initialised: PINResult declares
@@ -194,6 +212,7 @@ LibreSCRS::Plugin::PINResult makePinResult(LibreSCRS::Plugin::PINResultOutcome o
 struct Harness
 {
     std::unique_ptr<CardSessionHolder> holder = makeHolder(std::nullopt);
+    FakeCardViewSource cardViews;
     FakeCredentialManager credentials;
     FakePrompter prompter;
     PromptSerializer serializer;
@@ -205,6 +224,7 @@ struct Harness
     {
         return ListCredentialsOperation::Deps{
             .holder = holder.get(),
+            .cardViews = cardViews,
             .credentials = credentials,
             .prompter = prompter,
             .serializer = serializer,
@@ -221,6 +241,7 @@ struct Harness
     {
         return ManagePinOperation::Deps{
             .holder = holder.get(),
+            .cardViews = cardViews,
             .credentials = credentials,
             .prompter = prompter,
             .serializer = serializer,
@@ -240,6 +261,7 @@ struct Harness
     {
         return ActivateSigningKeyOperation::Deps{
             .holder = holder.get(),
+            .cardViews = cardViews,
             .credentials = credentials,
             .prompter = prompter,
             .serializer = serializer,
@@ -334,7 +356,7 @@ TEST(ListCredentialsOperation, OkListStillEmitsRecordsBeforeFinishedOk)
     Harness h;
     LibreSCRS::Plugin::PinStatusEntry entry;
     entry.label = "UserPIN";
-    entry.reference = 0x01;
+    entry.id = LibreSCRS::Plugin::PinId{0x01, LibreSCRS::Plugin::PinScope::Global, {}};
     entry.kind = LibreSCRS::Plugin::PinKind::UserPin;
     h.credentials.listResult = {entry};
     auto channel = std::make_unique<FakeCredentialChannel>();

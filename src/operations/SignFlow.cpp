@@ -3,7 +3,7 @@
 #include <LibreSCRS/Agent/operations/SignFlow.h>
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // signingCandidates
+#include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 #include <LibreSCRS/Agent/operations/OperationArtifact.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum
@@ -105,10 +105,9 @@ SignFlow::Result SignFlow::run()
         return makeError(opened.code, "op.open_failed", std::move(opened.msgFallback));
     }
     auto session = std::move(opened.session);
-    // Thread the resolved candidate list forward; the sign routes across the
-    // signing-capable subset (PKI+PinManagement), picking the certId owner.
+    // Every plugin of the card goes to the card view; which of them reads a
+    // list and which signs is decided there.
     auto candidates = std::move(opened.candidates);
-    auto signCands = signingCandidates(candidates);
 
     // Build ONE unified credential provider. For PACE/BAC channel establishment
     // (purpose != Signing) it routes the cacheable CAN/MRZ through the cache; for
@@ -248,7 +247,17 @@ SignFlow::Result SignFlow::run()
     // In-process sign: the seam holds the live shared_ptr<CardSession> so the
     // PACE secure-messaging session is adopted (never re-established) and is
     // torn down with the session, not across a process boundary.
-    SignOutcome outcome = m_deps.signer.sign(session, m_deps.params, signCands, std::move(provider), m_deps.token);
+    // The card is read and the key resolved once, here, against the card in
+    // the reader now; the signer is handed that key and reads no list again.
+    const auto view = m_deps.cardViews.read(session, candidates, provider, m_deps.token);
+    SignOutcome outcome;
+    if (m_deps.token.isCancelled()) {
+        outcome.status = SignOutcome::Status::Cancelled;
+    } else if (auto key = view->resolveByCert(m_deps.params.certId)) {
+        outcome = m_deps.signer.sign(session, m_deps.params, *key, std::move(provider), m_deps.token);
+    } else {
+        outcome = unresolvedKeyOutcome(key.error());
+    }
 
     // A cancelled token wins over the terminal status: on shutdown the token is
     // the agent-wide shutdown-cancel token, so bailing here returns Cancelled

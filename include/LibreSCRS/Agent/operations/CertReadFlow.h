@@ -32,6 +32,9 @@ struct CertReadFlowDeps
     // Per-reader shared-session holder: the flow acquires the (reused) session +
     // resolved candidate plugin list from it instead of opening fresh each run.
     CardSessionHolder& holder;
+    // The one read of the card for the sake of a key or a PIN: the flow
+    // hands it every plugin of the card, the resolution decides the rest.
+    CardViewSource& cardViews;
     CertificateReader& certReader;
     // Computes each cert's trust verdict from its DER (certReader.read()'s
     // outcome.derBytes, index-aligned with outcome.certs). Called once per

@@ -11,7 +11,7 @@
 #include <LibreSCRS/Agent/presence/CardResolutionPolicy.h>
 
 #include "fakes/FakeOperationChannel.h"
-#include "fakes/PinStubPlugin.h" // BasePinPlugin
+#include "fakes/ScriptedCardPlugin.h" // BareCardPlugin
 
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
@@ -948,9 +948,9 @@ public:
         return {pki, emrtd};
     }
 
-    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> pki = std::make_shared<BasePinPlugin>("pki", Cap::PKI);
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> pki = std::make_shared<BareCardPlugin>("pki", Cap::PKI);
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> emrtd =
-        std::make_shared<BasePinPlugin>("emrtd", Cap::IdentityData | Cap::EmrtdCrypto);
+        std::make_shared<BareCardPlugin>("emrtd", Cap::IdentityData | Cap::EmrtdCrypto);
     std::atomic<int> candidateCalls{0};
 };
 

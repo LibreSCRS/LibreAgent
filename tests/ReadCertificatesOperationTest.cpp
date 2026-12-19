@@ -13,6 +13,8 @@
 #include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/ReadCertificatesOperation.h>
+
+#include "fakes/FakeCardViewSource.h"
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
 #include <LibreSCRS/Agent/pkcs11/Pkcs11Broker.h>
 
@@ -39,6 +41,13 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
+
+// Stateless beyond its record of reads; shared by every operation here.
+FakeCardViewSource& cardViews()
+{
+    static FakeCardViewSource source;
+    return source;
+}
 
 struct EmittedFinish
 {
@@ -96,7 +105,7 @@ inline std::unique_ptr<CardSessionHolder> makeUnusedHolder()
 class UnusedCertReader final : public CertificateReader
 {
 public:
-    CertReadOutcome read(LibreSCRS::SmartCard::CardSession&, const CandidateList&, LibreSCRS::CancelToken) override
+    CertReadOutcome read(const CardView&) override
     {
         ADD_FAILURE() << "certReader must not run when the cert cache is hot";
         return CertReadOutcome{};
@@ -160,7 +169,7 @@ class OkCertReader final : public CertificateReader
 {
 public:
     explicit OkCertReader(std::vector<CertSnapshot> certs) : m_certs(std::move(certs)) {}
-    CertReadOutcome read(LibreSCRS::SmartCard::CardSession&, const CandidateList&, LibreSCRS::CancelToken) override
+    CertReadOutcome read(const CardView&) override
     {
         return CertReadOutcome{CertReadOutcome::Status::Ok, m_certs, {}};
     }
@@ -189,6 +198,7 @@ TEST(ReadCertificatesOperation, CacheHitSkipsFlowAndEmitsCertificates)
     ReadCertificatesOperation op(std::move(adaptor),
                                  ReadCertificatesOperation::Deps{
                                      .holder = holder.get(),
+                                     .cardViews = cardViews(),
                                      .certReader = certReader,
                                      .trustVerifier = trustVerifier,
                                      .prompter = prompter,
@@ -231,6 +241,7 @@ TEST(ReadCertificatesOperation, ColdReadPopulatesTheCache)
     ReadCertificatesOperation op(std::move(adaptor),
                                  ReadCertificatesOperation::Deps{
                                      .holder = holder.get(),
+                                     .cardViews = cardViews(),
                                      .certReader = certReader,
                                      .trustVerifier = trustVerifier,
                                      .prompter = prompter,
@@ -275,6 +286,7 @@ TEST(ReadCertificatesOperation, UndeliveredResultFinishesErrorOnColdReadAndCache
         ReadCertificatesOperation op(std::move(adaptor),
                                      ReadCertificatesOperation::Deps{
                                          .holder = holder.get(),
+                                         .cardViews = cardViews(),
                                          .certReader = certReader,
                                          .trustVerifier = trustVerifier,
                                          .prompter = prompter,
@@ -305,7 +317,9 @@ namespace {
 class CountingCertPlugin final : public LibreSCRS::Plugin::CardPlugin
 {
 public:
-    explicit CountingCertPlugin(std::vector<LibreSCRS::Plugin::CertificateData> certs) : m_certs(std::move(certs))
+    explicit CountingCertPlugin(std::vector<LibreSCRS::Plugin::CertificateData> certs,
+                                std::vector<LibreSCRS::Plugin::KeyData> keys)
+        : m_certs(std::move(certs)), m_keys(std::move(keys))
     {
         setIdentity("opensc", 0);
     }
@@ -319,6 +333,7 @@ public:
     }
 
     mutable int m_readCalls = 0;
+    mutable int m_keyReadCalls = 0;
     int m_throwFromRead = 0; ///< 0: never; n: the n-th read and every later one throws
 
 protected:
@@ -331,6 +346,11 @@ protected:
         }
         return m_certs;
     }
+    std::vector<LibreSCRS::Plugin::KeyData> doReadKeys(LibreSCRS::SmartCard::CardSession&) const override
+    {
+        ++m_keyReadCalls;
+        return m_keys;
+    }
     LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
     {
         return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
@@ -338,7 +358,22 @@ protected:
 
 private:
     std::vector<LibreSCRS::Plugin::CertificateData> m_certs;
+    std::vector<LibreSCRS::Plugin::KeyData> m_keys;
 };
+
+// Pairs the certificate with a key on the card and returns that key's record.
+// `tag` tells one key of a card from another.
+LibreSCRS::Plugin::KeyData keyOnTheCardFor(LibreSCRS::Plugin::CertificateData& cd, std::uint8_t tag)
+{
+    LibreSCRS::Plugin::KeyData key;
+    key.id.bytes.fill(tag);
+    // Used without a PIN: the plugin reads keys and presents no PIN, so this
+    // is a key it can run an operation with, and the listing describes it.
+    key.protection = LibreSCRS::Plugin::KeyProtection::None;
+    cd.pairing = LibreSCRS::Plugin::Pairing::Proven;
+    cd.key = key.id;
+    return key;
+}
 
 // A holder whose session resolves to @p plugin, so the read reaches it through
 // the real certificate reader.
@@ -368,6 +403,7 @@ EmittedFinish readCertificatesThrough(const std::shared_ptr<CountingCertPlugin>&
     ReadCertificatesOperation op(std::move(adaptor),
                                  ReadCertificatesOperation::Deps{
                                      .holder = holder.get(),
+                                     .cardViews = cardViews(),
                                      .certReader = certReader,
                                      .trustVerifier = trustVerifier,
                                      .prompter = prompter,
@@ -416,12 +452,12 @@ TEST(ReadCertificatesOperation, TheRsaPssAnswerComesFromTheReadNeverFromTheCard)
     namespace T = LibreSCRS::Agent::Test;
     LibreSCRS::Plugin::CertificateData signsPss;
     signsPss.derBytes = T::selfSignedCert(T::rsaKey().get(), "Pss", "critical,digitalSignature");
-    signsPss.keyFID = std::uint16_t{0x9A};
-    signsPss.canSignPss = true;
+    LibreSCRS::Plugin::KeyData signsPssKey = keyOnTheCardFor(signsPss, 0x9A);
+    signsPssKey.canSignPss = true;
     LibreSCRS::Plugin::CertificateData ec;
     ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec", "critical,digitalSignature");
-    ec.keyFID = std::uint16_t{0x47};
-    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{signsPss, ec});
+    LibreSCRS::Plugin::KeyData ecKey = keyOnTheCardFor(ec, 0x47);
+    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{signsPss, ec}, std::vector{signsPssKey, ecKey});
 
     CardReadCache readCache;
     AllowAllAuthorizer authorizer;
@@ -434,6 +470,8 @@ TEST(ReadCertificatesOperation, TheRsaPssAnswerComesFromTheReadNeverFromTheCard)
     ASSERT_EQ(readCertificatesThrough(plugin, readCache).status, static_cast<std::uint32_t>(OperationStatus::Ok));
     const int readsOfTheOperation = plugin->m_readCalls;
     ASSERT_GE(readsOfTheOperation, 1);
+    const int keyReadsOfTheOperation = plugin->m_keyReadCalls;
+    ASSERT_GE(keyReadsOfTheOperation, 1) << "the RSA-PSS capability is the key's, read with the certificates";
 
     const std::vector<std::string> want{LibreSCRS::Agent::sha256Hex(signsPss.derBytes)};
     for (int i = 0; i < 3; ++i) {
@@ -442,6 +480,7 @@ TEST(ReadCertificatesOperation, TheRsaPssAnswerComesFromTheReadNeverFromTheCard)
         EXPECT_EQ(*ids, want);
     }
     EXPECT_EQ(plugin->m_readCalls, readsOfTheOperation) << "the answer must not cost a read of the card";
+    EXPECT_EQ(plugin->m_keyReadCalls, keyReadsOfTheOperation) << "nor a read of its keys";
 
     plugin->m_throwFromRead = readsOfTheOperation + 1; // the card would fail any further read
     const auto ids = broker.pssCertificates("reader", kModule);
@@ -457,9 +496,9 @@ TEST(ReadCertificatesOperation, ARsaPssAnswerAfterAReadThePluginFailsIsEmpty)
     namespace T = LibreSCRS::Agent::Test;
     LibreSCRS::Plugin::CertificateData signsPss;
     signsPss.derBytes = T::selfSignedCert(T::rsaKey().get(), "Pss", "critical,digitalSignature");
-    signsPss.keyFID = std::uint16_t{0x9A};
-    signsPss.canSignPss = true;
-    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{signsPss});
+    LibreSCRS::Plugin::KeyData signsPssKey = keyOnTheCardFor(signsPss, 0x9A);
+    signsPssKey.canSignPss = true;
+    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{signsPss}, std::vector{signsPssKey});
     plugin->m_throwFromRead = 1;
 
     CardReadCache readCache;
@@ -482,11 +521,11 @@ TEST(ReadCertificatesOperation, AReadLeavesEachCertificatesDerInTheCacheBeforeTh
     namespace T = LibreSCRS::Agent::Test;
     LibreSCRS::Plugin::CertificateData rsa;
     rsa.derBytes = T::selfSignedCert(T::rsaKey().get(), "Rsa", "critical,digitalSignature");
-    rsa.keyFID = std::uint16_t{0x9A};
+    LibreSCRS::Plugin::KeyData rsaKey = keyOnTheCardFor(rsa, 0x9A);
     LibreSCRS::Plugin::CertificateData ec;
     ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec", "critical,digitalSignature");
-    ec.keyFID = std::uint16_t{0x47};
-    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{rsa, ec});
+    LibreSCRS::Plugin::KeyData ecKey = keyOnTheCardFor(ec, 0x47);
+    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{rsa, ec}, std::vector{rsaKey, ecKey});
     const auto rsaId = LibreSCRS::Agent::sha256Hex(rsa.derBytes);
     const auto ecId = LibreSCRS::Agent::sha256Hex(ec.derBytes);
 
@@ -507,6 +546,7 @@ TEST(ReadCertificatesOperation, AReadLeavesEachCertificatesDerInTheCacheBeforeTh
     ReadCertificatesOperation op(std::move(adaptor),
                                  ReadCertificatesOperation::Deps{
                                      .holder = holder.get(),
+                                     .cardViews = cardViews(),
                                      .certReader = certReader,
                                      .trustVerifier = trustVerifier,
                                      .prompter = prompter,

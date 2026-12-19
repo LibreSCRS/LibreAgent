@@ -53,6 +53,12 @@ public:
     // caller (the Card1.Sign path) maps false to Error.RateLimited.
     [[nodiscard]] bool allow(const CallerToken& callerKey);
 
+    // Whether allow(@p callerKey) would admit an attempt now, WITHOUT counting
+    // one or starting a backoff. A caller asks it where refusing early saves
+    // work but no attempt is made yet; the attempt itself still goes through
+    // allow().
+    [[nodiscard]] bool wouldAllow(const CallerToken& callerKey);
+
 private:
     struct CallerState
     {

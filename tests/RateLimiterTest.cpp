@@ -76,3 +76,30 @@ TEST(RateLimiter, ContinuedAbuseGrowsBackoffPastTheWindow)
     clk.advance(RateLimiter::kMaxBackoff);
     EXPECT_TRUE(rl.allow(CallerToken{"client"}));
 }
+
+// The query counts nothing and starts no backoff: it says what allow() would
+// say now.
+TEST(RateLimiter, WouldAllowCountsNothing)
+{
+    FakeClock clk;
+    RateLimiter rl([&clk] { return clk.now; });
+    for (std::size_t i = 0; i < 3 * RateLimiter::kMaxPerWindow; ++i) {
+        EXPECT_TRUE(rl.wouldAllow(CallerToken{"client"}));
+    }
+    for (std::size_t i = 0; i < RateLimiter::kMaxPerWindow; ++i) {
+        EXPECT_TRUE(rl.allow(CallerToken{"client"})) << "the queries spent nothing, attempt " << i;
+    }
+    EXPECT_FALSE(rl.wouldAllow(CallerToken{"client"})) << "the budget is spent";
+    EXPECT_FALSE(rl.wouldAllow(CallerToken{"client"}));
+    // No backoff was started by the queries: past the window, attempts are admitted again.
+    clk.advance(RateLimiter::kWindow + 1s);
+    EXPECT_TRUE(rl.wouldAllow(CallerToken{"client"}));
+    EXPECT_TRUE(rl.allow(CallerToken{"client"}));
+    // A denial's backoff is reported.
+    for (std::size_t i = 1; i < RateLimiter::kMaxPerWindow; ++i) {
+        ASSERT_TRUE(rl.allow(CallerToken{"client"}));
+    }
+    EXPECT_FALSE(rl.allow(CallerToken{"client"}));
+    clk.advance(RateLimiter::kWindow + 1s);
+    EXPECT_TRUE(rl.wouldAllow(CallerToken{"client"})) << "window and the first backoff both elapsed";
+}

@@ -51,6 +51,7 @@ void ReadCertificatesOperation::doWork()
 
     CertReadFlow flow(CertReadFlowDeps{
         .holder = *m_deps.holder,
+        .cardViews = m_deps.cardViews,
         .certReader = m_deps.certReader,
         .trustVerifier = m_deps.trustVerifier,
         .prompter = m_deps.prompter,

@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
-// Hermetic unit for the LmRawCrypto seam's pure pieces: the hermetic
-// RawCryptoStatus enum (distinct values the D-Bus host maps onto the wire) and
-// the LM-outcome -> RawCryptoStatus mappers. The functional sign/decrypt
-// routing needs a live card (selectSigningCandidate re-reads certs off the
-// session) and is covered by the HW smoke + the already-tested
-// selectSigningCandidate (LmSeamsRoutingTest); this unit pins the hermetic
-// surface so the host's status->wire mapping cannot drift.
+// Hermetic unit for the LmRawCrypto seam: the RawCryptoStatus enum (distinct
+// values the D-Bus host maps onto the wire), the pure DER and mechanism
+// helpers, and the raw operations on a key resolved off a card double -- the
+// mechanism each runs, the consent rule and where the operation's PIN is
+// deposited and when it is erased.
+#include "operations/CardView.h"
 #include "operations/LmRawCrypto.h"
 
 #include "TestCertMint.h"
+#include "fakes/CardScenarios.h"
+#include "fakes/ScriptedCardPlugin.h"
 
 #include "util/Sha256Hex.h"
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/Logging.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h> // CanonicalPublicKey
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -93,6 +95,7 @@ TEST(LmRawCrypto, StatusEnumHasDistinctValues)
     EXPECT_NE(static_cast<int>(RawCryptoStatus::AuthFailed), static_cast<int>(RawCryptoStatus::Ok));
     EXPECT_NE(static_cast<int>(RawCryptoStatus::NotSupported), static_cast<int>(RawCryptoStatus::CardError));
     EXPECT_NE(static_cast<int>(RawCryptoStatus::ConsentRequired), static_cast<int>(RawCryptoStatus::Ok));
+    EXPECT_NE(static_cast<int>(RawCryptoStatus::KeyMismatch), static_cast<int>(RawCryptoStatus::CardError));
 }
 
 TEST(LmRawCrypto, DefaultResultIsCardError)
@@ -174,8 +177,8 @@ std::vector<std::uint8_t> makeEcDer(const char* curve)
 
 // --- signRaw end-to-end mechanism routing (hermetic, no card) -------------
 //
-// selectSigningCandidate resolves certId against the candidate's
-// readCertificates off the session; a recording stub captures the mechanism
+// The key is resolved off the stub's certificates and keys, as the flow's
+// read of the card resolves it; a recording stub captures the mechanism
 // signRaw dispatches to and the PIN it hands the plugin, so a regression in
 // the EC-vs-RSA routing, the pre-hashed-ECDSA mechanism, or the PIN's
 // deposit-and-erase is caught without a live card.
@@ -184,7 +187,6 @@ namespace {
 
 using LibreSCRS::Agent::sha256Hex;
 using LibreSCRS::Plugin::CardCapabilities;
-using LibreSCRS::Plugin::CertificateData;
 using LibreSCRS::Plugin::DecipherMechanism;
 using LibreSCRS::Plugin::DecipherResult;
 using LibreSCRS::Plugin::DecipherResultOutcome;
@@ -192,10 +194,56 @@ using LibreSCRS::Plugin::SignMechanism;
 using LibreSCRS::Plugin::SignResult;
 using LibreSCRS::Plugin::SignResultOutcome;
 
+// The PIN the stub's key is under.
+const LibreSCRS::Plugin::PinId kKeyPin{0x81, LibreSCRS::Plugin::PinScope::Application, {}};
+
+// (the PIN, the value was empty) of one depositPin call.
+using Deposit = std::pair<LibreSCRS::Plugin::PinId, bool>;
+
+// A certificate and what the card says of its key: the stub publishes the
+// first as its certificate and the rest as the record of the key it names.
+struct KeyedCert : LibreSCRS::Plugin::CertificateData
+{
+    bool alwaysAuthenticate = false;
+    bool canSignPss = false;
+    bool canDerive = false;
+    // Empty: a key the card runs without a PIN.
+    std::optional<LibreSCRS::Plugin::PinId> pin = kKeyPin;
+    // false, with no `pin`: the card does not say how the key is protected.
+    bool protectionKnown = true;
+    // The key pair the card signs with; its public key is the record's.
+    TestKey signer;
+};
+
+// Pairs the certificate with a key on the card; `tag` tells keys apart. The
+// key is a real pair of the certificate's family, so a signature the stub
+// returns is one the agent's own check accepts. The certificate itself is
+// over another key pair: the check is against the key the record names.
+// A failure throws: the factories that call it return a value, so an
+// ASSERT here would only leave its own frame, and the test would go on
+// with a certificate that names no key.
+void pairWithKey(KeyedCert& cert, std::uint16_t tag)
+{
+    const unsigned char* cursor = cert.derBytes.data();
+    X509* x = d2i_X509(nullptr, &cursor, static_cast<long>(cert.derBytes.size()));
+    if (x == nullptr) {
+        throw std::logic_error("pair the certificate once it has a body");
+    }
+    const bool ec = EVP_PKEY_get_base_id(X509_get0_pubkey(x)) == EVP_PKEY_EC;
+    X509_free(x);
+    cert.signer = testKey(ec ? TestKeyAlgorithm::EcP256 : TestKeyAlgorithm::Rsa2048, 1000 + tag);
+    const auto publicKey = LibreSCRS::Plugin::CanonicalPublicKey::fromSpki(publicKeyOf(cert.signer));
+    if (!publicKey.has_value()) {
+        throw std::logic_error("the test key has no canonical public key");
+    }
+    cert.pairing = LibreSCRS::Plugin::Pairing::Proven;
+    cert.key = publicKey->id;
+}
+
 class RecordingStubPlugin final : public LibreSCRS::Plugin::CardPlugin
 {
 public:
-    RecordingStubPlugin(std::string id, CertificateData cert) : m_cert(std::move(cert))
+    RecordingStubPlugin(std::string id, KeyedCert cert) : m_cert(std::move(cert))
     {
         setIdentity(std::move(id), 0);
     }
@@ -207,14 +255,6 @@ public:
     std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
     {
         return {};
-    }
-    void setCredentials(LibreSCRS::SmartCard::CardSession&, std::string_view key,
-                        const LibreSCRS::Secure::String& value) override
-    {
-        m_credentialWrites.emplace_back(std::string{key}, value.empty());
-        if (m_throwOnErase && value.empty()) {
-            throw std::runtime_error("card gone");
-        }
     }
     void setAlwaysAuthenticate(bool on)
     {
@@ -231,8 +271,12 @@ public:
     mutable int m_decipherCalls = 0;
     mutable std::optional<SignMechanism> m_lastSignMechanism;
     mutable std::optional<DecipherMechanism> m_lastDecipherMechanism;
-    // (key, the value was empty) per setCredentials call, in order.
-    std::vector<std::pair<std::string, bool>> m_credentialWrites;
+    // Every depositPin call, in order.
+    std::vector<Deposit> m_deposits;
+    // The key each sign and decipher named, in order.
+    mutable std::vector<LibreSCRS::Plugin::KeyId> m_keysUsed;
+    // false: a plugin that keeps no PIN (depositPin answers false to a value).
+    bool m_keepsDeposits = true;
     bool m_throwOnErase = false;
     bool m_throwOnSign = false;
     // false: a DigestInfo card, which has no hash-on-card RSA_SHA256.
@@ -251,15 +295,47 @@ protected:
     {
         return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
     }
-    std::vector<CertificateData> doReadCertificates(LibreSCRS::SmartCard::CardSession&) const override
+    std::vector<LibreSCRS::Plugin::CertificateData>
+    doReadCertificates(LibreSCRS::SmartCard::CardSession&) const override
     {
         ++m_readCalls;
-        return {m_cert};
+        return {static_cast<const LibreSCRS::Plugin::CertificateData&>(m_cert)};
     }
-    SignResult doSign(LibreSCRS::SmartCard::CardSession&, std::uint16_t, std::span<const std::uint8_t>,
-                      SignMechanism mechanism) const override
+    std::vector<LibreSCRS::Plugin::KeyData> doReadKeys(LibreSCRS::SmartCard::CardSession&) const override
+    {
+        if (!m_cert.key) {
+            return {};
+        }
+        LibreSCRS::Plugin::KeyData key;
+        key.id = *m_cert.key;
+        if (m_cert.signer.pkey) {
+            key.publicKey = LibreSCRS::Plugin::CanonicalPublicKey::fromSpki(publicKeyOf(m_cert.signer))->spki;
+        }
+        key.protection = m_cert.pin               ? LibreSCRS::Plugin::KeyProtection::Pin
+                         : m_cert.protectionKnown ? LibreSCRS::Plugin::KeyProtection::None
+                                                  : LibreSCRS::Plugin::KeyProtection::Unknown;
+        key.pin = m_cert.pin;
+        key.canSign = true;
+        key.canDecipher = true;
+        key.canDerive = m_cert.canDerive;
+        key.canSignPss = m_cert.canSignPss;
+        key.alwaysAuthenticate = m_cert.alwaysAuthenticate;
+        return {key};
+    }
+    bool doDepositPin(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::PinId& pin,
+                      const LibreSCRS::Secure::String& value) override
+    {
+        m_deposits.emplace_back(pin, value.empty());
+        if (m_throwOnErase && value.empty()) {
+            throw std::runtime_error("card gone");
+        }
+        return value.empty() || m_keepsDeposits;
+    }
+    SignResult doSign(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::KeyId& key,
+                      std::span<const std::uint8_t> data, SignMechanism mechanism) const override
     {
         ++m_signCalls;
+        m_keysUsed.push_back(key);
         m_lastSignMechanism = mechanism;
         if (m_throwOnSign) {
             throw std::runtime_error("reader gone");
@@ -277,14 +353,21 @@ protected:
         }
         r.outcome = m_signOutcome;
         if (r.outcome == SignResultOutcome::Ok) {
-            r.signature = {0x01, 0x02, 0x03};
+            auto signature =
+                m_cert.signer.pkey ? ScriptedCardDetail::signWith(m_cert.signer, mechanism, data) : std::nullopt;
+            if (!signature) {
+                r.outcome = SignResultOutcome::PluginError;
+                return r;
+            }
+            r.signature = std::move(*signature);
         }
         return r;
     }
-    DecipherResult doDecipher(LibreSCRS::SmartCard::CardSession&, std::uint16_t, std::span<const std::uint8_t>,
-                              DecipherMechanism mechanism) const override
+    DecipherResult doDecipher(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::KeyId& key,
+                              std::span<const std::uint8_t>, DecipherMechanism mechanism) const override
     {
         ++m_decipherCalls;
+        m_keysUsed.push_back(key);
         m_lastDecipherMechanism = mechanism;
         DecipherResult r;
         r.outcome = m_decipherOutcome;
@@ -297,33 +380,58 @@ protected:
     }
 
 private:
-    CertificateData m_cert;
+    KeyedCert m_cert;
 };
 
-CertificateData ecCert(std::uint16_t keyFid)
+KeyedCert ecCert(std::uint16_t keyFid)
 {
-    CertificateData cd;
+    KeyedCert cd;
     cd.derBytes = makeEcDer("P-384");
-    cd.keyFID = keyFid;
+    pairWithKey(cd, keyFid);
     return cd;
 }
 
-CertificateData rsaCert(std::uint16_t keyFid, bool alwaysAuthenticate)
+KeyedCert rsaCert(std::uint16_t keyFid, bool alwaysAuthenticate)
 {
-    CertificateData cd;
+    KeyedCert cd;
     cd.derBytes = makeV3DerWithKeyUsage("digitalSignature,keyEncipherment");
-    cd.keyFID = keyFid;
+    pairWithKey(cd, keyFid);
     cd.alwaysAuthenticate = alwaysAuthenticate;
     return cd;
 }
 
-// The key a preflight would hand the operation: the same routing, read once.
-SigningSelection resolved(const CandidateList& candidates, const std::string& certId,
-                          LibreSCRS::SmartCard::CardSession& session)
+// The key a flow would hand the operation: the one its read of the card
+// resolves the certId to.
+ResolvedKey resolved(const CandidateList& candidates, const std::string& certId,
+                     LibreSCRS::SmartCard::CardSession& session)
 {
-    auto selection = selectSigningCandidate(candidates, certId, session);
-    EXPECT_TRUE(selection.has_value()) << "the stub owns the certificate";
-    return selection.value_or(SigningSelection{});
+    auto key =
+        resolveCardView(session, candidates, CardViewPurpose::KeyUse, LibreSCRS::CancelToken{})->resolveByCert(certId);
+    EXPECT_TRUE(key.has_value()) << "the stub owns the certificate";
+    return key.value_or(ResolvedKey{});
+}
+
+// What the raw flow does before any prompt: resolve the key on its read of
+// the card, then check the request against it.
+struct Checked
+{
+    RawCryptoStatus status = RawCryptoStatus::CardError;
+    std::optional<ResolvedKey> key; // engaged iff status == Ok
+};
+
+Checked preflightOn(const CandidateList& candidates, const std::string& certId, Mechanism mechanism,
+                    std::span<const std::uint8_t> input, LibreSCRS::SmartCard::CardSession& session)
+{
+    auto key =
+        resolveCardView(session, candidates, CardViewPurpose::KeyUse, LibreSCRS::CancelToken{})->resolveByCert(certId);
+    if (!key) {
+        return {.status = RawCryptoStatus::KeyNotFound, .key = std::nullopt};
+    }
+    const RawCryptoStatus status = preflight(*key, mechanism, input, session);
+    if (status != RawCryptoStatus::Ok) {
+        return {.status = status, .key = std::nullopt};
+    }
+    return {.status = status, .key = std::move(*key)};
 }
 
 } // namespace
@@ -437,7 +545,7 @@ TEST(LmRawCrypto, AnOrdinaryKeyWithoutAPinSignsUnderTheLease)
     EXPECT_EQ(result.status, RawCryptoStatus::Ok);
     EXPECT_FALSE(result.alwaysAuthenticate);
     EXPECT_EQ(stub->m_signCalls, 1);
-    EXPECT_TRUE(stub->m_credentialWrites.empty()) << "no PIN given, none handed over or erased";
+    EXPECT_TRUE(stub->m_deposits.empty()) << "no PIN given, none handed over or erased";
 }
 
 TEST(LmRawCrypto, AMarkedKeyKeepsNoPinPastItsOperation)
@@ -455,11 +563,9 @@ TEST(LmRawCrypto, AMarkedKeyKeepsNoPinPastItsOperation)
 
     EXPECT_EQ(result.status, RawCryptoStatus::Ok);
     EXPECT_TRUE(result.alwaysAuthenticate);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", false}))
-        << "the PIN is handed to the plugin for this operation";
-    EXPECT_EQ(stub->m_credentialWrites[1], (std::pair<std::string, bool>{"pin", true}))
-        << "and only the PIN is erased once the operation is done";
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, false})) << "the PIN is handed to the plugin for this operation";
+    EXPECT_EQ(stub->m_deposits[1], (Deposit{kKeyPin, true})) << "and only the PIN is erased once the operation is done";
 }
 
 TEST(LmRawCrypto, AnOrdinaryKeyKeepsItsPinForTheLease)
@@ -479,8 +585,8 @@ TEST(LmRawCrypto, AnOrdinaryKeyKeepsItsPinForTheLease)
                                 LibreSCRS::CancelToken{});
     ASSERT_EQ(result.status, RawCryptoStatus::Ok);
     EXPECT_FALSE(result.alwaysAuthenticate);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 1u) << "an ordinary key's deposit serves the rest of the lease";
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", false}));
+    ASSERT_EQ(stub->m_deposits.size(), 1u) << "an ordinary key's deposit serves the rest of the lease";
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, false}));
 }
 
 TEST(LmRawCrypto, ARefusedPinOnAnOrdinaryKeyIsErased)
@@ -500,8 +606,8 @@ TEST(LmRawCrypto, ARefusedPinOnAnOrdinaryKeyIsErased)
                       LibreSCRS::CancelToken{})
                   .status,
               RawCryptoStatus::AuthFailed);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_EQ(stub->m_credentialWrites[1], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_EQ(stub->m_deposits[1], (Deposit{kKeyPin, true}));
 }
 
 TEST(LmRawCrypto, AFailedOperationOnAnOrdinaryKeyErasesItsPin)
@@ -520,8 +626,8 @@ TEST(LmRawCrypto, AFailedOperationOnAnOrdinaryKeyErasesItsPin)
                       LibreSCRS::CancelToken{})
                   .status,
               RawCryptoStatus::CardError);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_TRUE(stub->m_credentialWrites[1].second);
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_TRUE(stub->m_deposits[1].second);
 }
 
 // The plugin's throw does not cross CardPlugin::sign: it arrives as the
@@ -542,8 +648,8 @@ TEST(LmRawCrypto, AnOrdinaryKeysPinIsErasedWhenTheOperationThrows)
                   .status,
               RawCryptoStatus::CardError);
     EXPECT_EQ(stub->m_signCalls, 1) << "the throw came from the plugin's own sign";
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_TRUE(stub->m_credentialWrites[1].second) << "erased after the contained throw";
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_TRUE(stub->m_deposits[1].second) << "erased after the contained throw";
 }
 
 // What can still throw out of the operation is this side's own work around
@@ -583,8 +689,8 @@ TEST(LmRawCrypto, AKeptPinIsErasedWhenTheWorkAroundThePluginCallThrows)
             std::runtime_error);
     }
     EXPECT_EQ(stub->m_signCalls, 1) << "the throw came after the plugin answered";
-    ASSERT_EQ(stub->m_credentialWrites.size(), 1u) << "the kept PIN was not erased";
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(stub->m_deposits.size(), 1u) << "the kept PIN was not erased";
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, true}));
 }
 
 TEST(LmRawCrypto, AKeptPinTheCardRefusesIsErased)
@@ -604,8 +710,8 @@ TEST(LmRawCrypto, AKeptPinTheCardRefusesIsErased)
                       LibreSCRS::CancelToken{})
                   .status,
               RawCryptoStatus::AuthFailed);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 1u);
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(stub->m_deposits.size(), 1u);
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, true}));
 }
 
 TEST(LmRawCrypto, AKeptPinTheCardRefusesForADecryptionIsErased)
@@ -622,8 +728,8 @@ TEST(LmRawCrypto, AKeptPinTheCardRefusesForADecryptionIsErased)
                          *session, LibreSCRS::CancelToken{})
                   .status,
               RawCryptoStatus::AuthFailed);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 1u);
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(stub->m_deposits.size(), 1u);
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, true}));
 }
 
 TEST(LmRawCrypto, TheConsentRuleIsReadFromTheCardOnEveryCall)
@@ -682,9 +788,9 @@ TEST(LmRawCrypto, AMarkedKeySignsWithThePinInOneCall)
 
     EXPECT_EQ(result.status, RawCryptoStatus::Ok);
     EXPECT_EQ(stub->m_signCalls, 1);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", false}));
-    EXPECT_EQ(stub->m_credentialWrites[1], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, false}));
+    EXPECT_EQ(stub->m_deposits[1], (Deposit{kKeyPin, true}));
 }
 
 TEST(LmRawCrypto, AMarkedKeyDecryptsWithThePinInOneCall)
@@ -703,9 +809,11 @@ TEST(LmRawCrypto, AMarkedKeyDecryptsWithThePinInOneCall)
     EXPECT_EQ(result.status, RawCryptoStatus::Ok);
     EXPECT_TRUE(result.alwaysAuthenticate);
     EXPECT_EQ(stub->m_decipherCalls, 1);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u) << "handed over, then erased";
-    EXPECT_FALSE(stub->m_credentialWrites[0].second);
-    EXPECT_TRUE(stub->m_credentialWrites[1].second);
+    ASSERT_EQ(stub->m_deposits.size(), 2u) << "handed over, then erased";
+    EXPECT_EQ(stub->m_deposits[0].first, kKeyPin);
+    EXPECT_FALSE(stub->m_deposits[0].second);
+    EXPECT_EQ(stub->m_deposits[1].first, kKeyPin);
+    EXPECT_TRUE(stub->m_deposits[1].second);
 }
 
 TEST(LmRawCrypto, AWrongPinOnAMarkedKeyIsAnAuthFailure)
@@ -727,8 +835,8 @@ TEST(LmRawCrypto, AWrongPinOnAMarkedKeyIsAnAuthFailure)
                       LibreSCRS::CancelToken{})
                   .status,
               RawCryptoStatus::AuthFailed);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_TRUE(stub->m_credentialWrites[1].second) << "erased on the failure path as well";
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_TRUE(stub->m_deposits[1].second) << "erased on the failure path as well";
 }
 
 TEST(LmRawCrypto, ABlockedPinOnAMarkedKeyIsAnAuthFailure)
@@ -787,8 +895,8 @@ TEST(LmRawCrypto, TheRsaPkcsMechanismPresentsThePinThroughThePluginToo)
     ASSERT_TRUE(stub->m_lastSignMechanism.has_value());
     EXPECT_EQ(*stub->m_lastSignMechanism, SignMechanism::RSA_PKCS);
     EXPECT_EQ(stub->m_signCalls, 1);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 1u) << "deposited once, kept for the lease";
-    EXPECT_FALSE(stub->m_credentialWrites[0].second);
+    ASSERT_EQ(stub->m_deposits.size(), 1u) << "deposited once, kept for the lease";
+    EXPECT_FALSE(stub->m_deposits[0].second);
 }
 
 TEST(LmRawCrypto, AnEmptyPinIsNeverHandedToThePlugin)
@@ -816,8 +924,8 @@ TEST(LmRawCrypto, AnEmptyPinIsNeverHandedToThePlugin)
               RawCryptoStatus::AuthFailed);
     EXPECT_EQ(stub->m_signCalls, 0);
     EXPECT_EQ(stub->m_decipherCalls, 0);
-    for (const auto& write : stub->m_credentialWrites) {
-        EXPECT_EQ(write, (std::pair<std::string, bool>{"pin", true})) << "only erasures, never a deposit";
+    for (const auto& write : stub->m_deposits) {
+        EXPECT_EQ(write, (Deposit{kKeyPin, true})) << "only erasures, never a deposit";
     }
 }
 
@@ -825,9 +933,9 @@ TEST(LmRawCrypto, AMarkedKeyThatMayNotDecryptAsksForNoConsent)
 {
     // The certificate forbids decryption: answering ConsentRequired first
     // would cost the human a PIN prompt for an operation refused right after.
-    CertificateData cd;
+    KeyedCert cd;
     cd.derBytes = makeV3DerWithKeyUsage("digitalSignature,nonRepudiation");
-    cd.keyFID = 0x9C;
+    pairWithKey(cd, 0x9C);
     cd.alwaysAuthenticate = true;
     const std::string certId = sha256Hex(cd.derBytes);
     auto stub = std::make_shared<RecordingStubPlugin>("opensc", cd);
@@ -835,7 +943,7 @@ TEST(LmRawCrypto, AMarkedKeyThatMayNotDecryptAsksForNoConsent)
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
 
     const std::vector<std::uint8_t> ciphertext(256, 0x42);
-    EXPECT_EQ(preflight(candidates, certId, Mechanism::RsaPkcs1Decrypt, ciphertext, *session).status,
+    EXPECT_EQ(preflightOn(candidates, certId, Mechanism::RsaPkcs1Decrypt, ciphertext, *session).status,
               RawCryptoStatus::NotSupported);
     EXPECT_EQ(stub->m_decipherCalls, 0);
 }
@@ -858,29 +966,29 @@ TEST(LmRawCrypto, EcdsaMechanismIsTheDigestsOwn)
 TEST(LmRawCrypto, PreflightRefusesAMechanismOfTheWrongFamily)
 {
     namespace T = LibreSCRS::Agent::Test;
-    CertificateData ec;
+    KeyedCert ec;
     ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature,keyEncipherment");
-    ec.keyFID = std::uint16_t{0x47};
+    pairWithKey(ec, std::uint16_t{0x47});
     auto ecStub = std::make_shared<RecordingStubPlugin>("pkcs15", ec);
     auto rsa = rsaCert(0x9A, /*alwaysAuthenticate=*/false);
     auto rsaStub = std::make_shared<RecordingStubPlugin>("opensc", rsa);
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
 
     const std::vector<std::uint8_t> digestInfo(51, 0x30);
-    EXPECT_EQ(preflight({ecStub}, sha256Hex(ec.derBytes), Mechanism::RsaPkcs1Sign, digestInfo, *session).status,
+    EXPECT_EQ(preflightOn({ecStub}, sha256Hex(ec.derBytes), Mechanism::RsaPkcs1Sign, digestInfo, *session).status,
               RawCryptoStatus::InvalidInput);
-    EXPECT_EQ(preflight({ecStub}, sha256Hex(ec.derBytes), Mechanism::RsaPkcs1Decrypt,
-                        std::vector<std::uint8_t>(96, 0x01), *session)
+    EXPECT_EQ(preflightOn({ecStub}, sha256Hex(ec.derBytes), Mechanism::RsaPkcs1Decrypt,
+                          std::vector<std::uint8_t>(96, 0x01), *session)
                   .status,
               RawCryptoStatus::InvalidInput)
         << "an EC key with keyEncipherment still does not decrypt";
-    EXPECT_EQ(preflight({rsaStub}, sha256Hex(rsa.derBytes), Mechanism::EcdsaSign, std::vector<std::uint8_t>(32, 0x01),
-                        *session)
+    EXPECT_EQ(preflightOn({rsaStub}, sha256Hex(rsa.derBytes), Mechanism::EcdsaSign, std::vector<std::uint8_t>(32, 0x01),
+                          *session)
                   .status,
               RawCryptoStatus::InvalidInput);
     EXPECT_EQ(ecStub->m_signCalls + ecStub->m_decipherCalls + rsaStub->m_signCalls, 0);
-    EXPECT_TRUE(ecStub->m_credentialWrites.empty());
-    EXPECT_TRUE(rsaStub->m_credentialWrites.empty());
+    EXPECT_TRUE(ecStub->m_deposits.empty());
+    EXPECT_TRUE(rsaStub->m_deposits.empty());
 }
 
 // Lengths the card would refuse -- or worse, answer with a plain 6A80 that ends
@@ -888,9 +996,9 @@ TEST(LmRawCrypto, PreflightRefusesAMechanismOfTheWrongFamily)
 TEST(LmRawCrypto, PreflightRefusesAnInputOfTheWrongLength)
 {
     namespace T = LibreSCRS::Agent::Test;
-    CertificateData ec;
+    KeyedCert ec;
     ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature");
-    ec.keyFID = std::uint16_t{0x47};
+    pairWithKey(ec, std::uint16_t{0x47});
     auto rsa = rsaCert(0x9A, /*alwaysAuthenticate=*/false); // 2048 bits: k = 256
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
     const CandidateList ecCand{std::make_shared<RecordingStubPlugin>("pkcs15", ec)};
@@ -901,7 +1009,7 @@ TEST(LmRawCrypto, PreflightRefusesAnInputOfTheWrongLength)
     const auto ecId = sha256Hex(ec.derBytes);
     const auto rsaId = sha256Hex(rsa.derBytes);
     const auto status = [&](const CandidateList& c, const std::string& id, Mechanism m, std::size_t len) {
-        return preflight(c, id, m, std::vector<std::uint8_t>(len, 0x01), *session).status;
+        return preflightOn(c, id, m, std::vector<std::uint8_t>(len, 0x01), *session).status;
     };
     EXPECT_EQ(status(ecCand, ecId, Mechanism::EcdsaSign, 20), RawCryptoStatus::InvalidInput);
     EXPECT_EQ(status(ecCand, ecId, Mechanism::EcdsaSign, 51), RawCryptoStatus::InvalidInput);
@@ -926,14 +1034,181 @@ TEST(LmRawCrypto, PreflightResolvesTheKeyTheOperationThenUses)
     LibreSCRS::Secure::String pin{"654321"};
     const std::vector<std::uint8_t> digestInfo(51, 0x30);
 
-    const auto checked = preflight({stub}, certId, Mechanism::RsaPkcs1Sign, digestInfo, *session);
+    const auto checked = preflightOn({stub}, certId, Mechanism::RsaPkcs1Sign, digestInfo, *session);
     ASSERT_EQ(checked.status, RawCryptoStatus::Ok);
     ASSERT_TRUE(checked.key.has_value());
-    EXPECT_EQ(sha256Hex(checked.key->cert.derBytes), certId);
+    EXPECT_EQ(sha256Hex(checked.key->certificate.derBytes), certId);
     EXPECT_EQ(
         signRaw(*checked.key, Mechanism::RsaPkcs1Sign, digestInfo, &pin, *session, LibreSCRS::CancelToken{}).status,
         RawCryptoStatus::Ok);
     EXPECT_EQ(stub->m_readCalls, 1) << "the card's certificates are read once per signature";
+    EXPECT_EQ(stub->m_keysUsed, std::vector<LibreSCRS::Plugin::KeyId>{*cert.key})
+        << "the plugin is told the key the certificate names";
+}
+
+// The PIN of an operation is deposited under the PIN the key's own record
+// names, whichever PIN of the card that is.
+TEST(LmRawCrypto, ThePinIsDepositedUnderTheKeysOwnPin)
+{
+    const LibreSCRS::Plugin::PinId inDirectory{0x81, LibreSCRS::Plugin::PinScope::Df, {0x0D, 0xF5}};
+    auto cert = rsaCert(0x9A, /*alwaysAuthenticate=*/false);
+    cert.pin = inDirectory;
+    const std::string certId = sha256Hex(cert.derBytes);
+    auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    LibreSCRS::Secure::String pin{"654321"};
+    const std::vector<std::uint8_t> digestInfo(51, 0x30);
+
+    const auto result = signRaw(resolved({stub}, certId, *session), Mechanism::RsaPkcs1Sign, digestInfo, &pin, *session,
+                                LibreSCRS::CancelToken{});
+    EXPECT_EQ(result.status, RawCryptoStatus::Ok);
+    ASSERT_EQ(stub->m_deposits.size(), 1u);
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{inDirectory, false}));
+}
+
+// On a card with two PINs, each one protecting its own key, the PIN given for
+// an operation is deposited under the PIN of the key that operation uses, and
+// under no other: the card log shows one depositPin, and it names that PIN.
+TEST(LmRawCrypto, DepositGoesToTheKeysPinNotAnother)
+{
+    namespace S = CardScenarios;
+    auto s = S::userPinAndSignPinKeys();
+    const CandidateList candidates = s.candidates();
+    const std::vector<std::uint8_t> digest(32, 0xAB);
+    const auto depositsInLog = [&] {
+        std::vector<CardCall> out;
+        for (auto& call : s.card->log.calls()) {
+            if (call.entry == CardEntry::DepositPin) {
+                out.push_back(std::move(call));
+            }
+        }
+        return out;
+    };
+
+    // The authentication key, under the general PIN.
+    const LibreSCRS::Secure::String userPin{std::string{S::kOtherPinValue}};
+    auto key = resolved(candidates, sha256Hex(s.otherCertificate), *s.session);
+    ASSERT_EQ(key.record.id, s.otherKey);
+    ASSERT_EQ(key.record.pin, s.otherPin);
+    s.card->log.clear();
+    EXPECT_EQ(signRaw(key, Mechanism::EcdsaSign, digest, &userPin, *s.session, LibreSCRS::CancelToken{}).status,
+              RawCryptoStatus::Ok);
+    auto deposits = depositsInLog();
+    ASSERT_EQ(deposits.size(), 1u) << describe(s.card->log.calls());
+    EXPECT_EQ(deposits[0].pin, s.otherPin);
+    EXPECT_EQ(deposits[0].valueLengths, std::vector<std::size_t>{S::kOtherPinValue.size()});
+    EXPECT_TRUE(s.plugin().holdsDeposit(*s.session, s.otherPin));
+    EXPECT_FALSE(s.plugin().holdsDeposit(*s.session, s.pin)) << "the signature PIN was not given";
+
+    // The signature key, under the signature PIN: the general PIN deposited
+    // above is not what it is used with.
+    const LibreSCRS::Secure::String signPin{std::string{S::kPinValue}};
+    key = resolved(candidates, sha256Hex(s.certificate), *s.session);
+    ASSERT_EQ(key.record.id, s.key);
+    s.card->log.clear();
+    EXPECT_EQ(signRaw(key, Mechanism::EcdsaSign, digest, &signPin, *s.session, LibreSCRS::CancelToken{}).status,
+              RawCryptoStatus::Ok);
+    deposits = depositsInLog();
+    ASSERT_EQ(deposits.size(), 1u) << describe(s.card->log.calls());
+    EXPECT_EQ(deposits[0].pin, s.pin);
+    EXPECT_EQ(s.card->pin(s.otherPin).retriesLeft, s.card->pin(s.otherPin).retriesMax)
+        << "the general PIN was never presented for the signature key";
+}
+
+// A plugin that does not take the PIN never runs the operation: the key is
+// not used on whatever the card happens to be verified for.
+TEST(LmRawCrypto, APluginThatDoesNotTakeThePinRunsNoOperation)
+{
+    auto cert = rsaCert(0x9A, /*alwaysAuthenticate=*/false);
+    const std::string certId = sha256Hex(cert.derBytes);
+    auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+    stub->m_keepsDeposits = false;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    LibreSCRS::Secure::String pin{"654321"};
+    const std::vector<std::uint8_t> digestInfo(51, 0x30);
+    const std::vector<std::uint8_t> ciphertext(256, 0x42);
+
+    EXPECT_EQ(signRaw(resolved({stub}, certId, *session), Mechanism::RsaPkcs1Sign, digestInfo, &pin, *session,
+                      LibreSCRS::CancelToken{})
+                  .status,
+              RawCryptoStatus::CardError);
+    EXPECT_EQ(decryptRaw(resolved({stub}, certId, *session), Mechanism::RsaPkcs1Decrypt, ciphertext, &pin, *session,
+                         LibreSCRS::CancelToken{})
+                  .status,
+              RawCryptoStatus::CardError);
+    EXPECT_EQ(stub->m_signCalls, 0) << "the key was not used";
+    EXPECT_EQ(stub->m_decipherCalls, 0);
+    EXPECT_TRUE(stub->m_keysUsed.empty());
+}
+
+// A key whose protection the card does not tell, with no PIN named, is never
+// used: not found, before a PIN or a consent is asked for and before the card
+// is touched. It must not run on whatever the card is already verified for.
+TEST(LmRawCrypto, AKeyWhosePinIsNotNamedIsNeverUsed)
+{
+    for (const bool marked : {false, true}) {
+        auto cert = rsaCert(0x9A, /*alwaysAuthenticate=*/marked);
+        cert.pin.reset();
+        cert.protectionKnown = false;
+        const std::string certId = sha256Hex(cert.derBytes);
+        auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+        auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+        const LibreSCRS::Secure::String pin{"654321"};
+        const std::vector<std::uint8_t> digestInfo(51, 0x30);
+        const std::vector<std::uint8_t> ciphertext(256, 0x42);
+
+        const auto checked = preflightOn({stub}, certId, Mechanism::RsaPkcs1Sign, digestInfo, *session);
+        EXPECT_EQ(checked.status, RawCryptoStatus::KeyNotFound) << "refused before any prompt; marked=" << marked;
+        EXPECT_FALSE(checked.key.has_value());
+
+        // The card view does not offer such a key; an operation handed one
+        // anyway refuses it on its own.
+        ResolvedKey key;
+        key.plugin = stub;
+        key.certificate = cert;
+        key.record.id = *cert.key;
+        key.record.protection = LibreSCRS::Plugin::KeyProtection::Unknown;
+        key.record.canSign = true;
+        key.record.canDecipher = true;
+        key.record.alwaysAuthenticate = marked;
+        for (const LibreSCRS::Secure::String* given : {static_cast<const LibreSCRS::Secure::String*>(nullptr), &pin}) {
+            EXPECT_EQ(
+                signRaw(key, Mechanism::RsaPkcs1Sign, digestInfo, given, *session, LibreSCRS::CancelToken{}).status,
+                RawCryptoStatus::KeyNotFound)
+                << "marked=" << marked << " pin given=" << (given != nullptr);
+            EXPECT_EQ(decryptRaw(key, Mechanism::RsaPkcs1Decrypt, ciphertext, given, *session, LibreSCRS::CancelToken{})
+                          .status,
+                      RawCryptoStatus::KeyNotFound)
+                << "marked=" << marked << " pin given=" << (given != nullptr);
+        }
+        EXPECT_EQ(stub->m_signCalls, 0) << "the key was not used";
+        EXPECT_EQ(stub->m_decipherCalls, 0);
+        EXPECT_TRUE(stub->m_deposits.empty()) << "nothing deposited, nothing erased";
+    }
+}
+
+// A key the card runs without a PIN has no PIN to deposit under: the
+// operation runs, and nothing is deposited or erased, PIN given or not.
+TEST(LmRawCrypto, AKeyWithoutAPinTakesNoDeposit)
+{
+    auto cert = rsaCert(0x9A, /*alwaysAuthenticate=*/false);
+    cert.pin.reset();
+    const std::string certId = sha256Hex(cert.derBytes);
+    auto stub = std::make_shared<RecordingStubPlugin>("opensc", cert);
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
+    LibreSCRS::Secure::String pin{"654321"};
+    const std::vector<std::uint8_t> digestInfo(51, 0x30);
+
+    EXPECT_EQ(signRaw(resolved({stub}, certId, *session), Mechanism::RsaPkcs1Sign, digestInfo, &pin, *session,
+                      LibreSCRS::CancelToken{})
+                  .status,
+              RawCryptoStatus::Ok);
+    EXPECT_EQ(signRaw(resolved({stub}, certId, *session), Mechanism::RsaPkcs1Sign, digestInfo, nullptr, *session,
+                      LibreSCRS::CancelToken{})
+                  .status,
+              RawCryptoStatus::Ok);
+    EXPECT_EQ(stub->m_signCalls, 2);
+    EXPECT_TRUE(stub->m_deposits.empty());
 }
 
 // The operation runs exactly the mechanism the caller named. A plugin that
@@ -977,29 +1252,29 @@ TEST(LmRawCrypto, PreflightGivesAnRsaKeyOnlyTheMechanismItsCardTakes)
     auto pace = std::make_shared<RecordingStubPlugin>("pkcs15", rsa);
     pace->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
     auto plain = std::make_shared<RecordingStubPlugin>("opensc", rsa);
-    CertificateData ec;
+    KeyedCert ec;
     ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature");
-    ec.keyFID = std::uint16_t{0x47};
+    pairWithKey(ec, std::uint16_t{0x47});
     auto paceEc = std::make_shared<RecordingStubPlugin>("pkcs15", ec);
     paceEc->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
     const auto rsaId = sha256Hex(rsa.derBytes);
     const std::vector<std::uint8_t> digestInfo(51, 0x30);
 
-    EXPECT_EQ(preflight({pace}, rsaId, Mechanism::RsaPkcs1Sign, digestInfo, *session).status,
+    EXPECT_EQ(preflightOn({pace}, rsaId, Mechanism::RsaPkcs1Sign, digestInfo, *session).status,
               RawCryptoStatus::InvalidInput);
-    EXPECT_EQ(preflight({pace}, rsaId, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
+    EXPECT_EQ(preflightOn({pace}, rsaId, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
               RawCryptoStatus::Ok);
-    EXPECT_EQ(preflight({plain}, rsaId, Mechanism::RsaPkcs1Sign, digestInfo, *session).status, RawCryptoStatus::Ok);
-    EXPECT_EQ(preflight({plain}, rsaId, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
+    EXPECT_EQ(preflightOn({plain}, rsaId, Mechanism::RsaPkcs1Sign, digestInfo, *session).status, RawCryptoStatus::Ok);
+    EXPECT_EQ(preflightOn({plain}, rsaId, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
               RawCryptoStatus::InvalidInput)
         << "a card that does not hash is never handed a message to hash";
-    EXPECT_EQ(
-        preflight({paceEc}, sha256Hex(ec.derBytes), Mechanism::EcdsaSign, std::vector<std::uint8_t>(48, 0x01), *session)
-            .status,
-        RawCryptoStatus::Ok);
+    EXPECT_EQ(preflightOn({paceEc}, sha256Hex(ec.derBytes), Mechanism::EcdsaSign, std::vector<std::uint8_t>(48, 0x01),
+                          *session)
+                  .status,
+              RawCryptoStatus::Ok);
     EXPECT_EQ(pace->m_signCalls + plain->m_signCalls + paceEc->m_signCalls, 0);
-    EXPECT_TRUE(pace->m_credentialWrites.empty());
+    EXPECT_TRUE(pace->m_deposits.empty());
 }
 
 // --- RSA-PSS: the digest in, the mechanism of its hash out -------------------
@@ -1020,12 +1295,12 @@ const std::array<PssCase, 3> kPssCases{{
 }};
 
 // An RSA key of @p bits whose card's plugin says whether it signs RSA-PSS.
-CertificateData rsaPssCert(unsigned bits, bool canSignPss)
+KeyedCert rsaPssCert(unsigned bits, bool canSignPss)
 {
     namespace T = LibreSCRS::Agent::Test;
-    CertificateData cd;
+    KeyedCert cd;
     cd.derBytes = T::selfSignedCert(T::rsaKey(bits).get(), "Pss", "critical,digitalSignature");
-    cd.keyFID = std::uint16_t{0x9A};
+    pairWithKey(cd, std::uint16_t{0x9A});
     cd.canSignPss = canSignPss;
     return cd;
 }
@@ -1042,17 +1317,17 @@ TEST(LmRawCrypto, PreflightGivesRsaPssTheDigestOfItsHashAndNothingElse)
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
     for (const PssCase& c : kPssCases) {
         const auto ok =
-            preflight({stub}, certId, c.mechanism, std::vector<std::uint8_t>(c.digestLength, 0x01), *session);
+            preflightOn({stub}, certId, c.mechanism, std::vector<std::uint8_t>(c.digestLength, 0x01), *session);
         EXPECT_EQ(ok.status, RawCryptoStatus::Ok) << c.digestLength;
         EXPECT_TRUE(ok.key.has_value()) << c.digestLength;
         for (const std::size_t bad : {std::size_t{0}, std::size_t{20}, c.digestLength - 1, c.digestLength + 1}) {
-            EXPECT_EQ(preflight({stub}, certId, c.mechanism, std::vector<std::uint8_t>(bad, 0x01), *session).status,
+            EXPECT_EQ(preflightOn({stub}, certId, c.mechanism, std::vector<std::uint8_t>(bad, 0x01), *session).status,
                       RawCryptoStatus::InvalidInput)
                 << "a " << bad << "-byte input under a " << c.digestLength << "-byte hash";
         }
     }
     EXPECT_EQ(stub->m_signCalls, 0);
-    EXPECT_TRUE(stub->m_credentialWrites.empty()) << "a refusal asks for no PIN";
+    EXPECT_TRUE(stub->m_deposits.empty()) << "a refusal asks for no PIN";
 }
 
 // The mechanism is refused, before any PIN, for a key the plugin does not sign
@@ -1062,10 +1337,9 @@ TEST(LmRawCrypto, PreflightRefusesRsaPssForAKeyThatDoesNotSignIt)
 {
     namespace T = LibreSCRS::Agent::Test;
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
-    const auto status = [&](const std::shared_ptr<RecordingStubPlugin>& stub, const CertificateData& cert,
-                            const PssCase& c) {
-        return preflight({stub}, sha256Hex(cert.derBytes), c.mechanism, std::vector<std::uint8_t>(c.digestLength, 0x01),
-                         *session)
+    const auto status = [&](const std::shared_ptr<RecordingStubPlugin>& stub, const KeyedCert& cert, const PssCase& c) {
+        return preflightOn({stub}, sha256Hex(cert.derBytes), c.mechanism,
+                           std::vector<std::uint8_t>(c.digestLength, 0x01), *session)
             .status;
     };
 
@@ -1074,9 +1348,9 @@ TEST(LmRawCrypto, PreflightRefusesRsaPssForAKeyThatDoesNotSignIt)
     // A PACE card's plugin never reports the capability for its RSA key.
     auto paceStub = std::make_shared<RecordingStubPlugin>("pkcs15", plain);
     paceStub->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-    CertificateData ec;
+    KeyedCert ec;
     ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature");
-    ec.keyFID = std::uint16_t{0x47};
+    pairWithKey(ec, std::uint16_t{0x47});
     ec.canSignPss = true; // a plugin's mistake must not make an EC key sign RSA-PSS
     auto ecStub = std::make_shared<RecordingStubPlugin>("pkcs15", ec);
     for (const PssCase& c : kPssCases) {
@@ -1093,8 +1367,8 @@ TEST(LmRawCrypto, PreflightRefusesRsaPssForAKeyThatDoesNotSignIt)
     EXPECT_EQ(status(smallStub, small, kPssCases[2]), RawCryptoStatus::InvalidInput);
 
     EXPECT_EQ(plainStub->m_signCalls + paceStub->m_signCalls + ecStub->m_signCalls + smallStub->m_signCalls, 0);
-    EXPECT_TRUE(plainStub->m_credentialWrites.empty());
-    EXPECT_TRUE(smallStub->m_credentialWrites.empty());
+    EXPECT_TRUE(plainStub->m_deposits.empty());
+    EXPECT_TRUE(smallStub->m_deposits.empty());
 }
 
 // The operation hands the plugin exactly the RSA-PSS mechanism of the hash the
@@ -1150,13 +1424,13 @@ TEST(LmRawCrypto, AMarkedKeyAsksForConsentUnderRsaPssToo)
 
 namespace {
 
-CertificateData lkDeriveCert(bool canDerive, LibreSCRS::Agent::Test::PkeyPtr& keyOut)
+KeyedCert lkDeriveCert(bool canDerive, LibreSCRS::Agent::Test::PkeyPtr& keyOut)
 {
     namespace T = LibreSCRS::Agent::Test;
     keyOut = T::ecKey("P-384");
-    CertificateData cd;
+    KeyedCert cd;
     cd.derBytes = T::selfSignedCert(keyOut.get(), "LK", "critical,digitalSignature,keyAgreement");
-    cd.keyFID = std::uint16_t{0x47};
+    pairWithKey(cd, std::uint16_t{0x47});
     cd.canDerive = canDerive;
     return cd;
 }
@@ -1173,14 +1447,14 @@ TEST(LmRawCrypto, DeriveRunsEcdhRawOnTheResolvedKey)
     LibreSCRS::Secure::String pin{"654321"};
     const auto peer = T::encodedPublicPoint(T::ecKey("P-384").get());
 
-    const auto checked = preflight({stub}, sha256Hex(cd.derBytes), Mechanism::EcdhDerive, peer, *session);
+    const auto checked = preflightOn({stub}, sha256Hex(cd.derBytes), Mechanism::EcdhDerive, peer, *session);
     ASSERT_EQ(checked.status, RawCryptoStatus::Ok);
     ASSERT_TRUE(checked.key.has_value());
     const auto result = deriveRaw(*checked.key, Mechanism::EcdhDerive, peer, &pin, *session, LibreSCRS::CancelToken{});
     EXPECT_EQ(result.status, RawCryptoStatus::Ok);
     EXPECT_EQ(result.bytes, std::vector<std::uint8_t>(48, 0x5A));
     EXPECT_EQ(stub->m_lastDecipherMechanism, DecipherMechanism::ECDH_RAW);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 1u) << "deposited once, kept for an ordinary key's lease";
+    ASSERT_EQ(stub->m_deposits.size(), 1u) << "deposited once, kept for an ordinary key's lease";
 }
 
 // The secret is ceil(bits/8) bytes of the key's curve, as the wire promises
@@ -1232,7 +1506,7 @@ TEST(LmRawCrypto, PreflightRefusesAPointTheKeysCurveDoesNotHold)
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
     const auto id = sha256Hex(cd.derBytes);
     const auto good = T::encodedPublicPoint(T::ecKey("P-384").get());
-    EXPECT_EQ(preflight({stub}, id, Mechanism::EcdhDerive, good, *session).status, RawCryptoStatus::Ok);
+    EXPECT_EQ(preflightOn({stub}, id, Mechanism::EcdhDerive, good, *session).status, RawCryptoStatus::Ok);
     auto offCurve = good;
     offCurve.back() ^= 0x01;
     auto compressed = good;
@@ -1241,11 +1515,11 @@ TEST(LmRawCrypto, PreflightRefusesAPointTheKeysCurveDoesNotHold)
                                                      std::vector<std::uint8_t>(good.begin(), good.end() - 1),
                                                      T::encodedPublicPoint(T::ecKey("P-256").get())};
     for (const auto& point : bad) {
-        EXPECT_EQ(preflight({stub}, id, Mechanism::EcdhDerive, point, *session).status, RawCryptoStatus::InvalidInput)
+        EXPECT_EQ(preflightOn({stub}, id, Mechanism::EcdhDerive, point, *session).status, RawCryptoStatus::InvalidInput)
             << point.size();
     }
     EXPECT_EQ(stub->m_decipherCalls, 0);
-    EXPECT_TRUE(stub->m_credentialWrites.empty());
+    EXPECT_TRUE(stub->m_deposits.empty());
 }
 
 TEST(LmRawCrypto, PreflightRefusesDeriveOnAKeyThePluginCannotDriveWith)
@@ -1256,12 +1530,12 @@ TEST(LmRawCrypto, PreflightRefusesDeriveOnAKeyThePluginCannotDriveWith)
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
     const auto peer = T::encodedPublicPoint(T::ecKey("P-384").get());
     auto stub = std::make_shared<RecordingStubPlugin>("pkcs15", cd);
-    EXPECT_EQ(preflight({stub}, sha256Hex(cd.derBytes), Mechanism::EcdhDerive, peer, *session).status,
+    EXPECT_EQ(preflightOn({stub}, sha256Hex(cd.derBytes), Mechanism::EcdhDerive, peer, *session).status,
               RawCryptoStatus::InvalidInput);
     auto rsa = rsaCert(0x9A, false);
     rsa.canDerive = true;
     auto rsaStub = std::make_shared<RecordingStubPlugin>("opensc", rsa);
-    EXPECT_EQ(preflight({rsaStub}, sha256Hex(rsa.derBytes), Mechanism::EcdhDerive, peer, *session).status,
+    EXPECT_EQ(preflightOn({rsaStub}, sha256Hex(rsa.derBytes), Mechanism::EcdhDerive, peer, *session).status,
               RawCryptoStatus::InvalidInput);
 }
 
@@ -1282,8 +1556,8 @@ TEST(LmRawCrypto, ADeriveWithAnEmptyPinNeverReachesThePlugin)
                   .status,
               RawCryptoStatus::AuthFailed);
     EXPECT_EQ(stub->m_decipherCalls, 0);
-    for (const auto& write : stub->m_credentialWrites) {
-        EXPECT_EQ(write, (std::pair<std::string, bool>{"pin", true})) << "only erasures, never a deposit";
+    for (const auto& write : stub->m_deposits) {
+        EXPECT_EQ(write, (Deposit{kKeyPin, true})) << "only erasures, never a deposit";
     }
 }
 
@@ -1302,11 +1576,9 @@ TEST(LmRawCrypto, AMarkedKeysPinIsErasedAfterADerive)
                              *session, LibreSCRS::CancelToken{});
     EXPECT_EQ(r.status, RawCryptoStatus::Ok);
     EXPECT_TRUE(r.alwaysAuthenticate);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_EQ(stub->m_credentialWrites[0], (std::pair<std::string, bool>{"pin", false}))
-        << "the PIN is handed to the plugin for this derive";
-    EXPECT_EQ(stub->m_credentialWrites[1], (std::pair<std::string, bool>{"pin", true}))
-        << "and erased once the derive is done";
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_EQ(stub->m_deposits[0], (Deposit{kKeyPin, false})) << "the PIN is handed to the plugin for this derive";
+    EXPECT_EQ(stub->m_deposits[1], (Deposit{kKeyPin, true})) << "and erased once the derive is done";
 }
 
 // The card refused the PIN: it must not stay behind for the plugin to present again.
@@ -1324,6 +1596,6 @@ TEST(LmRawCrypto, ARefusedPinOnADeriveIsErased)
                         LibreSCRS::CancelToken{})
                   .status,
               RawCryptoStatus::AuthFailed);
-    ASSERT_EQ(stub->m_credentialWrites.size(), 2u);
-    EXPECT_EQ(stub->m_credentialWrites[1], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(stub->m_deposits.size(), 2u);
+    EXPECT_EQ(stub->m_deposits[1], (Deposit{kKeyPin, true}));
 }

@@ -5,7 +5,8 @@
 #include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // filterByCapability, CandidateList
+#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
+#include "operations/CardView.h"
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include "operations/FlowPrelude.h"
 #include "operations/LmRawCrypto.h"         // eraseDepositedPin
@@ -85,15 +86,10 @@ std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest&
     if (record == nullptr) {
         return std::unexpected(EntryError::UnknownCredential);
     }
-    // The seam addresses the card by the record's LABEL (ids are agent-local).
-    // Two same-label records are distinct ids on the wire but indistinguishable
-    // at the seam — the plugin would have to guess which PIN the user meant, so
-    // a mutation addressing a non-unique label is rejected at entry.
-    for (const auto& other : snapshot->records) {
-        if (&other != record && other.label == record->label) {
-            return std::unexpected(EntryError::AmbiguousCredential);
-        }
-    }
+    // The card is addressed by the record's PinId, never by its label: two
+    // PINs that share a label are two records under two ids, and each is
+    // reachable. Two records under ONE id are a fault of the listing, which
+    // already offers neither for a mutation (toCredentialRecords).
     return {};
 }
 
@@ -152,14 +148,6 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             return resultWith(FlowPrelude::openFailureOutcome(opened.code));
         }
         auto session = std::move(opened.session);
-        // Route the change across the PIN-management-capable candidate subset (the
-        // seam resolves the exact PIN by the record's label; empty here is fine —
-        // an all-unsupported list answers Unsupported). The snapshot's listing
-        // plugin goes FIRST: the mutation addresses a label minted by that
-        // plugin's listing, so another candidate must not intercept it.
-        const auto pinCandidates = prioritizeCandidate(
-            filterByCapability(opened.candidates, LibreSCRS::Plugin::CardCapabilities::PinManagement),
-            deps.snapshot->listPluginId);
 
         // Install the read credential provider so the plugin's changePIN can
         // self-activate the secure channel (CAN on a PACE card) on a cache miss.
@@ -171,13 +159,39 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         // publish (see IdentityReadFlow's identical field for the full
         // rationale).
         auto attempts = std::make_shared<AttemptContext>(deps.refusalGenerationAtPublish);
-        const auto providerGuard = FlowPrelude::installScopedReadProvider(
-            session, FlowPrelude::makeReadCredentialProvider(deps.cache, deps.prompter, deps.serializer, deps.phaseSink,
-                                                             deps.cardKey, deps.requester, deps.artifact, deps.token,
-                                                             attempts, prompterFailed));
+        const LibreSCRS::Auth::CredentialProvider provider = FlowPrelude::makeReadCredentialProvider(
+            deps.cache, deps.prompter, deps.serializer, deps.phaseSink, deps.cardKey, deps.requester, deps.artifact,
+            deps.token, attempts, prompterFailed);
+        const auto providerGuard = FlowPrelude::installScopedReadProvider(session, provider);
 
         if (deps.token.isCancelled()) {
             return resultWith(CredentialOutcome::UserCancelled);
+        }
+
+        // The change goes through the ONE plugin that decides for this PIN,
+        // before anyone is asked for a secret. Under the rules of secure
+        // messaging no list is read again -- the card gets the change and
+        // nothing else -- and that plugin is the one that decided the record
+        // in the listing. Otherwise it is the one that decides on the card in
+        // the reader now; a PIN that plugin set no longer lists, lists twice
+        // or reads apart from another is offered for no change.
+        CandidateList decidingPlugin;
+        if (record->listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates)) {
+            auto plugin = candidateNamed(opened.candidates, record->pinPluginId);
+            if (!plugin || !record->canChange) {
+                return resultWith(CredentialOutcome::Unsupported);
+            }
+            decidingPlugin.push_back(std::move(plugin));
+        } else {
+            const auto view = deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token);
+            if (deps.token.isCancelled()) {
+                return resultWith(CredentialOutcome::UserCancelled);
+            }
+            const auto decided = view->pin(record->pin);
+            if (!decided || !decided->record.canChange) {
+                return resultWith(CredentialOutcome::Unsupported);
+            }
+            decidingPlugin.push_back(decided->plugin);
         }
 
         // Collect the current + new PIN in one modal. The confirm re-entry never
@@ -226,19 +240,19 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             return resultWith(CredentialOutcome::MissingFields);
         }
 
-        // Drive the seam. The record's label selects the exact PIN (LM resolves it
-        // precisely — no silent fallback). The LM PINResult maps straight onto the
+        // Drive the seam. The record's PinId names the exact PIN (the one the
+        // plugin published for it — no silent fallback). The LM PINResult maps straight onto the
         // uniform mutation result, retriesLeft describing the presented (old) PIN.
         deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
         reachedCard = true; // ground truth: the card is now being contacted
         const auto lmResult =
-            deps.credentialManager.changePIN(*session, pinCandidates, record->label, *prompt.current, *prompt.newPin);
+            deps.credentialManager.changePIN(*session, decidingPlugin, record->pin, *prompt.current, *prompt.newPin);
         if (lmResult.outcome == LibreSCRS::Plugin::PINResultOutcome::Ok) {
-            // A signing PIN a plugin keeps deposited for this session is now
-            // the old one; presented again it would cost a retry per
-            // operation. Erase it (only the PIN; the CAN stays) so the next
-            // signature asks for the new one.
-            eraseDepositedPin(opened.candidates, *session);
+            // A value a plugin keeps deposited for this PIN on this session is
+            // now the old one; presented again it would cost a retry per
+            // operation. Erase it in every candidate (only this PIN; other
+            // PINs and the CAN stay) so the next signature asks for the new one.
+            eraseDepositedPin(opened.candidates, *session, record->pin);
         }
         return mapPinResult(lmResult);
     }();

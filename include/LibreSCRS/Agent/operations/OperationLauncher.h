@@ -51,6 +51,10 @@ namespace LibreSCRS::Agent::Operations {
 struct OperationSeams
 {
     std::shared_ptr<CardReader> reader;
+    /// Optional: the one read of a card for the sake of a key or a PIN. Left
+    /// out, the launcher substitutes the production LmCardViewSource -- it is
+    /// stateless and decides with the same resolution in every host.
+    std::shared_ptr<CardViewSource> cardViews;
     std::shared_ptr<CertificateReader> certReader;
     std::shared_ptr<TrustVerifier> trustVerifier;
     std::shared_ptr<Signer> signer;

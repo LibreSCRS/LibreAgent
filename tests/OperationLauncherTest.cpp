@@ -29,10 +29,13 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include "fakes/FakeAuthorizer.h"
+#include "fakes/FakeCardViewSource.h"
 #include "fakes/FakeCredentialDepositor.h"
 #include "fakes/FakeCredentialManager.h"
 #include "fakes/FakePrompter.h"
 #include "fakes/ScratchDir.h"
+#include "fakes/SigningCardFixture.h"
+#include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 
 #include <gtest/gtest.h>
@@ -58,8 +61,17 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Every card here is the signing card: an operation that resolves a key finds
+// the one the requests name.
 class NeutralResolver final : public CapabilityResolver
-{};
+{
+public:
+    std::vector<std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>>
+    resolveCandidates(std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) override
+    {
+        return SigningCard::candidates();
+    }
+};
 
 class StubReader final : public CardReader
 {
@@ -83,7 +95,7 @@ public:
 class StubCertReader final : public CertificateReader
 {
 public:
-    CertReadOutcome read(LibreSCRS::SmartCard::CardSession&, const CandidateList&, LibreSCRS::CancelToken) override
+    CertReadOutcome read(const CardView&) override
     {
         return {};
     }
@@ -101,7 +113,7 @@ public:
 class StubSigner final : public Signer
 {
 public:
-    SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams&, const CandidateList&,
+    SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams&, const ResolvedKey&,
                      LibreSCRS::Auth::CredentialProvider, LibreSCRS::CancelToken) override
     {
         return {};
@@ -116,7 +128,7 @@ public:
 class CanThenPinSigner final : public Signer
 {
 public:
-    SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams&, const CandidateList&,
+    SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams&, const ResolvedKey&,
                      LibreSCRS::Auth::CredentialProvider credentials, LibreSCRS::CancelToken) override
     {
         using Status = LibreSCRS::Auth::CredentialResult::Status;
@@ -226,6 +238,7 @@ protected:
     {
         return OperationSeams{
             .reader = reader,
+            .cardViews = cardViews,
             .certReader = certReader,
             .trustVerifier = trustVerifier,
             .signer = signer,
@@ -313,13 +326,17 @@ protected:
                 -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
                 return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
             },
-            [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) { return CandidateList{}; });
+            // The card offers the key the requests name: the flow resolves it
+            // before it asks the signer.
+            [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) {
+                return SigningCard::candidates();
+            });
     }
 
     static SignParams someParams()
     {
         SignParams params;
-        params.certId = "cert-1";
+        params.certId = SigningCard::certId();
         params.inputDocument = {0x25, 0x50, 0x44, 0x46};
         params.format = "pades";
         return params;
@@ -329,6 +346,7 @@ protected:
     FakeAuthorizer authorizer;
     std::shared_ptr<FakePrompter> prompter = std::make_shared<FakePrompter>();
     std::shared_ptr<StubReader> reader = std::make_shared<StubReader>();
+    std::shared_ptr<FakeCardViewSource> cardViews = std::make_shared<FakeCardViewSource>();
     std::shared_ptr<StubCertReader> certReader = std::make_shared<StubCertReader>();
     std::shared_ptr<StubTrustVerifier> trustVerifier = std::make_shared<StubTrustVerifier>();
     std::shared_ptr<StubSigner> signer = std::make_shared<StubSigner>();
@@ -406,9 +424,10 @@ TEST_F(OperationLauncherTest, AReadCertificatesGetsEveryDependency)
     auto holder = makeHolder();
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ReadCertificates{});
-    auto& [dHolder, dCertReader, dTrustVerifier, dPrompter, dSerializer, dCredentials, dReadCache, dCardKey,
+    auto& [dHolder, dCardViews, dCertReader, dTrustVerifier, dPrompter, dSerializer, dCredentials, dReadCache, dCardKey,
            dReaderName, dRequester, dArtifact, dRefusalGeneration] = deps;
     EXPECT_EQ(dHolder, holder.get());
+    EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dCertReader, certReader.get());
     EXPECT_EQ(&dTrustVerifier, trustVerifier.get());
     EXPECT_EQ(&dPrompter, prompter.get());
@@ -446,9 +465,10 @@ TEST_F(OperationLauncherTest, ASignGetsEveryDependency)
     auto holder = makeHolder();
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::Sign{.params = someParams()});
-    auto& [dHolder, dSigner, dPrompter, dSerializer, dCredentials, dCardKey, dReaderName, dRequester, dParams,
-           dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dSigner, dPrompter, dSerializer, dCredentials, dCardKey, dReaderName, dRequester,
+           dParams, dRefusalGeneration] = deps;
     EXPECT_EQ(dHolder, holder.get());
+    EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dSigner, signer.get());
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
@@ -457,7 +477,7 @@ TEST_F(OperationLauncherTest, ASignGetsEveryDependency)
     EXPECT_EQ(dRefusalGeneration.value(), core->credentialCache().refusalGenerationFor(kCardKey));
     EXPECT_EQ(dReaderName, kReader);
     EXPECT_EQ(dRequester, "firefox");
-    EXPECT_EQ(dParams.certId, "cert-1");
+    EXPECT_EQ(dParams.certId, SigningCard::certId());
     EXPECT_EQ(dParams.inputDocument, someParams().inputDocument);
     EXPECT_EQ(dParams.format, "pades");
 }
@@ -470,9 +490,10 @@ TEST_F(OperationLauncherTest, ASignBatchGetsEveryDependency)
                                               {.displayName = "b.pdf", .bytes = {2}}};
     auto deps = launcher->depsFor(holder.get(), target,
                                   OperationLauncher::SignBatch{.params = someParams(), .documents = documents});
-    auto& [dHolder, dSigner, dPrompter, dSerializer, dCredentials, dCardKey, dReaderName, dRequester, dParams,
-           dDocuments, dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dSigner, dPrompter, dSerializer, dCredentials, dCardKey, dReaderName, dRequester,
+           dParams, dDocuments, dRefusalGeneration] = deps;
     EXPECT_EQ(dHolder, holder.get());
+    EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dSigner, signer.get());
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
@@ -481,7 +502,7 @@ TEST_F(OperationLauncherTest, ASignBatchGetsEveryDependency)
     EXPECT_EQ(dRefusalGeneration.value(), core->credentialCache().refusalGenerationFor(kCardKey));
     EXPECT_EQ(dReaderName, kReader);
     EXPECT_EQ(dRequester, "firefox");
-    EXPECT_EQ(dParams.certId, "cert-1");
+    EXPECT_EQ(dParams.certId, SigningCard::certId());
     ASSERT_EQ(dDocuments.size(), 2u);
     EXPECT_EQ(dDocuments[1].displayName, "b.pdf");
 }
@@ -491,9 +512,10 @@ TEST_F(OperationLauncherTest, AListCredentialsGetsEveryDependency)
     auto holder = makeHolder();
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ListCredentials{});
-    auto& [dHolder, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dCardKey, dReaderName, dRequester,
-           dArtifact, dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dCardKey, dReaderName,
+           dRequester, dArtifact, dRefusalGeneration] = deps;
     EXPECT_EQ(dHolder, holder.get());
+    EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dCredentials, credentials.get());
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
@@ -518,9 +540,10 @@ TEST_F(OperationLauncherTest, AManagePinGetsEveryDependency)
             .request = PinManageRequest{.cardKey = kCardKey, .pinId = "pin-1", .verb = "change", .activateKey = false},
             .snapshot = snapshot,
         });
-    auto& [dHolder, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey, dReaderName,
-           dRequester, dArtifact, dRequest, dSnapshot, dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey,
+           dReaderName, dRequester, dArtifact, dRequest, dSnapshot, dRefusalGeneration] = deps;
     EXPECT_EQ(dHolder, holder.get());
+    EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dCredentials, credentials.get());
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
@@ -542,9 +565,10 @@ TEST_F(OperationLauncherTest, AnActivateSigningKeyGetsEveryDependency)
     auto holder = makeHolder();
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ActivateSigningKey{});
-    auto& [dHolder, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey, dReaderName,
-           dRequester, dArtifact, dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey,
+           dReaderName, dRequester, dArtifact, dRefusalGeneration] = deps;
     EXPECT_EQ(dHolder, holder.get());
+    EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dCredentials, credentials.get());
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
@@ -578,12 +602,18 @@ TEST_F(OperationLauncherTest, EverySeamButTheDepositorIsRequired)
     auto deps = noRegistry.depsFor(holder.get(), target, OperationLauncher::ReadIdentity{});
     EXPECT_NE(dynamic_cast<NullCredentialDepositor*>(&deps.depositor), nullptr)
         << "without a registry a renegotiated read deposits nothing, through a well-formed seam";
+
+    const OperationLauncher noCardViews(*core, without(&OperationSeams::cardViews));
+    auto signDeps = noCardViews.depsFor(holder.get(), target, OperationLauncher::Sign{.params = someParams()});
+    EXPECT_NE(dynamic_cast<LmCardViewSource*>(&signDeps.cardViews), nullptr)
+        << "a host that names no card-view seam reads the card with the production resolution";
 }
 
 TEST_F(OperationLauncherTest, TheProductionSeamsAreTheMiddlewareOnes)
 {
     const OperationSeams production = OperationSeams::production(*core, nullptr);
     EXPECT_NE(dynamic_cast<LmCardReader*>(production.reader.get()), nullptr);
+    EXPECT_NE(dynamic_cast<LmCardViewSource*>(production.cardViews.get()), nullptr);
     EXPECT_NE(dynamic_cast<LmCertificateReader*>(production.certReader.get()), nullptr);
     EXPECT_NE(dynamic_cast<LmTrustVerifier*>(production.trustVerifier.get()), nullptr);
     EXPECT_NE(dynamic_cast<LmSigner*>(production.signer.get()), nullptr);

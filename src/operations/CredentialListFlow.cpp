@@ -4,15 +4,18 @@
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // filterByCapability
+#include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 #include <LibreSCRS/Agent/operations/OperationBase.h> // OperationPhase enum
-#include <LibreSCRS/Plugin/PluginTypes.h>             // CardCapabilities
+#include <LibreSCRS/Logging.h>
+#include <LibreSCRS/Plugin/PluginTypes.h> // CardCapabilities
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <stdexcept> // std::runtime_error (mapper unrepresentable-data throws)
 #include <utility>
+#include <vector>
 
 namespace LibreSCRS::Agent::Operations {
 
@@ -64,10 +67,9 @@ CredentialListFlow::Result CredentialListFlow::run()
         return makeError(opened.code, "op.open_failed", std::move(opened.msgFallback));
     }
     auto session = std::move(opened.session);
-    // Thread the resolved candidate list forward; the credential list routes
-    // across the PIN-management-capable subset (lazy fallback in the seam).
+    // Every plugin of the card goes to the card view; which of them reads a
+    // list is decided there.
     auto candidates = std::move(opened.candidates);
-    auto credCands = filterByCapability(candidates, LibreSCRS::Plugin::CardCapabilities::PinManagement);
 
     // Set true by the credential provider iff a prompt fails because the prompter
     // UI broke / was absent (NOT cancellation, NOT a wrong-but-collected secret);
@@ -91,25 +93,26 @@ CredentialListFlow::Result CredentialListFlow::run()
     // Install with a UAF scope guard: the provider captures the per-op phaseSink
     // by reference, but `session` is owned by the CardSessionHolder and outlives
     // this flow (see FlowPrelude::installScopedReadProvider).
-    const auto providerGuard = FlowPrelude::installScopedReadProvider(
-        session, FlowPrelude::makeReadCredentialProvider(
-                     m_deps.cache, m_deps.prompter, m_deps.serializer, m_deps.phaseSink, m_deps.cardKey,
-                     m_deps.requester, m_deps.artifact, m_deps.token, attempts, prompterFailed, promptCancelled,
-                     /*providerMarkedWrong=*/{}, /*offerMrzAlternative=*/false,
-                     /*mrzChoice=*/{}, entryExpired, helperTooOld));
+    const LibreSCRS::Auth::CredentialProvider provider = FlowPrelude::makeReadCredentialProvider(
+        m_deps.cache, m_deps.prompter, m_deps.serializer, m_deps.phaseSink, m_deps.cardKey, m_deps.requester,
+        m_deps.artifact, m_deps.token, attempts, prompterFailed, promptCancelled,
+        /*providerMarkedWrong=*/{}, /*offerMrzAlternative=*/false,
+        /*mrzChoice=*/{}, entryExpired, helperTooOld);
+    const auto providerGuard = FlowPrelude::installScopedReadProvider(session, provider);
 
     if (m_deps.token.isCancelled()) {
         return makeCancelled();
     }
     m_deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
     m_deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Reading));
-    // The seam lists the active applet's PIN credentials on the same held
-    // session (lazy fallback across candidates; a throwing candidate is skipped
-    // and an all-empty result comes back as an empty vector). toCredentialRecord
+    // The card view lists the PINs on the same held session: the PINs of the
+    // first plugin that lists any, each as the plugin that decides for it
+    // publishes it (a plugin whose read throws lists nothing). toCredentialRecord
     // may throw on malformed guidance/length bounds — that is caught below and
     // mapped to an Error result, so a single unrepresentable field fails this op
     // cleanly rather than escaping into the Operation's exception funnel.
-    auto listing = m_deps.credentials.list(*session, credCands);
+    const auto view = m_deps.cardViews.readForPinManagement(session, candidates, provider, m_deps.token);
+    auto listing = m_deps.credentials.list(*view);
     if (m_deps.token.isCancelled()) {
         return makeCancelled();
     }
@@ -140,15 +143,12 @@ CredentialListFlow::Result CredentialListFlow::run()
     }
 
     CredentialSnapshot snapshot;
-    // Bind the snapshot to the candidate whose non-empty getPINList produced
-    // it: the mutation flows route to this plugin first, so the plugin that
-    // minted the id/label namespace answers a mutation addressed against it.
-    snapshot.listPluginId = std::move(listing.pluginId);
-    snapshot.records.reserve(listing.entries.size());
     try {
-        for (const auto& entry : listing.entries) {
-            snapshot.records.push_back(toCredentialRecord(entry));
-        }
+        // Each record is named by its PinId and carries the state of the one
+        // key it protects, from the keys the listing plugin describes. Two
+        // entries under one PinId are listed and offered for no mutation.
+        snapshot.records = toCredentialRecords(listing.entries, listing.keys);
+        recordDecisions(snapshot.records, *view);
     } catch (const std::runtime_error&) {
         // A field carried plugin data the wire record cannot represent: an
         // out-of-range length bound (narrowLengthToInt -> std::overflow_error).
@@ -156,9 +156,12 @@ CredentialListFlow::Result CredentialListFlow::run()
         // escape.
         return makeError(ErrorCode::ParseError, "op.read_failed", "Malformed credential metadata");
     }
-    // Suffix colliding synthesized ids so every record id is unique within the
-    // snapshot (stable per card session for equal list order).
-    disambiguateCredentialIds(snapshot.records);
+    // A PIN whose PinId has no name is not listed. The count only: nothing
+    // read off the card goes to the log.
+    if (snapshot.records.size() < listing.entries.size()) {
+        log::warnf("credential list: {} PIN(s) without a name left out",
+                   listing.entries.size() - snapshot.records.size());
+    }
 
     // Hand the freshly-read snapshot to the per-card cache, which stamps it with
     // the next monotonic version; carry that version into the returned snapshot so
@@ -175,6 +178,23 @@ CredentialListFlow::Result CredentialListFlow::run()
         .msgKey = "op.ok",
         .msgFallback = "Read completed",
     };
+}
+
+void recordDecisions(std::vector<CredentialRecord>& records, const CardView& view)
+{
+    for (auto& record : records) {
+        record.listedUnderSecureMessaging = view.underSecureMessagingRules();
+        if (const auto pin = view.pin(record.pin)) {
+            record.pinPluginId = pin->plugin->pluginId();
+        }
+        if (record.activationKey) {
+            const auto key = std::ranges::find_if(
+                view.keys(), [&](const ListedKey& listed) { return listed.record.id == *record.activationKey; });
+            if (key != view.keys().end() && key->plugin) {
+                record.keyPluginId = key->plugin->pluginId();
+            }
+        }
+    }
 }
 
 } // namespace LibreSCRS::Agent::Operations

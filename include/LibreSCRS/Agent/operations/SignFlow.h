@@ -30,6 +30,9 @@ struct SignFlowDeps
     // Per-reader shared-session holder: the flow acquires the (reused) session +
     // resolved candidate plugin list from it instead of opening fresh each run.
     CardSessionHolder& holder;
+    // The one read of the card for the sake of a key or a PIN: the flow
+    // hands it every plugin of the card, the resolution decides the rest.
+    CardViewSource& cardViews;
     Signer& signer;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;

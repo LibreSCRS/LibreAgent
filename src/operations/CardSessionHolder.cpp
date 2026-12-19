@@ -47,10 +47,10 @@ std::expected<AcquiredCard, LibreSCRS::SmartCard::OpenError> CardSessionHolder::
 
 void CardSessionHolder::eraseCredentials() noexcept
 {
-    // clearCredentials is the only eraser of the per-session state the
-    // candidate plugins cache: a deposited eSign PIN (the hash-on-card
-    // raw-sign path stores it via setCredentials("pin")), an emrtd CAN/MRZ
-    // stash, and the pkcs15 requiresPace flag. It runs only at the end of a
+    // clearCredentials is the only eraser of the WHOLE per-session state the
+    // candidate plugins cache: every key's PIN deposited for a raw operation
+    // (depositPin; an operation erases only its own PIN's deposit), an emrtd
+    // CAN/MRZ stash, and the pkcs15 requiresPace flag. It runs only at the end of a
     // session's use -- card removal, idle close, demote -- never between ops
     // within a lease, so within-lease multi-sign consent caching is preserved.
     // const_cast: clearCredentials is non-const but plugins hold the state in

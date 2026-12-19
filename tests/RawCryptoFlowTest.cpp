@@ -15,8 +15,12 @@
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum, OperationPhaseSink
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
+#include <LibreSCRS/Agent/operations/RateLimiter.h>
 #include "operations/LmRawCrypto.h" // bindLmRawCrypto
 #include "operations/RawCryptoFlow.h"
+#include "operations/CardView.h"
+#include "fakes/ScriptedCardPlugin.h" // BareCardPlugin
+#include "util/Sha256Hex.h"
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
@@ -25,16 +29,22 @@
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/LocalizedText.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <chrono>
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -137,6 +147,93 @@ public:
     std::vector<std::uint32_t> phases;
 };
 
+// The PIN that protects the card's key unless a test says otherwise, and the
+// text the lease knows it by.
+const LibreSCRS::Plugin::PinId kUserPin{0x81, LibreSCRS::Plugin::PinScope::Global, {}};
+const std::string kUserPinId = "0x81";
+
+// The card each read finds: one key, offered through one certificate, under
+// keyPin (none: a key the card uses without a PIN) -- the PIN check itself is
+// the operation's, modelled by the harness. Each read finds a key of its own
+// (1, 2, ...), so a test can tell which read an operation ran on. A test adds
+// more keys, each through its own certificate and under its own PIN, in
+// otherKeys.
+class NumberingCardViewSource final : public CardViewSource
+{
+public:
+    explicit NumberingCardViewSource(const std::vector<std::uint8_t>& certificateDer) : m_der(certificateDer) {}
+
+    int reads = 0;
+    std::optional<LibreSCRS::Plugin::PinId> keyPin = kUserPin;
+    struct OtherKey
+    {
+        std::vector<std::uint8_t> certificateDer;
+        std::optional<LibreSCRS::Plugin::PinId> pin;
+        std::uint8_t keyByte = 0; // the key's id is filled with it
+    };
+    std::vector<OtherKey> otherKeys;
+    // Read number (1, 2, ...) -> the PIN the primary key is under on that read.
+    std::map<int, std::optional<LibreSCRS::Plugin::PinId>> keyPinOnRead;
+
+    std::shared_ptr<const CardView> read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
+                                         const CandidateList&, LibreSCRS::Auth::CredentialProvider,
+                                         LibreSCRS::CancelToken) override
+    {
+        ++reads;
+        CardView::PluginView view;
+        view.plugin = m_plugin;
+        const auto add = [&view](const std::vector<std::uint8_t>& der,
+                                 const std::optional<LibreSCRS::Plugin::PinId>& pin, std::uint8_t keyByte) {
+            LibreSCRS::Plugin::CertificateData cd;
+            cd.pairing = LibreSCRS::Plugin::Pairing::Proven;
+            cd.key.emplace().bytes.fill(keyByte);
+            cd.derBytes = der;
+            LibreSCRS::Plugin::KeyData key;
+            key.id = *cd.key;
+            key.protection = pin ? LibreSCRS::Plugin::KeyProtection::Pin : LibreSCRS::Plugin::KeyProtection::None;
+            key.pin = pin;
+            if (pin) {
+                // The plugin lists the PIN it names, as a plugin that
+                // presents PINs does.
+                LibreSCRS::Plugin::PinStatusEntry listed;
+                listed.id = *pin;
+                listed.protects.push_back(key.id);
+                view.pins.push_back(std::move(listed));
+            }
+            view.certificates.push_back(std::move(cd));
+            view.keys.push_back(std::move(key));
+        };
+        const auto onThisRead = keyPinOnRead.find(reads);
+        add(m_der, onThisRead != keyPinOnRead.end() ? onThisRead->second : keyPin, static_cast<std::uint8_t>(reads));
+        for (const auto& other : otherKeys) {
+            add(other.certificateDer, other.pin, other.keyByte);
+        }
+        return std::make_shared<const CardView>(std::vector{std::move(view)}, CardView::ReadFacts{});
+    }
+    std::shared_ptr<const CardView> readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
+                                                              const CandidateList&, LibreSCRS::Auth::CredentialProvider,
+                                                              LibreSCRS::CancelToken) override
+    {
+        ADD_FAILURE() << "a raw operation lists no certificates";
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+    std::shared_ptr<const CardView> readForPinManagement(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
+                                                         const CandidateList&, LibreSCRS::Auth::CredentialProvider,
+                                                         LibreSCRS::CancelToken) override
+    {
+        ADD_FAILURE() << "a raw operation lists no PINs";
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+
+private:
+    const std::vector<std::uint8_t>& m_der;
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> m_plugin = std::make_shared<BareCardPlugin>(
+        "raw-card", LibreSCRS::Plugin::CardCapabilities::PKI | LibreSCRS::Plugin::CardCapabilities::PinManagement);
+};
+
+// The body of the card's certificate when a test names none.
+const std::vector<std::uint8_t> kSomeCertificate{0x30, 0x03, 0x02, 0x01, 0x01};
+
 struct Harness
 {
     std::optional<LibreSCRS::SmartCard::OpenError> failWith;
@@ -162,8 +259,14 @@ struct Harness
     bool sawPin = false;         // last verifying op saw a non-empty PIN
     bool sawNullPinOnce = false; // an op ran with null PIN (already-verified lease)
 
-    // Lease verified state (mirrors LeaseManager's per-lease boolean).
-    bool pinVerified = false;
+    // Lease verified state (mirrors LeaseManager's per-lease set): the PINs,
+    // by pinId, an operation of the lease has presented with success.
+    std::set<std::string> lease;
+    // Every pinId the flow asked the lease about, marked or cleared.
+    std::vector<std::string> leaseAsked;
+    std::vector<std::string> leaseMarked;
+    std::vector<std::string> leaseCleared;
+    int leaseAnyCalls = 0;
 
     // Models the on-card channel's verified state — DISTINCT from the lease
     // boolean. The held opensc channel persists the PIN-verified state until the
@@ -184,21 +287,26 @@ struct Harness
     bool keyAlwaysAuthenticates = false;
     // The host's prompt gate (the broker's per-caller limiter in production).
     bool promptAllowed = true;
-    int allowPromptCalls = 0;
+    int allowPromptCalls = 0; // prompts charged
+    int budgetCalls = 0;      // budget asked without a charge
+    // Set: the gate is this limiter (as the broker's), not promptAllowed.
+    RateLimiter* limiter = nullptr;
     bool wireGate = true; // false: the host hands the flow no prompt gate at all
     int sessionOpens = 0; // card-session opens the holder's factory served
-    // The injected preflight: resolves a key (or refuses) the way
-    // LmRawCrypto::preflight does, before any prompt.
+    // The injected preflight: refuses a request the key cannot take, the
+    // way LmRawCrypto::preflight does, before any prompt.
     RawCryptoStatus preflightStatus = RawCryptoStatus::Ok;
     int preflightCalls = 0;
     std::optional<Mechanism> preflightMechanism;
     std::optional<Mechanism> opMechanism;
     bool wirePreflight = true; // false: the host hands the flow no preflight at all
-    // The key file each operation was handed. Each preflight resolves a key of
-    // its own (file 1, 2, ...), so a test can tell which resolution reached it.
-    std::vector<std::uint16_t> opKeyFIDs;
-    // The certificate the preflight resolves the key with (empty: none).
-    std::vector<std::uint8_t> keyCertDer;
+    // The key each operation was handed. Each read of the card finds a key of
+    // its own (1, 2, ...), so a test can tell which resolution reached it.
+    std::vector<std::uint8_t> opKeys;
+    std::vector<bool> opGotPin; // per operation: it was handed a PIN
+    // The certificate the key is offered through.
+    std::vector<std::uint8_t> keyCertDer = kSomeCertificate;
+    NumberingCardViewSource cardViews{keyCertDer};
     std::string lastOp;    // which terminal the flow called: "sign", "decrypt" or "derive"
     std::string unwiredOp; // "sign", "decrypt" or "derive": the host hands the flow no such op
     // Production LM calls the provider the flow installed from INSIDE the
@@ -210,35 +318,42 @@ struct Harness
 
     RawCryptoPreflightOp preflightOp()
     {
-        return [this](const CandidateList&, const std::string&, Mechanism m, std::span<const std::uint8_t>,
-                      LibreSCRS::SmartCard::CardSession&) -> RawCryptoPreflight {
+        return [this](const ResolvedKey&, Mechanism m, std::span<const std::uint8_t>,
+                      LibreSCRS::SmartCard::CardSession&) -> RawCryptoStatus {
             ++preflightCalls;
             preflightMechanism = m;
             if (onPreflight) {
                 onPreflight();
             }
-            if (preflightStatus != RawCryptoStatus::Ok) {
-                return RawCryptoPreflight{.status = preflightStatus, .key = std::nullopt};
-            }
-            LibreSCRS::Plugin::CertificateData cd;
-            cd.keyFID = static_cast<std::uint16_t>(preflightCalls);
-            cd.derBytes = keyCertDer;
-            return RawCryptoPreflight{.status = RawCryptoStatus::Ok,
-                                      .key = SigningSelection{.plugin = nullptr, .cert = std::move(cd)}};
+            return preflightStatus;
         };
+    }
+
+    // Set: the certId the next flow's request names instead of certId().
+    std::string requestCertId;
+
+    // The certId the requests name: that of the card's certificate.
+    [[nodiscard]] std::string certId() const
+    {
+        return sha256Hex(keyCertDer);
     }
 
     RawCryptoOp op(std::string name = "sign")
     {
-        return [this, name = std::move(name)](const SigningSelection& key, Mechanism m, std::span<const std::uint8_t>,
+        return [this, name = std::move(name)](const ResolvedKey& key, Mechanism m, std::span<const std::uint8_t>,
                                               const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession&,
                                               LibreSCRS::CancelToken) -> RawCryptoResult {
             lastOp = name;
             opMechanism = m;
-            opKeyFIDs.push_back(key.cert.keyFID.value_or(0));
+            opKeys.push_back(key.record.id.bytes.front());
             ++opCalls;
             if (onOp) {
                 onOp();
+            }
+            opGotPin.push_back(pin != nullptr);
+            if (key.record.protection == LibreSCRS::Plugin::KeyProtection::None) {
+                // The card uses the key without a PIN: nothing is verified.
+                return opResult;
             }
             if (keyAlwaysAuthenticates && pin == nullptr) {
                 return RawCryptoResult{RawCryptoStatus::ConsentRequired, {}, true};
@@ -280,26 +395,51 @@ struct Harness
         holder = makeHolder(failWith, candidates, [this] { ++sessionOpens; });
         return RawCryptoFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .prompter = prompter,
             .serializer = serializer,
             .cache = cache,
             .phaseSink = phaseSink,
             .cardKey = "card-A",
             .requester = "test-client",
-            .certId = "abc123",
+            .certId = requestCertId.empty() ? certId() : requestCertId,
             .preflight = wirePreflight ? preflightOp() : RawCryptoPreflightOp{},
             .signOp = unwiredOp == "sign" ? RawCryptoOp{} : op("sign"),
             .decryptOp = unwiredOp == "decrypt" ? RawCryptoOp{} : op("decrypt"),
             .deriveOp = unwiredOp == "derive" ? RawCryptoOp{} : op("derive"),
             .token = source.token(),
-            .isPinVerified = [this]() { return pinVerified; },
-            .markPinVerified = [this]() { pinVerified = true; },
-            .clearPinVerified = [this]() { pinVerified = false; },
+            .anyPinVerified =
+                [this]() {
+                    ++leaseAnyCalls;
+                    return !lease.empty();
+                },
+            .isPinVerified =
+                [this](const std::string& pinId) {
+                    leaseAsked.push_back(pinId);
+                    return lease.contains(pinId);
+                },
+            .markPinVerified =
+                [this](const std::string& pinId) {
+                    leaseMarked.push_back(pinId);
+                    lease.insert(pinId);
+                },
+            .clearPinVerified =
+                [this](const std::string& pinId) {
+                    leaseCleared.push_back(pinId);
+                    lease.erase(pinId);
+                },
             .allowPrompt = wireGate ? std::function<bool()>{[this]() {
                 ++allowPromptCalls;
-                return promptAllowed;
+                return limiter != nullptr ? limiter->allow(LibreSCRS::Agent::CallerToken{"test-client"})
+                                          : promptAllowed;
             }}
                                     : std::function<bool()>{},
+            .promptBudgetLeft = wireGate ? std::function<bool()>{[this]() {
+                ++budgetCalls;
+                return limiter != nullptr ? limiter->wouldAllow(LibreSCRS::Agent::CallerToken{"test-client"})
+                                          : promptAllowed;
+            }}
+                                         : std::function<bool()>{},
             // Read from the cache here, the way OperationLauncher::depsFor does at publish.
             .refusalGenerationAtPublish =
                 LibreSCRS::Agent::PublishedRefusalGeneration{cache.refusalGenerationFor("card-A")},
@@ -379,7 +519,7 @@ TEST(RawCryptoFlow, WrongPinFromTheCardMapsAuthFailed)
     EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::AuthFailed);
     EXPECT_EQ(h.cache.refusalGenerationFor("card-A"), 1U) << "evicting the secrets keeps the card's refusal history";
     EXPECT_EQ(h.verifyCalls, 1) << "the verify ran on the real path";
-    EXPECT_FALSE(h.pinVerified) << "a failed verify must NOT mark the lease verified";
+    EXPECT_FALSE(h.lease.contains(kUserPinId)) << "a failed verify must NOT mark the lease verified";
 }
 
 TEST(RawCryptoFlow, FirstOpVerifiesThenSubsequentOpsSkipTheReprompt)
@@ -396,10 +536,10 @@ TEST(RawCryptoFlow, FirstOpVerifiesThenSubsequentOpsSkipTheReprompt)
     EXPECT_EQ(flow1.runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 1);
     EXPECT_EQ(h.verifyCalls, 1);
-    EXPECT_TRUE(h.pinVerified) << "a successful verify+op marks the lease verified";
+    EXPECT_TRUE(h.lease.contains(kUserPinId)) << "a successful verify+op marks the lease verified";
     EXPECT_TRUE(h.channelVerified) << "the verify armed the held channel";
 
-    auto flow2 = h.make(); // new flow object, SAME lease state (pinVerified true)
+    auto flow2 = h.make(); // new flow object, SAME lease state (the PIN verified)
     EXPECT_EQ(flow2.runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 1) << "no re-prompt on a verified lease";
     EXPECT_EQ(h.verifyCalls, 1) << "no re-verify on a verified lease";
@@ -411,7 +551,7 @@ TEST(RawCryptoFlow, RecoversWhenTheHeldChannelDropsUnderAVerifiedLease)
     // The desync wedge + recovery: the lease idle-timeout (10 min) is much
     // longer than the holder's idle-close (45s), so a held channel can be silently
     // dropped + reacquired FRESH (unverified) while the lease boolean still says
-    // pinVerified. The next op skips the verify (null PIN), the fresh channel's
+    // the PIN verified. The next op skips the verify (null PIN), the fresh channel's
     // on-card PSO fails security-status -> LM folds it to CardError (NOT
     // AuthFailed). Without recovery this wedges forever (the lease stays verified,
     // the host revokes only on AuthFailed). The flow must instead treat a
@@ -423,7 +563,7 @@ TEST(RawCryptoFlow, RecoversWhenTheHeldChannelDropsUnderAVerifiedLease)
     // First op: prompt + verify + mark verified (arms the channel + the lease).
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 1);
-    EXPECT_TRUE(h.pinVerified);
+    EXPECT_TRUE(h.lease.contains(kUserPinId));
     EXPECT_TRUE(h.channelVerified);
 
     // The holder idle-closes between ops: the NEXT null-PIN op sees a fresh,
@@ -437,7 +577,7 @@ TEST(RawCryptoFlow, RecoversWhenTheHeldChannelDropsUnderAVerifiedLease)
     EXPECT_EQ(r.bytes, (std::vector<std::uint8_t>{'S', 'I', 'G'}));
     EXPECT_EQ(h.prompter.pinCalls, 2) << "recovery raised exactly one fresh PIN prompt";
     EXPECT_GE(h.verifyCalls, 2) << "the retry re-verified the PIN on-card";
-    EXPECT_TRUE(h.pinVerified) << "the successful retry re-marks the lease verified";
+    EXPECT_TRUE(h.lease.contains(kUserPinId)) << "the successful retry re-marks the lease verified";
 }
 
 TEST(RawCryptoFlow, RecoveryRetryThatStillFailsSurfacesTheError)
@@ -450,14 +590,14 @@ TEST(RawCryptoFlow, RecoveryRetryThatStillFailsSurfacesTheError)
     Harness h;
     h.cardPin = "1234";
     // Prime a verified lease (no on-card op yet — set the lease boolean directly).
-    h.pinVerified = true;
+    h.lease.insert(kUserPinId);
     h.channelVerified = false;                                    // channel already dropped (idle-close)
     h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}}; // a card that keeps failing
 
     auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
     EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::CardError);
     EXPECT_EQ(h.prompter.pinCalls, 1) << "exactly one recovery prompt, then give up";
-    EXPECT_FALSE(h.pinVerified) << "the lease was cleared on the verify-state-loss path";
+    EXPECT_FALSE(h.lease.contains(kUserPinId)) << "the lease was cleared on the verify-state-loss path";
 }
 
 TEST(RawCryptoFlow, AKeyTheCardMarksAsksForThePinOnEverySignature)
@@ -467,7 +607,7 @@ TEST(RawCryptoFlow, AKeyTheCardMarksAsksForThePinOnEverySignature)
     Harness h;
     h.keyAlwaysAuthenticates = true;
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
-    EXPECT_FALSE(h.pinVerified) << "a per-operation key must not mark the lease verified";
+    EXPECT_FALSE(h.lease.contains(kUserPinId)) << "a per-operation key must not mark the lease verified";
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 2) << "two signatures, two prompts";
     EXPECT_EQ(h.verifyCalls, 2);
@@ -478,14 +618,14 @@ TEST(RawCryptoFlow, AKeyTheCardMarksAsksEvenUnderAWarmLease)
     // Another key of the card warmed the lease. The marked key still asks, and
     // the lease stays warm for the others: nothing about it was wrong.
     Harness h;
-    h.pinVerified = true;
+    h.lease.insert(kUserPinId);
     h.channelVerified = true;
     h.keyAlwaysAuthenticates = true;
     const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
     EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 1);
     EXPECT_EQ(h.verifyCalls, 1) << "the retry carried this operation's PIN";
-    EXPECT_TRUE(h.pinVerified) << "consent for one key is not a lost channel";
+    EXPECT_TRUE(h.lease.contains(kUserPinId)) << "consent for one key is not a lost channel";
 }
 
 TEST(RawCryptoFlow, AMarkedKeyNeverReArmsALeaseResetDuringItsConsent)
@@ -495,33 +635,33 @@ TEST(RawCryptoFlow, AMarkedKeyNeverReArmsALeaseResetDuringItsConsent)
     // successful retry must not arm it again: the next ordinary-key op would
     // otherwise run with no prompt after an explicit reset.
     Harness h;
-    h.pinVerified = true;
+    h.lease.insert(kUserPinId);
     h.channelVerified = true;
     h.keyAlwaysAuthenticates = true;
-    h.prompter.onPin = [&h] { h.pinVerified = false; };
+    h.prompter.onPin = [&h] { h.lease.erase(kUserPinId); };
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 1);
-    EXPECT_FALSE(h.pinVerified) << "a marked key never arms the lease, not even on the retry";
+    EXPECT_FALSE(h.lease.contains(kUserPinId)) << "a marked key never arms the lease, not even on the retry";
 }
 
 TEST(RawCryptoFlow, EveryPromptAsksTheHostFirst)
 {
     // Charged per prompt, wherever it is raised.
     Harness marked; // a marked key under a warm lease prompts
-    marked.pinVerified = true;
+    marked.lease.insert(kUserPinId);
     marked.channelVerified = true;
     marked.keyAlwaysAuthenticates = true;
     EXPECT_EQ(marked.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(marked.allowPromptCalls, 1);
 
     Harness ordinary; // an ordinary key under the same lease prompts for nothing
-    ordinary.pinVerified = true;
+    ordinary.lease.insert(kUserPinId);
     ordinary.channelVerified = true;
     EXPECT_EQ(ordinary.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(ordinary.allowPromptCalls, 0);
 
     Harness lost; // the recovery re-prompt is a prompt too
-    lost.pinVerified = true;
+    lost.lease.insert(kUserPinId);
     lost.channelVerified = false;
     EXPECT_EQ(lost.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(lost.allowPromptCalls, 1);
@@ -544,7 +684,7 @@ TEST(RawCryptoFlow, ARefusedPromptRaisesNothingAndSaysRateLimited)
 
     // A refused re-prompt under a warm lease: the marked key is never used.
     Harness warm;
-    warm.pinVerified = true;
+    warm.lease.insert(kUserPinId);
     warm.channelVerified = true;
     warm.keyAlwaysAuthenticates = true;
     warm.promptAllowed = false;
@@ -566,7 +706,7 @@ TEST(RawCryptoFlow, AFlowHandedNoPromptGateRaisesNoPrompt)
 
     Harness warm; // the re-prompt for a marked key is refused the same way
     warm.wireGate = false;
-    warm.pinVerified = true;
+    warm.lease.insert(kUserPinId);
     warm.channelVerified = true;
     warm.keyAlwaysAuthenticates = true;
     EXPECT_EQ(warm.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::RateLimited);
@@ -585,13 +725,13 @@ TEST(RawCryptoFlow, AnEmptyPinIsADismissedPromptNotAPin)
     h.prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{}, ""};
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Cancelled);
     EXPECT_EQ(h.opCalls, 0) << "no operation without a PIN";
-    EXPECT_FALSE(h.pinVerified) << "an empty answer never warms the lease";
+    EXPECT_FALSE(h.lease.contains(kUserPinId)) << "an empty answer never warms the lease";
     EXPECT_EQ(h.allowPromptCalls, 1);
     EXPECT_FALSE(contains(h.phaseSink.phases, kSigning));
 
     // A marked key under a warm lease: the consent re-prompt answered empty.
     Harness warm;
-    warm.pinVerified = true;
+    warm.lease.insert(kUserPinId);
     warm.channelVerified = true;
     warm.keyAlwaysAuthenticates = true;
     warm.prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{}, ""};
@@ -609,7 +749,7 @@ TEST(RawCryptoFlow, AMarkedKeyThenAnOrdinaryKeyCostsAtMostOnePrompt)
     Harness h;
     ASSERT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome,
               RawCryptoFlow::Outcome::Ok); // ordinary key: prompt, lease warm
-    ASSERT_TRUE(h.pinVerified);
+    ASSERT_TRUE(h.lease.contains(kUserPinId));
     h.keyAlwaysAuthenticates = true;
     ASSERT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome,
               RawCryptoFlow::Outcome::Ok); // marked key: its own prompt
@@ -618,7 +758,7 @@ TEST(RawCryptoFlow, AMarkedKeyThenAnOrdinaryKeyCostsAtMostOnePrompt)
     const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
     EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 3) << "first, marked, and exactly one recovery";
-    EXPECT_TRUE(h.pinVerified) << "the recovered ordinary key re-arms the lease";
+    EXPECT_TRUE(h.lease.contains(kUserPinId)) << "the recovered ordinary key re-arms the lease";
 }
 
 TEST(RawCryptoFlow, DecryptRoutesToDecryptOp)
@@ -732,7 +872,7 @@ TEST(RawCryptoFlow, AChannelSecretWindowClosedDuringTheOperationMapsCancelled)
     // person who has just declined one.
     for (const auto status : {PromptStatus::Cancelled, PromptStatus::Timeout}) {
         Harness h;
-        h.pinVerified = true;
+        h.lease.insert(kUserPinId);
         h.channelVerified = true;
         h.prompter.channelSecretResult = PromptResult{status, std::nullopt, ""};
         h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
@@ -742,7 +882,7 @@ TEST(RawCryptoFlow, AChannelSecretWindowClosedDuringTheOperationMapsCancelled)
         EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Cancelled);
         EXPECT_EQ(h.opCalls, 1) << "no second try";
         EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window after a channel-secret window closed empty";
-        EXPECT_TRUE(h.pinVerified) << "a window nobody answered says nothing about the lease";
+        EXPECT_TRUE(h.lease.contains(kUserPinId)) << "a window nobody answered says nothing about the lease";
     }
 }
 
@@ -753,7 +893,7 @@ TEST(RawCryptoFlow, AChannelSecretWindowClosedOnTheRecoveryReadMapsCancelled)
     // wants the CAN. The holder closes the window or lets it run out.
     for (const auto status : {PromptStatus::Cancelled, PromptStatus::Timeout}) {
         Harness h;
-        h.pinVerified = true; // the lease says verified, the channel is not
+        h.lease.insert(kUserPinId); // the lease says verified, the channel is not
         h.prompter.channelSecretResult = PromptResult{status, std::nullopt, ""};
         auto flow = h.make();
         h.onPreflight = [&] {
@@ -777,7 +917,7 @@ TEST(RawCryptoFlow, AChannelSecretWindowClosedDuringTheRecoveryRetryMapsCancelle
     // the second try that loses the channel and has its CAN window closed.
     for (const auto status : {PromptStatus::Cancelled, PromptStatus::Timeout}) {
         Harness h;
-        h.pinVerified = true;
+        h.lease.insert(kUserPinId);
         h.prompter.channelSecretResult = PromptResult{status, std::nullopt, ""};
         h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
         auto flow = h.make();
@@ -791,7 +931,7 @@ TEST(RawCryptoFlow, AChannelSecretWindowClosedDuringTheRecoveryRetryMapsCancelle
         EXPECT_EQ(h.opCalls, 2);
         EXPECT_EQ(h.prompter.pinCalls, 1);
         EXPECT_EQ(h.prompter.channelSecretCalls, 1);
-        EXPECT_FALSE(h.pinVerified) << "nothing was signed, so the lease is not armed again";
+        EXPECT_FALSE(h.lease.contains(kUserPinId)) << "nothing was signed, so the lease is not armed again";
     }
 }
 
@@ -822,7 +962,7 @@ TEST(RawCryptoFlow, AChannelSecretPrompterFailureDuringTheOperationKeepsTheLease
     // prompter that just failed is not asked for anything else.
     for (const auto status : {PromptStatus::Error, PromptStatus::HelperTooOld}) {
         Harness h;
-        h.pinVerified = true;
+        h.lease.insert(kUserPinId);
         h.channelVerified = true;
         h.prompter.channelSecretResult = PromptResult{status, std::nullopt, "prompter gone"};
         h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
@@ -839,7 +979,7 @@ TEST(RawCryptoFlow, AChannelSecretPrompterFailureDuringTheOperationKeepsTheLease
         EXPECT_EQ(h.preflightCalls, 1) << "no second read of the key";
         EXPECT_EQ(h.prompter.channelSecretCalls, 1) << "no second channel-secret window";
         EXPECT_EQ(h.prompter.pinCalls, 0) << "no PIN window";
-        EXPECT_TRUE(h.pinVerified) << "a prompter that failed says nothing about the lease";
+        EXPECT_TRUE(h.lease.contains(kUserPinId)) << "a prompter that failed says nothing about the lease";
     }
 }
 
@@ -911,28 +1051,30 @@ TEST(RawCryptoFlow, OpenFailedMapsCardError)
 }
 
 // A request the key refuses (wrong family, wrong length, a point off the
-// curve) never asks for a PIN and never reaches the key. A cold lease was
-// charged its prompt when the request arrived, before the card session was
-// opened; a verified lease stays verified.
+// curve) never asks for a PIN and never reaches the key. A cold lease's
+// budget was asked when the request arrived, before the card session was
+// opened, but nothing is charged for a prompt never raised; a verified lease
+// stays verified.
 TEST(RawCryptoFlow, ARequestTheKeyRefusesRaisesNoPinPrompt)
 {
     Harness cold;
     cold.preflightStatus = RawCryptoStatus::InvalidInput;
     EXPECT_EQ(cold.make().runSign(Mechanism::EcdsaSign, kInput).outcome, RawCryptoFlow::Outcome::InvalidInput);
-    EXPECT_EQ(cold.allowPromptCalls, 1) << "the cold prompt is charged on entry, before the session opens";
+    EXPECT_EQ(cold.budgetCalls, 1) << "the cold budget is asked on entry, before the session opens";
+    EXPECT_EQ(cold.allowPromptCalls, 0) << "and nothing is charged: no prompt was raised";
     EXPECT_EQ(cold.sessionOpens, 1);
     EXPECT_EQ(cold.preflightCalls, 1);
     EXPECT_EQ(cold.prompter.pinCalls, 0) << "no PIN prompt for a request the key refuses";
     EXPECT_EQ(cold.opCalls, 0);
 
     Harness warm;
-    warm.pinVerified = true;
+    warm.lease.insert(kUserPinId);
     warm.channelVerified = true;
     warm.preflightStatus = RawCryptoStatus::InvalidInput;
     EXPECT_EQ(warm.make().runSign(Mechanism::EcdsaSign, kInput).outcome, RawCryptoFlow::Outcome::InvalidInput);
     EXPECT_EQ(warm.prompter.pinCalls, 0);
     EXPECT_EQ(warm.allowPromptCalls, 0) << "a verified lease is never charged";
-    EXPECT_TRUE(warm.pinVerified) << "a refusal before the card never resets the lease";
+    EXPECT_TRUE(warm.lease.contains(kUserPinId)) << "a refusal before the card never resets the lease";
 }
 
 // KeyNotFound and NotSupported decided before the prompt ask for nothing either.
@@ -962,14 +1104,14 @@ TEST(RawCryptoFlow, TheMechanismReachesThePreflightAndTheOperation)
 TEST(RawCryptoFlow, ARecoveryRetryResolvesTheKeyAgain)
 {
     Harness lost;
-    lost.pinVerified = true;
+    lost.lease.insert(kUserPinId);
     lost.channelVerified = true;
     lost.dropChannelOnNextNullPinOp = true;
     EXPECT_EQ(lost.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(lost.preflightCalls, 2);
 
     Harness marked;
-    marked.pinVerified = true;
+    marked.lease.insert(kUserPinId);
     marked.channelVerified = true;
     marked.keyAlwaysAuthenticates = true;
     EXPECT_EQ(marked.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
@@ -982,14 +1124,14 @@ TEST(RawCryptoFlow, TheOperationUsesTheKeyThePreflightResolved)
 {
     Harness h;
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
-    EXPECT_EQ(h.opKeyFIDs, (std::vector<std::uint16_t>{1}));
+    EXPECT_EQ(h.opKeys, (std::vector<std::uint8_t>{1}));
 
     Harness lost;
-    lost.pinVerified = true;
+    lost.lease.insert(kUserPinId);
     lost.channelVerified = true;
     lost.dropChannelOnNextNullPinOp = true;
     EXPECT_EQ(lost.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
-    EXPECT_EQ(lost.opKeyFIDs, (std::vector<std::uint16_t>{1, 2}));
+    EXPECT_EQ(lost.opKeys, (std::vector<std::uint8_t>{1, 2}));
 }
 
 // A flow handed no preflight refuses as a card error before any prompt and
@@ -1024,12 +1166,12 @@ TEST(RawCryptoFlow, AFlowHandedNoOperationRefusesBeforeAnyPrompt)
 TEST(RawCryptoFlow, AnInvalidInputFromTheOperationIsNotAChannelLoss)
 {
     Harness h;
-    h.pinVerified = true;
+    h.lease.insert(kUserPinId);
     h.channelVerified = true;
     h.opResult = RawCryptoResult{RawCryptoStatus::InvalidInput, {}};
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::InvalidInput);
     EXPECT_EQ(h.prompter.pinCalls, 0);
-    EXPECT_TRUE(h.pinVerified);
+    EXPECT_TRUE(h.lease.contains(kUserPinId));
 }
 
 // A key agreement is named apart from a signature in the prompt.
@@ -1144,19 +1286,19 @@ TEST(RawCryptoFlow, ADeriveRunsTheDeriveOpWithEcdh)
     EXPECT_EQ(h.preflightMechanism, Mechanism::EcdhDerive);
     EXPECT_EQ(h.opMechanism, Mechanism::EcdhDerive);
     EXPECT_EQ(h.allowPromptCalls, 1);
-    EXPECT_TRUE(h.pinVerified);
+    EXPECT_TRUE(h.lease.contains(kUserPinId));
 }
 
 TEST(RawCryptoFlow, ADeriveWithAMarkedKeyAsksEveryTime)
 {
     Harness h;
-    h.pinVerified = true;
+    h.lease.insert(kUserPinId);
     h.channelVerified = true;
     h.keyAlwaysAuthenticates = true;
     EXPECT_EQ(h.make().runDerive(kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 1);
     EXPECT_EQ(h.lastOp, "derive");
-    EXPECT_TRUE(h.pinVerified) << "the lease's state is right for the card's other keys";
+    EXPECT_TRUE(h.lease.contains(kUserPinId)) << "the lease's state is right for the card's other keys";
 }
 
 // The agent's PKCS#11 calls reach the flow through run(): a key agreement
@@ -1187,11 +1329,11 @@ TEST(RawCryptoFlow, EachMechanismReachesItsOwnOperation)
 // preflight at all, is caught here rather than on a card.
 TEST(RawCryptoFlow, TheAgentBindsEachOperationToItsOwnSlot)
 {
-    using OpFn = RawCryptoResult (*)(const SigningSelection&, Mechanism, std::span<const std::uint8_t>,
+    using OpFn = RawCryptoResult (*)(const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
                                      const LibreSCRS::Secure::String*, LibreSCRS::SmartCard::CardSession&,
                                      LibreSCRS::CancelToken);
-    using PreflightFn = RawCryptoPreflight (*)(const CandidateList&, const std::string&, Mechanism,
-                                               std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&);
+    using PreflightFn = RawCryptoStatus (*)(const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
+                                            LibreSCRS::SmartCard::CardSession&);
     Harness h;
     RawCryptoFlowDeps deps = h.deps();
     bindLmRawCrypto(deps);
@@ -1201,6 +1343,202 @@ TEST(RawCryptoFlow, TheAgentBindsEachOperationToItsOwnSlot)
     EXPECT_EQ(target(deps.signOp), &signRaw);
     EXPECT_EQ(target(deps.decryptOp), &decryptRaw);
     EXPECT_EQ(target(deps.deriveOp), &deriveRaw);
-    EXPECT_EQ(deps.certId, "abc123") << "the binding touches nothing but the four seams";
+    EXPECT_EQ(deps.certId, h.certId()) << "the binding touches nothing but the four seams";
     EXPECT_TRUE(deps.allowPrompt);
+}
+
+// The key is the one the read of the card resolves the certId to. A
+// certificate the card does not offer is KeyNotFound before the check and
+// before any prompt; the card is read once and nothing more is asked of it.
+TEST(RawCryptoFlow, ACertificateTheCardDoesNotOfferIsKeyNotFoundWithoutAPrompt)
+{
+    Harness h;
+    RawCryptoFlowDeps deps = h.deps();
+    deps.certId = std::string(64, '0');
+    RawCryptoFlow flow{std::move(deps)};
+
+    const auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
+
+    EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::KeyNotFound);
+    EXPECT_EQ(h.cardViews.reads, 1);
+    EXPECT_EQ(h.preflightCalls, 0) << "no key to check";
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.opCalls, 0);
+}
+
+// The check and the operation are handed the key of one read: the one the
+// certId resolved to.
+TEST(RawCryptoFlow, TheOperationRunsOnTheKeyTheReadResolved)
+{
+    Harness h;
+    ASSERT_EQ(h.make().runSign(Mechanism::EcdsaSign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    EXPECT_EQ(h.cardViews.reads, 1);
+    EXPECT_EQ(h.opKeys, std::vector<std::uint8_t>{1});
+}
+
+// Two keys of one card, each under its own PIN. A lease that has verified the
+// first PIN still opens the prompt for the key under the second; once both are
+// verified, neither prompts again.
+TEST(RawCryptoFlow, LeaseForOnePinDoesNotCoverAKeyUnderAnotherPin)
+{
+    const LibreSCRS::Plugin::PinId signPin{0x82, LibreSCRS::Plugin::PinScope::Application, {}};
+    const std::string signPinId = "0x82@app";
+    const std::vector<std::uint8_t> signCertificate{0x30, 0x03, 0x02, 0x01, 0x02};
+    constexpr std::uint8_t kSignKey = 0xB0;
+    Harness h;
+    h.cardViews.otherKeys.push_back({.certificateDer = signCertificate, .pin = signPin, .keyByte = kSignKey});
+
+    ASSERT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    ASSERT_EQ(h.prompter.pinCalls, 1);
+    ASSERT_EQ(h.lease, (std::set<std::string>{kUserPinId}));
+
+    h.requestCertId = sha256Hex(signCertificate);
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    EXPECT_EQ(h.prompter.pinCalls, 2) << "the user PIN verified in the lease does not stand for the signature PIN";
+    EXPECT_EQ(h.allowPromptCalls, 2) << "the second prompt is charged too, once the key's PIN is known";
+    EXPECT_EQ(h.opKeys.back(), kSignKey) << "the key under the second PIN ran";
+    EXPECT_EQ(h.opGotPin, (std::vector<bool>{true, true})) << "each key's operation was handed its PIN";
+    EXPECT_EQ(h.leaseAsked, (std::vector<std::string>{kUserPinId, signPinId}))
+        << "the lease is asked about each key's own PIN";
+    EXPECT_EQ(h.leaseMarked, (std::vector<std::string>{kUserPinId, signPinId}));
+    EXPECT_TRUE(h.leaseCleared.empty());
+
+    // Both PINs verified: neither key prompts.
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    h.requestCertId.clear();
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    EXPECT_EQ(h.prompter.pinCalls, 2);
+    EXPECT_EQ(h.opGotPin, (std::vector<bool>{true, true, false, false}));
+}
+
+// A key the card uses without a PIN: no prompt, nothing asked of the lease,
+// nothing written to it -- not on success, and not when the operation fails.
+TEST(RawCryptoFlow, KeyWithoutPinTouchesNoLease)
+{
+    Harness h;
+    h.cardViews.keyPin.reset();
+    h.lease = {kUserPinId}; // another key's PIN, verified earlier in the lease
+
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.opGotPin, (std::vector<bool>{false})) << "the operation was handed no PIN";
+
+    h.opResult = RawCryptoResult{RawCryptoStatus::CardError, {}};
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::CardError);
+    EXPECT_EQ(h.prompter.pinCalls, 0) << "a failure is no lost channel to recover with a PIN";
+    EXPECT_EQ(h.opCalls, 2) << "and is not retried";
+
+    EXPECT_TRUE(h.leaseAsked.empty());
+    EXPECT_TRUE(h.leaseMarked.empty());
+    EXPECT_TRUE(h.leaseCleared.empty());
+    EXPECT_EQ(h.lease, (std::set<std::string>{kUserPinId}));
+}
+
+// A key under a PIN that has no name is refused before any prompt -- the card
+// view does not offer it -- and the lease is not asked about it.
+TEST(RawCryptoFlow, AKeyUnderAPinWithoutANameIsRefusedBeforeAnyPrompt)
+{
+    Harness h;
+    h.cardViews.keyPin = LibreSCRS::Plugin::PinId{0x81, LibreSCRS::Plugin::PinScope::Df, {}}; // Df without a path
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::KeyNotFound);
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.opCalls, 0);
+    EXPECT_TRUE(h.leaseAsked.empty());
+}
+
+// A verified PIN whose channel was lost is forgotten by its own name: the
+// other PIN of the card stays verified.
+TEST(RawCryptoFlow, ALostChannelForgetsOnlyTheKeysOwnPin)
+{
+    Harness h;
+    const std::string signPinId = "0x82@app";
+    h.lease = {kUserPinId, signPinId};
+    h.channelVerified = true;
+    h.dropChannelOnNextNullPinOp = true;
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
+    EXPECT_EQ(h.prompter.pinCalls, 1) << "the recovery asks for the key's PIN once";
+    EXPECT_EQ(h.leaseCleared, (std::vector<std::string>{kUserPinId}));
+    EXPECT_EQ(h.lease, (std::set<std::string>{kUserPinId, signPinId}));
+    EXPECT_EQ(h.leaseMarked, (std::vector<std::string>{kUserPinId}));
+}
+
+// A cold lease and a key the card uses without a PIN: no prompt is ever
+// raised, so none is charged. More operations than one window's budget all
+// run, and the budget is whole afterwards.
+TEST(RawCryptoFlow, AKeyWithoutAPinIsNeverChargedAPrompt)
+{
+    RateLimiter limiter([] { return std::chrono::steady_clock::time_point{}; });
+    Harness h;
+    h.limiter = &limiter;
+    h.cardViews.keyPin.reset();
+    for (std::size_t i = 0; i < 2 * RateLimiter::kMaxPerWindow + 1; ++i) {
+        EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok) << "op " << i;
+    }
+    EXPECT_EQ(h.allowPromptCalls, 0) << "nothing charged";
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_TRUE(h.lease.empty()) << "the lease stays cold";
+    for (std::size_t i = 0; i < RateLimiter::kMaxPerWindow; ++i) {
+        EXPECT_TRUE(limiter.allow(CallerToken{"test-client"})) << "the whole budget is left, attempt " << i;
+    }
+}
+
+// A caller already over its budget on a cold lease is refused before the card
+// session is opened: no card I/O, no prompt, nothing charged.
+TEST(RawCryptoFlow, ACallerOverItsBudgetIsRefusedBeforeAnyCardIo)
+{
+    RateLimiter limiter([] { return std::chrono::steady_clock::time_point{}; });
+    for (std::size_t i = 0; i < RateLimiter::kMaxPerWindow; ++i) {
+        ASSERT_TRUE(limiter.allow(CallerToken{"test-client"}));
+    }
+    Harness h;
+    h.limiter = &limiter;
+    EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::RateLimited);
+    EXPECT_EQ(h.sessionOpens, 0);
+    EXPECT_EQ(h.cardViews.reads, 0);
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.allowPromptCalls, 0) << "the refusal at entry charges nothing";
+}
+
+// The recovery re-reads the card; a key that then names no PIN is not the key
+// the lease verified, and nothing is asked for it.
+TEST(RawCryptoFlow, AKeyReadAgainWithoutAPinEndsTheRecoveryAsKeyNotFound)
+{
+    Harness h;
+    h.lease = {kUserPinId};
+    h.channelVerified = true;
+    h.dropChannelOnNextNullPinOp = true;
+    h.cardViews.keyPinOnRead[2] = std::nullopt; // the second read finds the key without a PIN
+    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
+    EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::KeyNotFound);
+    EXPECT_EQ(r.msgFallback, "pkcs11: the key read again names no PIN to ask for");
+    EXPECT_EQ(h.cardViews.reads, 2);
+    EXPECT_EQ(h.opCalls, 1) << "the key is not used again";
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.allowPromptCalls, 0);
+}
+
+// The lease's name for a key's PIN, and the keys that have none to give.
+TEST(RawCryptoFlow, TheLeaseNamesAKeysPinOrRefusesAKeyItCannotName)
+{
+    using LibreSCRS::Plugin::KeyProtection;
+    LibreSCRS::Plugin::KeyData key;
+    const auto refused = [&key] {
+        const auto named = leasePinOf(key);
+        return !named.has_value() && named.error() == RawCryptoStatus::KeyNotFound;
+    };
+    const auto named = [&key]() -> std::optional<std::string> {
+        const auto pin = leasePinOf(key);
+        return pin.has_value() ? *pin : std::optional<std::string>{"<refused>"};
+    };
+    key.protection = KeyProtection::None;
+    EXPECT_EQ(named(), std::nullopt) << "a key without a PIN has no PIN to name";
+    key.protection = KeyProtection::Pin;
+    key.pin = kUserPin;
+    EXPECT_EQ(named(), kUserPinId);
+    key.pin = LibreSCRS::Plugin::PinId{0x81, LibreSCRS::Plugin::PinScope::Df, {}}; // a Df without a path
+    EXPECT_TRUE(refused()) << "a PIN without a name";
+    key.pin.reset();
+    EXPECT_TRUE(refused()) << "a key under a PIN its record does not name";
+    key.protection = KeyProtection::Unknown;
+    EXPECT_TRUE(refused()) << "a key whose protection is not known";
 }

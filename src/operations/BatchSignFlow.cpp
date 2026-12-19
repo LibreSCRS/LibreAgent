@@ -3,7 +3,7 @@
 #include <LibreSCRS/Agent/operations/BatchSignFlow.h>
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // signingCandidates
+#include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 #include <LibreSCRS/Agent/operations/OperationArtifact.h>
 #include <LibreSCRS/Agent/OperationPhase.h> // OperationPhase enum
@@ -190,8 +190,9 @@ BatchSignFlow::Result BatchSignFlow::run()
         return makeOpenError(opened.code, std::move(opened.msgFallback));
     }
     auto session = std::move(opened.session);
+    // Every plugin of the card goes to the card view; which of them reads a
+    // list and which signs is decided there, for each document anew.
     auto candidates = std::move(opened.candidates);
-    auto signCands = signingCandidates(candidates);
 
     auto& cache = m_deps.cache;
     auto& prompter = m_deps.prompter;
@@ -365,7 +366,17 @@ BatchSignFlow::Result BatchSignFlow::run()
         params.inputDocument = doc.bytes;
         params.displayName = doc.displayName;
 
-        SignOutcome outcome = m_deps.signer.sign(session, params, signCands, provider, m_deps.token);
+        // Each signature is resolved against the card in the reader now, as
+        // each was before; the signer is handed the key and reads no list.
+        const auto view = m_deps.cardViews.read(session, candidates, provider, m_deps.token);
+        SignOutcome outcome;
+        if (m_deps.token.isCancelled()) {
+            outcome.status = SignOutcome::Status::Cancelled;
+        } else if (auto key = view->resolveByCert(params.certId)) {
+            outcome = m_deps.signer.sign(session, params, *key, provider, m_deps.token);
+        } else {
+            outcome = unresolvedKeyOutcome(key.error());
+        }
 
         // A cancelled token wins over any per-row bookkeeping: on shutdown
         // the token is the agent-wide shutdown-cancel token, so bailing here

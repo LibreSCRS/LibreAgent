@@ -47,6 +47,8 @@ namespace {
 constexpr const char* kReader = "/org/librescrs/Agent/reader/0";
 constexpr const char* kCertId = "deadbeefcafef00d"; // 16-char id; only first 8 should ever be logged
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03};
+// The PIN of the key the emulated seam uses, as the lease knows it.
+const std::string kKeyPinId = "0x81";
 // Distinctive sentinel byte runs that must NEVER appear in the audit log.
 const std::vector<std::uint8_t> kSecretSig{0xDE, 0xAD, 0xC0, 0xDE, 0x53, 0x49, 0x47};
 const std::vector<std::uint8_t> kSecretPlain{0x50, 0x4C, 0x41, 0x49, 0x4E, 0xFE, 0xED};
@@ -122,7 +124,7 @@ struct Harness
                                          const std::string&, const Pkcs11Broker::LeasePinState& pinState) {
                 // Emulates RawCryptoFlow: a prompt is raised on a cold lease, or
                 // for a key the card marks, and every prompt asks the broker first.
-                if (promptEveryOp || !pinState.isVerified()) {
+                if (promptEveryOp || !pinState.isVerified(kKeyPinId)) {
                     if (!pinState.allowPrompt()) {
                         return Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::RateLimited, {}};
                     }
@@ -131,14 +133,14 @@ struct Harness
                 ++signCalls; // the card is reached only past the prompt
                 if (markVerifiedOnCryptoOk && !promptEveryOp && signResult.outcome == Pkcs11Broker::CryptoOutcome::Ok &&
                     pinState.markVerified) {
-                    pinState.markVerified();
+                    pinState.markVerified(kKeyPinId);
                 }
                 return signResult;
             }),
             .decrypt = cryptoSeam([this](const std::string&, const std::string&, std::span<const std::uint8_t>,
                                          const std::string&, const Pkcs11Broker::LeasePinState& pinState) {
                 // Same prompt emulation as signRaw above.
-                if (promptEveryOp || !pinState.isVerified()) {
+                if (promptEveryOp || !pinState.isVerified(kKeyPinId)) {
                     if (!pinState.allowPrompt()) {
                         return Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::RateLimited, {}};
                     }
@@ -147,7 +149,7 @@ struct Harness
                 ++decryptCalls; // the card is reached only past the prompt
                 if (markVerifiedOnCryptoOk && !promptEveryOp &&
                     decryptResult.outcome == Pkcs11Broker::CryptoOutcome::Ok && pinState.markVerified) {
-                    pinState.markVerified();
+                    pinState.markVerified(kKeyPinId);
                 }
                 return decryptResult;
             }),

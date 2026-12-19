@@ -10,8 +10,11 @@
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
+#include <LibreSCRS/Plugin/KeyData.h>
 #include <cstdint>
+#include <expected>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,24 +40,26 @@ class CardSessionHolder;
 // @p pin carries the PIN-as-consent secret the flow just collected from the
 // agent prompter:
 //   * non-null  -> the op hands it to the resolving plugin
-//                  (setCredentials "pin"), which presents it to the card and
+//                  (depositPin, under the key's PIN), which presents it to the card and
 //                  uses the key in ONE card transaction — never a separate
 //                  VERIFY, across which a key the card wants the PIN for on
 //                  every operation loses its verified state. A refused PIN
 //                  surfaces RawCryptoStatus::AuthFailed. This is the FIRST op
-//                  of a lease (or after a prior auth fail / recovery), and
+//                  of a lease with a key under that PIN (or after a prior
+//                  auth fail / recovery), and
 //                  every op with a key the card marks for consent per
 //                  operation. Never empty: an empty answer arrives as a
 //                  dismissed prompt (SerializingPrompter), and the op refuses
 //                  one as AuthFailed.
-//   * null      -> the PIN is already verified for this held channel (a
-//                  subsequent op within the same lease); the op signs /
+//   * null      -> the key's PIN is already verified for this held
+//                  channel (a subsequent op within the same lease), or the
+//                  card uses the key without a PIN; the op signs /
 //                  deciphers directly — or, for a key the card marks for
 //                  consent per operation, answers RawCryptoStatus::
 //                  ConsentRequired without using the key (only the card's
 //                  certificates are read, to find it).
-// The flow itself never caches the PIN, only a lease-scoped boolean (see
-// RawCryptoFlowDeps); the plugin holds the deposit: for an ordinary key it
+// The flow itself never caches the PIN, only which PINs the lease has
+// verified (see RawCryptoFlowDeps); the plugin holds the deposit: for an ordinary key it
 // stays after a successful op to serve the lease's null-PIN ops (the
 // hash-on-card pkcs15/IAS-ECC family signs only with it) and is wiped when the
 // holder ends the session's use (clearCredentials: on card removal, on idle
@@ -63,15 +68,15 @@ class CardSessionHolder;
 // itself. The PIN bytes the flow passes are owned by its Secure::String for the
 // duration of the call and cleansed when it drops.
 using RawCryptoOp = std::function<RawCryptoResult(
-    const SigningSelection& key, Mechanism mechanism, std::span<const std::uint8_t> bytes,
+    const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> bytes,
     const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session, LibreSCRS::CancelToken token)>;
 
-// The check before any prompt (production: Operations::preflight): resolves
-// certId among the candidates off the held session and refuses a request the
-// key cannot take. Its key is the one handed to the RawCryptoOp.
+// The check before any prompt (production: Operations::preflight): refuses a
+// request the key cannot take. The key is the one the flow resolved from its
+// read of the card, and the one handed to the RawCryptoOp.
 using RawCryptoPreflightOp =
-    std::function<RawCryptoPreflight(const CandidateList& candidates, const std::string& certId, Mechanism mechanism,
-                                     std::span<const std::uint8_t> input, LibreSCRS::SmartCard::CardSession& session)>;
+    std::function<RawCryptoStatus(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
+                                  LibreSCRS::SmartCard::CardSession& session)>;
 
 // References-only dependency bundle, mirroring SignFlowDeps minus the AdES
 // signer/params (the raw path has no SigningEngineProvider, no document
@@ -80,6 +85,9 @@ using RawCryptoPreflightOp =
 struct RawCryptoFlowDeps
 {
     CardSessionHolder& holder;
+    // Reads the card and resolves the key certId names; the key it gives is
+    // the one checked and the one used.
+    CardViewSource& cardViews;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
     CredentialCache& cache;
@@ -87,8 +95,8 @@ struct RawCryptoFlowDeps
     std::string cardKey;
     std::string requester;
     std::string certId; // selects the exact key/cert (SHA-256(DER))
-    // Checks the request against the key before any prompt (see
-    // LmRawCrypto::preflight); its key is the one the op then uses.
+    // Checks the request against the resolved key before any prompt (see
+    // LmRawCrypto::preflight).
     // No preflight or no op wired for the request is a refusal (CardError)
     // before any prompt.
     RawCryptoPreflightOp preflight;
@@ -96,38 +104,60 @@ struct RawCryptoFlowDeps
     RawCryptoOp decryptOp;
     RawCryptoOp deriveOp; // ECDH; the flow names it `pkcs11-derive` in the prompt
     LibreSCRS::CancelToken token;
-    // Lease-scoped PIN state (NEVER the PIN itself — only a boolean):
-    //   isPinVerified()   -> true iff an op with the PIN already succeeded for
-    //                        THIS held channel/lease, so this op may run without
-    //                        a prompt (on the card's verified state on the held
-    //                        session, or the PIN the plugin keeps deposited).
-    //   markPinVerified() -> called by the flow after an op that presented the
-    //                        PIN succeeded, so the lease's subsequent ops skip
-    //                        the prompt.
-    //   clearPinVerified() -> called by the flow when an op run without the PIN
-    //                        fails because the held channel silently dropped (the
-    //                        lease idle-timeout outlives the holder's idle-close,
-    //                        so a fresh channel can be reacquired under a
-    //                        still-"verified" lease). Resets the boolean so the
-    //                        recovery path prompts and retries with the PIN.
-    // A success with a key the card marks for consent per operation
-    // (RawCryptoResult::alwaysAuthenticate) never marks the lease verified, and
-    // the consent it asks for under a verified lease never clears it: that
-    // state is right for the card's other keys.
-    // With no lease state wired every op prompts — fail-safe.
-    std::function<bool()> isPinVerified;
-    std::function<void()> markPinVerified;
-    std::function<void()> clearPinVerified;
-    // Asked immediately before EVERY PIN prompt this flow raises -- the first
-    // of a lease (at the very top of the run, before the card session is
-    // opened), a key the card marks for consent per operation, and the
-    // recovery re-prompt alike. false = the caller is over its prompt budget:
-    // nothing is raised and the op ends RateLimited. Empty = no prompt is
-    // allowed (fail closed), so a host that does not wire its budget gets no
-    // prompts rather than unlimited ones. Only the cold refusal is free of
-    // card I/O: a marked key under a warm lease is known only after the card's
-    // certificates are read.
+    // Lease-scoped PIN state (NEVER the PIN itself — only which PINs, by the
+    // pinId they go by on the wire, see pinIdText):
+    //   anyPinVerified()        -> true iff the lease holds any verified PIN.
+    //                              false: the lease is cold, and a caller
+    //                              over its prompt budget is refused before
+    //                              the card is touched (promptBudgetLeft).
+    //   isPinVerified(pinId)    -> true iff an op that presented THAT PIN
+    //                              succeeded for this held channel/lease, so
+    //                              an op with a key under it may run without a
+    //                              prompt (on the card's verified state on the
+    //                              held session, or the PIN the plugin keeps
+    //                              deposited). A PIN verified in the lease
+    //                              does not stand for another PIN of the card.
+    //   markPinVerified(pinId)  -> called by the flow after an op that
+    //                              presented the PIN succeeded, so the lease's
+    //                              subsequent ops with a key under it skip the
+    //                              prompt.
+    //   clearPinVerified(pinId) -> called by the flow when an op run without
+    //                              the PIN fails because the held channel
+    //                              silently dropped (the lease idle-timeout
+    //                              outlives the holder's idle-close, so a fresh
+    //                              channel can be reacquired under a still-
+    //                              "verified" lease). Forgets that PIN so the
+    //                              recovery path prompts and retries with it.
+    //                              Also called when a signature is not the
+    //                              named key's (RawCryptoStatus::KeyMismatch):
+    //                              then nothing is retried and nothing asked.
+    // A key the card uses without a PIN asks the lease nothing and writes
+    // nothing to it. A success with a key the card marks for consent per
+    // operation (RawCryptoResult::alwaysAuthenticate) never marks its PIN
+    // verified, and the consent it asks for under a verified PIN never clears
+    // it: that state is right for the card's other keys under the same PIN.
+    // With no lease state wired every op with a key under a PIN prompts —
+    // fail-safe.
+    std::function<bool()> anyPinVerified;
+    std::function<bool(const std::string& pinId)> isPinVerified;
+    std::function<void(const std::string& pinId)> markPinVerified;
+    std::function<void(const std::string& pinId)> clearPinVerified;
+    // Asked immediately before EVERY PIN prompt this flow raises, and only
+    // there: the first for a key under a PIN the lease has not verified, a key
+    // the card marks for consent per operation, and the recovery re-prompt
+    // alike. It counts the prompt. false = the caller is over its prompt
+    // budget: nothing is raised and the op ends RateLimited. Empty = no prompt
+    // is allowed (fail closed), so a host that does not wire its budget gets
+    // no prompts rather than unlimited ones.
     std::function<bool()> allowPrompt;
+    // allowPrompt's answer now, counting nothing. Asked once, at the very top
+    // of the run, when the lease has verified no PIN: a caller already over
+    // its budget is refused RateLimited before the card session is opened.
+    // An operation that then raises no prompt (a key the card uses without a
+    // PIN) is never charged. Empty = refused, as an unwired allowPrompt. Only
+    // that cold refusal is free of card I/O: whether a warm lease needs a
+    // prompt is known only after the card is read.
+    std::function<bool()> promptBudgetLeft;
     // The card's refusal generation as read when the operation was published,
     // not when it started: it seeds this operation's AttemptContext.
     PublishedRefusalGeneration refusalGenerationAtPublish;
@@ -143,6 +173,15 @@ struct RawCryptoFlowDeps
 // Watchdog discipline matches SignFlow: AwaitingConsent (unbounded human PIN
 // entry, never armed) then Authenticating + Signing AFTER the PIN is collected,
 // so the per-op watchdog covers the on-card PSO but never times the human.
+// The name the lease knows the PIN of @p key by: std::nullopt for a key the
+// card uses without a PIN (KeyProtection::None), the PIN's pinId for a key
+// under a PIN (pinIdText). Any other key -- protection not known, or a PIN
+// that has no name -- is std::unexpected(RawCryptoStatus::KeyNotFound): it
+// would run on whatever the held session is verified for, so it is refused
+// before any prompt.
+[[nodiscard]] std::expected<std::optional<std::string>, RawCryptoStatus>
+leasePinOf(const LibreSCRS::Plugin::KeyData& key);
+
 class RawCryptoFlow
 {
 public:

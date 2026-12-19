@@ -14,12 +14,16 @@
 #include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include "operations/CredentialListFlow.h"
+
+#include "fakes/FakeCardViewSource.h"
 #include <LibreSCRS/Agent/operations/OperationBase.h> // OperationPhaseSink
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 
 #include <LibreSCRS/Auth/PaceSecretKind.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/LocalizedText.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
@@ -55,49 +59,82 @@ inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::Sm
     return std::make_unique<CardSessionHolder>("FakeReader", std::move(factory), std::move(resolver));
 }
 
-// Seam double that mimics a PACE plugin's getPINList: it self-activates the
-// secure channel on the SAME held session, which invokes the flow-installed
-// credential provider on a secret-cache miss (a detached session resolves the
-// secret BEFORE any card I/O reaches the wire). An activation failure yields
-// an empty list — exactly the production plugin behaviour the empty-result
-// classification in the flow has to disambiguate.
-class ChannelActivatingCredentialManager final : public CredentialManager
+// Card-view double that mimics a PACE plugin's getPINList: the read
+// self-activates the secure channel on the SAME held session, which invokes
+// the flow-installed credential provider on a secret-cache miss (a detached
+// session resolves the secret BEFORE any card I/O reaches the wire). An
+// activation failure reads nothing -- exactly the production plugin behaviour
+// the empty-result classification in the flow has to disambiguate.
+class ChannelActivatingCardViewSource final : public CardViewSource
 {
 public:
-    std::vector<LibreSCRS::Plugin::PinStatusEntry> entries;
+    bool activated = false;
 
-    [[nodiscard]] CredentialListing list(LibreSCRS::SmartCard::CardSession& session, const CandidateList&) override
+    std::shared_ptr<const CardView> read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                         const CandidateList& candidates,
+                                         LibreSCRS::Auth::CredentialProvider credentials,
+                                         LibreSCRS::CancelToken token) override
+    {
+        return readForPinManagement(session, candidates, std::move(credentials), std::move(token));
+    }
+    std::shared_ptr<const CardView>
+    readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                              const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
+                              LibreSCRS::CancelToken token) override
+    {
+        return readForPinManagement(session, candidates, std::move(credentials), std::move(token));
+    }
+    std::shared_ptr<const CardView>
+    readForPinManagement(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList&,
+                         LibreSCRS::Auth::CredentialProvider, LibreSCRS::CancelToken) override
     {
         // BAC, not PACE: the session asks for the BAC secret before any card
         // I/O, while a PACE activation reads EF.CardAccess first and stops on
         // this detached session's reader error without ever prompting.
         const LibreSCRS::SmartCard::SmProtocolRequest req = LibreSCRS::SmartCard::BacRequest{};
-        auto holder = session.activateChannelWithSm(LibreSCRS::SmartCard::AppletAid{0xA0, 0x00, 0x00, 0x02, 0x47}, req,
-                                                    LibreSCRS::CancelToken{});
-        if (!holder) {
+        activated = static_cast<bool>(session->activateChannelWithSm(
+            LibreSCRS::SmartCard::AppletAid{0xA0, 0x00, 0x00, 0x02, 0x47}, req, LibreSCRS::CancelToken{}));
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+};
+
+// Lists what the PACE plugin above lists: its entries when the channel came
+// up, nothing when it did not.
+class ChannelActivatingCredentialManager final : public CredentialManager
+{
+public:
+    explicit ChannelActivatingCredentialManager(const ChannelActivatingCardViewSource& source) : m_source(source) {}
+    std::vector<LibreSCRS::Plugin::PinStatusEntry> entries;
+
+    [[nodiscard]] CredentialListing list(const CardView&) override
+    {
+        if (!m_source.activated) {
             return {};
         }
-        return {entries, "pace-applet"};
+        return {entries, {}};
     }
     [[nodiscard]] LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
-                                                         std::string_view, const LibreSCRS::Secure::String&,
+                                                         const LibreSCRS::Plugin::PinId&,
+                                                         const LibreSCRS::Secure::String&,
                                                          const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
-    [[nodiscard]] LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&,
-                                                                    const CandidateList&, std::string_view,
-                                                                    const LibreSCRS::Secure::String&,
-                                                                    const LibreSCRS::Secure::String&) override
+    [[nodiscard]] LibreSCRS::Plugin::PINResult
+    activateTransportPin(LibreSCRS::SmartCard::CardSession&, const CandidateList&, const LibreSCRS::Plugin::PinId&,
+                         const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
     [[nodiscard]] LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&,
-                                                                  const CandidateList&,
+                                                                  const CandidateList&, const LibreSCRS::Plugin::KeyId&,
                                                                   const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
+
+private:
+    const ChannelActivatingCardViewSource& m_source;
 };
 
 class RecordingPhaseSink final : public OperationPhaseSink
@@ -110,13 +147,13 @@ public:
     std::vector<std::uint32_t> phases;
 };
 
-LibreSCRS::Plugin::PinStatusEntry makeEntry(std::string label, LibreSCRS::Plugin::PinKind kind, std::uint8_t ref,
-                                            std::optional<int> retries)
+LibreSCRS::Plugin::PinStatusEntry makeEntry(std::string label, LibreSCRS::Plugin::PinKind kind,
+                                            LibreSCRS::Plugin::PinId id, std::optional<int> retries)
 {
     LibreSCRS::Plugin::PinStatusEntry e;
     e.label = std::move(label);
     e.kind = kind;
-    e.reference = ref;
+    e.id = std::move(id);
     e.retriesLeft = retries;
     e.retriesMax = retries;
     e.canChange = true;
@@ -125,17 +162,17 @@ LibreSCRS::Plugin::PinStatusEntry makeEntry(std::string label, LibreSCRS::Plugin
 }
 
 // A dual-applet eID-shaped fixture: a user PIN, a signature PIN, a PUK, and a
-// second user PIN that shares the user PIN's card-native reference (a second
-// applet exposing the same reference). The colliding pair forces id
-// disambiguation.
+// second user PIN under the user PIN's reference byte in another directory (a
+// second applet using the same reference). The scope sets the two apart.
 std::vector<LibreSCRS::Plugin::PinStatusEntry> makeDualAppletEntries()
 {
     using LibreSCRS::Plugin::PinKind;
+    using LibreSCRS::Plugin::PinScope;
     return {
-        makeEntry("User PIN", PinKind::UserPin, 0x01, 3),
-        makeEntry("Signature PIN", PinKind::SignPin, 0x92, 3),
-        makeEntry("PUK", PinKind::Puk, 0x04, std::nullopt),
-        makeEntry("User PIN (alt applet)", PinKind::UserPin, 0x01, 2),
+        makeEntry("User PIN", PinKind::UserPin, {0x01, PinScope::Global, {}}, 3),
+        makeEntry("Signature PIN", PinKind::SignPin, {0x92, PinScope::Application, {}}, 3),
+        makeEntry("PUK", PinKind::Puk, {0x04, PinScope::Global, {}}, std::nullopt),
+        makeEntry("User PIN (alt applet)", PinKind::UserPin, {0x01, PinScope::Df, {0x0D, 0xF5}}, 2),
     };
 }
 
@@ -145,9 +182,12 @@ struct Harness
     // the holder is built lazily in make().
     std::optional<LibreSCRS::SmartCard::OpenError> failWith;
     std::unique_ptr<CardSessionHolder> holder;
+    FakeCardViewSource cardViews;
     FakeCredentialManager credentials;
-    // When set, make() binds THIS seam instead of `credentials` (the
-    // channel-activating double for the provider-path cases).
+    // When set, make() binds THESE seams instead of `cardViews` and
+    // `credentials` (the channel-activating doubles for the provider-path
+    // cases).
+    CardViewSource* cardViewsOverride = nullptr;
     CredentialManager* seamOverride = nullptr;
     FakePrompter prompter;
     PromptSerializer serializer;
@@ -167,6 +207,7 @@ struct Harness
         holder = makeHolder(failWith);
         return CredentialListFlow{CredentialListFlowDeps{
             .holder = *holder,
+            .cardViews = cardViewsOverride != nullptr ? *cardViewsOverride : cardViews,
             .credentials = seamOverride != nullptr ? *seamOverride : credentials,
             .prompter = prompter,
             .serializer = serializer,
@@ -184,7 +225,7 @@ struct Harness
 
 } // namespace
 
-TEST(CredentialListFlow, HappyPathMapsEntriesAndDisambiguatesIds)
+TEST(CredentialListFlow, HappyPathNamesEachRecordByItsPinId)
 {
     Harness h;
     auto result = h.make().run();
@@ -192,13 +233,14 @@ TEST(CredentialListFlow, HappyPathMapsEntriesAndDisambiguatesIds)
     EXPECT_EQ(result.code, ErrorCode::None);
     ASSERT_EQ(result.snapshot.records.size(), 4u);
 
-    // The two user-PIN entries share the bare id "user:0x01"; disambiguation
-    // suffixes each colliding member with its zero-based occurrence index in
-    // list order. The distinct entries keep their bare ids.
-    EXPECT_EQ(result.snapshot.records[0].id, "user:0x01:0");
-    EXPECT_EQ(result.snapshot.records[1].id, "sign:0x92");
-    EXPECT_EQ(result.snapshot.records[2].id, "puk:0x04");
-    EXPECT_EQ(result.snapshot.records[3].id, "user:0x01:1");
+    // Each record goes by its PinId alone: the reference, and the scope where
+    // the PIN is not global. The two user PINs share a reference byte and a
+    // kind, and are two names.
+    EXPECT_EQ(result.snapshot.records[0].id, "0x01");
+    EXPECT_EQ(result.snapshot.records[1].id, "0x92@app");
+    EXPECT_EQ(result.snapshot.records[2].id, "0x04");
+    EXPECT_EQ(result.snapshot.records[3].id, "0x01@0df5");
+    EXPECT_TRUE(result.snapshot.records[3].canChange) << "a PIN in another directory is a PIN of its own";
 
     // Field carry-over from the mapper.
     EXPECT_EQ(result.snapshot.records[0].label, "User PIN");
@@ -219,20 +261,87 @@ TEST(CredentialListFlow, HappyPathMapsEntriesAndDisambiguatesIds)
     EXPECT_EQ(cached->records.size(), result.snapshot.records.size());
 }
 
-// The produced snapshot must be BOUND to the candidate whose non-empty
-// getPINList won the listing (CredentialListing::pluginId): the returned copy
-// and the cached copy both carry it, so a later mutation resolves its routing
-// preference from the same snapshot it resolves the addressed record from.
-TEST(CredentialListFlow, SnapshotIsBoundToTheListingPluginIdentity)
+// Two entries the plugin lists under ONE PinId: a mutation addressed to that
+// id could not say which it means. Both are listed, under the id they share,
+// and neither is offered for a mutation; the rest of the listing is untouched.
+TEST(CredentialListFlow, TwoEntriesUnderOnePinIdAreListedAndOfferedForNoMutation)
 {
+    using LibreSCRS::Plugin::PinKind;
+    using LibreSCRS::Plugin::PinScope;
     Harness h;
-    h.credentials.listPluginId = "plugin-b";
+    auto first = makeEntry("User PIN", PinKind::UserPin, {0x01, PinScope::Global, {}}, 3);
+    first.unblockable = true;
+    first.activatable = true;
+    auto second = makeEntry("User PIN (again)", PinKind::Unknown, {0x01, PinScope::Global, {}}, 2);
+    second.unblockable = true;
+    second.activatable = true;
+    h.credentials.listResult = {first, makeEntry("Signature PIN", PinKind::SignPin, {0x92, PinScope::Global, {}}, 3),
+                                second};
+
     auto result = h.make().run();
     ASSERT_EQ(result.outcome, CredentialListFlow::Outcome::Ok);
-    EXPECT_EQ(result.snapshot.listPluginId, "plugin-b");
+    ASSERT_EQ(result.snapshot.records.size(), 3u);
+    for (const std::size_t i : {std::size_t{0}, std::size_t{2}}) {
+        const auto& record = result.snapshot.records[i];
+        EXPECT_EQ(record.id, "0x01") << "index " << i << ": no suffix sets the two apart";
+        EXPECT_FALSE(record.canChange) << "index " << i;
+        EXPECT_FALSE(record.unblockable) << "index " << i;
+        EXPECT_FALSE(record.activatable) << "index " << i;
+    }
+    EXPECT_EQ(result.snapshot.records[1].id, "0x92");
+    EXPECT_TRUE(result.snapshot.records[1].canChange);
+}
+
+// A PIN whose PinId names nothing (a directory scope without a path) is not
+// listed; the PINs beside it are.
+TEST(CredentialListFlow, PinWithoutANameIsLeftOutOfTheSnapshot)
+{
+    using LibreSCRS::Plugin::PinKind;
+    using LibreSCRS::Plugin::PinScope;
+    Harness h;
+    h.credentials.listResult = {
+        makeEntry("User PIN", PinKind::UserPin, {0x01, PinScope::Global, {}}, 3),
+        makeEntry("Nameless PIN", PinKind::SignPin, {0x92, PinScope::Df, {}}, 3),
+        makeEntry("PUK", PinKind::Puk, {0x04, PinScope::Global, {}}, std::nullopt),
+    };
+
+    auto result = h.make().run();
+    ASSERT_EQ(result.outcome, CredentialListFlow::Outcome::Ok);
+    ASSERT_EQ(result.snapshot.records.size(), 2u);
+    EXPECT_EQ(result.snapshot.records[0].id, "0x01");
+    EXPECT_EQ(result.snapshot.records[1].id, "0x04");
     auto cached = h.snapshotCache.get("card-A");
     ASSERT_TRUE(cached.has_value());
-    EXPECT_EQ(cached->listPluginId, "plugin-b") << "the cached snapshot carries the same binding";
+    EXPECT_EQ(cached->records.size(), 2u) << "the cached snapshot leaves it out too";
+}
+
+// The state of the key a PIN protects comes from the keys the listing plugin
+// describes, and reaches the snapshot with the key it belongs to.
+TEST(CredentialListFlow, KeyActivationOfTheProtectedKeyReachesTheSnapshot)
+{
+    using LibreSCRS::Plugin::PinKind;
+    using LibreSCRS::Plugin::PinScope;
+    Harness h;
+    const LibreSCRS::Plugin::PinId signPin{0x92, PinScope::Application, {}};
+    LibreSCRS::Plugin::KeyData key;
+    key.id.bytes.fill(0x5A);
+    key.protection = LibreSCRS::Plugin::KeyProtection::Pin;
+    key.pin = signPin;
+    key.activationPending = true;
+    key.activatable = true;
+    auto entry = makeEntry("Signature PIN", PinKind::SignPin, signPin, 3);
+    entry.protects = {key.id};
+    h.credentials.listResult = {makeEntry("User PIN", PinKind::UserPin, {0x01, PinScope::Global, {}}, 3), entry};
+    h.credentials.listKeys = {key};
+
+    auto result = h.make().run();
+    ASSERT_EQ(result.outcome, CredentialListFlow::Outcome::Ok);
+    ASSERT_EQ(result.snapshot.records.size(), 2u);
+    EXPECT_FALSE(result.snapshot.records[0].keyActivationPending) << "the user PIN protects no key";
+    EXPECT_FALSE(result.snapshot.records[0].keyActivatable);
+    EXPECT_TRUE(result.snapshot.records[1].keyActivationPending);
+    EXPECT_TRUE(result.snapshot.records[1].keyActivatable);
+    EXPECT_EQ(result.snapshot.records[1].activationKey, key.id);
 }
 
 TEST(CredentialListFlow, PreAuthPathInstallsCredentialProvider)
@@ -280,8 +389,10 @@ TEST(CredentialListFlow, OpenFailureMapsToErrorLikeCertFlow)
 TEST(CredentialListFlow, ChannelPromptCancelDuringListFinishesCancelledAndCachesNothing)
 {
     Harness h;
-    ChannelActivatingCredentialManager seam;
+    ChannelActivatingCardViewSource views;
+    ChannelActivatingCredentialManager seam{views};
     seam.entries = makeDualAppletEntries();
+    h.cardViewsOverride = &views;
     h.seamOverride = &seam;
     h.prompter.mrzResult = PromptResult{PromptStatus::Cancelled, std::nullopt, ""};
 
@@ -299,8 +410,10 @@ TEST(CredentialListFlow, ChannelPromptCancelDuringListFinishesCancelledAndCaches
 TEST(CredentialListFlow, ChannelPromptFailureDuringListMapsToPrompterError)
 {
     Harness h;
-    ChannelActivatingCredentialManager seam;
+    ChannelActivatingCardViewSource views;
+    ChannelActivatingCredentialManager seam{views};
     seam.entries = makeDualAppletEntries();
+    h.cardViewsOverride = &views;
     h.seamOverride = &seam;
     h.prompter.mrzResult = PromptResult{PromptStatus::Error, std::nullopt, "prompter gone"};
 
@@ -325,7 +438,8 @@ TEST(CredentialListFlow, CancelTokenPreEmpts)
 TEST(CredentialListFlow, OversizedLengthFieldFinishesErrorNotEscape)
 {
     Harness h;
-    auto bad = makeEntry("User PIN", LibreSCRS::Plugin::PinKind::UserPin, 0x01, 3);
+    auto bad =
+        makeEntry("User PIN", LibreSCRS::Plugin::PinKind::UserPin, {0x01, LibreSCRS::Plugin::PinScope::Global, {}}, 3);
     bad.maxLength = std::numeric_limits<std::size_t>::max(); // beyond the wire's int range
     h.credentials.listResult = {bad};
 
@@ -334,4 +448,16 @@ TEST(CredentialListFlow, OversizedLengthFieldFinishesErrorNotEscape)
     EXPECT_EQ(result.outcome, CredentialListFlow::Outcome::Error);
     EXPECT_EQ(result.code, ErrorCode::ParseError);
     EXPECT_TRUE(result.snapshot.records.empty());
+}
+
+// The PINs are read through the one resolution of the card, for the
+// management of PINs: once, and the listing is handed that view.
+TEST(CredentialListFlow, ReadsTheCardOnceThroughTheCardViewForPinManagement)
+{
+    Harness h;
+    const auto result = h.make().run();
+
+    ASSERT_EQ(result.outcome, CredentialListFlow::Outcome::Ok);
+    EXPECT_EQ(h.cardViews.reads, std::vector{CardViewPurpose::PinManagement});
+    EXPECT_EQ(h.credentials.calls, std::vector{FakeCredentialManager::Call::List});
 }

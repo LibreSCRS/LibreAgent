@@ -12,19 +12,18 @@
 // surface"); this header extends that same boundary by exactly one sibling
 // TU (this one, plus its dedicated test), never the public include tree.
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Signing/Enums.h>
 #include <LibreSCRS/Signing/SigningRequest.h>
-
-#include <cstdint>
-#include <vector>
 
 namespace LibreSCRS::Agent::Operations {
 
 // Assemble the immutable LM SigningRequest for one sign, given the already-
 // resolved concrete format/level/packaging (mapFormat/mapLevel/mapPackaging
 // have already turned the SignParams' wire strings into these enums by the
-// time LmSigner calls this) plus the target key's ckaId and whether the
-// expired-cert gate allows this sign to proceed with an expired certificate.
+// time LmSigner calls this) plus the identity of the key that signs and
+// whether the expired-cert gate allows this sign to proceed with an expired
+// certificate.
 //
 // tsaUrl -> LM per-request TSA override: @p params.tsaUrl empty installs NO
 // override (the request rides the engine's own service-level TsaProvider,
@@ -58,6 +57,6 @@ namespace LibreSCRS::Agent::Operations {
 [[nodiscard]] LibreSCRS::Signing::SigningRequest
 buildSigningRequest(const SignParams& params, LibreSCRS::Signing::SignatureFormat format,
                     LibreSCRS::Signing::SignatureLevel level, LibreSCRS::Signing::PackagingMode packaging,
-                    const std::vector<std::uint8_t>& keyId, bool allowExpiredCert);
+                    const LibreSCRS::Plugin::KeyId& keyId, bool allowExpiredCert);
 
 } // namespace LibreSCRS::Agent::Operations

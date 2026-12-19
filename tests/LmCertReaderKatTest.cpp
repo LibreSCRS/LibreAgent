@@ -13,6 +13,7 @@
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h>
 #include <LibreSCRS/Certificate/ParsedCertificate.h>
 
+#include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
@@ -21,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -216,6 +218,23 @@ std::optional<std::string> fieldLabelKey(const CertSnapshot& s, const std::strin
 
 constexpr std::uint32_t kDigitalSignatureBit = 1u << 0; // RFC 5280 bit 0
 
+// Pairs the certificate with a key on the card and returns that key's record:
+// what the card says of the key is said there, not on the certificate.
+LibreSCRS::Plugin::KeyData keyOnTheCardFor(LibreSCRS::Plugin::CertificateData& cd)
+{
+    LibreSCRS::Plugin::KeyData key;
+    key.id.bytes.fill(0x5A);
+    key.canSign = true;
+    cd.pairing = LibreSCRS::Plugin::Pairing::Proven;
+    cd.key = key.id;
+    return key;
+}
+
+std::span<const LibreSCRS::Plugin::KeyData> one(const LibreSCRS::Plugin::KeyData& key)
+{
+    return {&key, 1};
+}
+
 } // namespace
 
 TEST(LmCertReaderKat, ParsesV3SigningCert)
@@ -226,12 +245,12 @@ TEST(LmCertReaderKat, ParsesV3SigningCert)
     LibreSCRS::Plugin::CertificateData cd;
     cd.label = "Signature";
     cd.derBytes = der;
-    cd.keyFID = std::uint16_t{0x1234}; // pairs to an on-card key
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
 
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, one(key));
 
     EXPECT_EQ(s.certId.size(), 64u) << "certId is lowercase-hex SHA-256(DER)";
-    EXPECT_TRUE(s.signingCapable) << "keyFID present + digitalSignature usage";
+    EXPECT_TRUE(s.signingCapable) << "a key on the card + digitalSignature usage";
     EXPECT_NE(s.keyUsageBits & kDigitalSignatureBit, 0u);
 
     EXPECT_EQ(field(s, "subject", "cn"), "Pera Peric");
@@ -252,8 +271,8 @@ TEST(LmCertReaderKat, NonSigningKeyUsageIsNotSigningCapable)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    cd.keyFID = std::uint16_t{0x1};
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, one(key));
     EXPECT_FALSE(s.signingCapable) << "keyUsage lacks digitalSignature/nonRepudiation";
 }
 
@@ -262,9 +281,44 @@ TEST(LmCertReaderKat, NoPairedKeyIsNotSigningCapable)
     const auto der = makeSelfSignedV3Der("No Key", "critical,digitalSignature");
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
-    cd.derBytes = der; // keyFID unset
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    cd.derBytes = der; // names no key
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
     EXPECT_FALSE(s.signingCapable) << "no on-card private key paired";
+}
+
+// A certificate that names a key the card does not describe pairs with no
+// key the agent could use: nothing is known of it, so it does not sign.
+// A key the card says does not sign is no signing key, whatever the
+// certificate's key usage allows.
+TEST(LmCertReaderKat, KeyThatDoesNotSignIsNotSigningCapable)
+{
+    const auto der = makeSelfSignedV3Der("DecipherOnly", "critical,digitalSignature");
+    ASSERT_FALSE(der.empty());
+    LibreSCRS::Plugin::CertificateData cd;
+    cd.derBytes = der;
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    ASSERT_TRUE(certSnapshotFromDer(cd, one(key)).signingCapable) << "control: a key that signs";
+
+    key.canSign = false;
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).signingCapable);
+}
+
+TEST(LmCertReaderKat, KeyTheCardDoesNotDescribeIsNotSigningCapable)
+{
+    const auto der = makeSelfSignedV3Der("Undescribed", "critical,digitalSignature");
+    ASSERT_FALSE(der.empty());
+    LibreSCRS::Plugin::CertificateData cd;
+    cd.derBytes = der;
+    const LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    ASSERT_TRUE(certSnapshotFromDer(cd, one(key)).signingCapable) << "control: described, it signs";
+
+    LibreSCRS::Plugin::KeyData another;
+    another.id.bytes.fill(0xA5);
+    another.alwaysAuthenticate = true;
+    const CertSnapshot s = certSnapshotFromDer(cd, one(another));
+    EXPECT_FALSE(s.signingCapable);
+    EXPECT_FALSE(s.alwaysAuthenticate) << "another key's rule is not this key's";
+    EXPECT_FALSE(certSnapshotFromDer(cd, {}).signingCapable) << "nor with no key described at all";
 }
 
 TEST(LmCertReaderKat, CarriesTheCardsConsentRuleForTheKey)
@@ -273,11 +327,12 @@ TEST(LmCertReaderKat, CarriesTheCardsConsentRuleForTheKey)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    cd.keyFID = std::uint16_t{0x9C};
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
 
-    EXPECT_FALSE(certSnapshotFromDer(cd).alwaysAuthenticate) << "a key the card does not mark arrives unmarked";
-    cd.alwaysAuthenticate = true;
-    EXPECT_TRUE(certSnapshotFromDer(cd).alwaysAuthenticate)
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).alwaysAuthenticate)
+        << "a key the card does not mark arrives unmarked";
+    key.alwaysAuthenticate = true;
+    EXPECT_TRUE(certSnapshotFromDer(cd, one(key)).alwaysAuthenticate)
         << "the card's per-operation consent rule must reach the snapshot";
 }
 
@@ -287,8 +342,9 @@ TEST(LmCertReaderKat, AnUnparseableCertStillCarriesTheConsentRule)
     // change it. The entry stays non-signing either way.
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00};
-    cd.alwaysAuthenticate = true;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    key.alwaysAuthenticate = true;
+    const CertSnapshot s = certSnapshotFromDer(cd, one(key));
     EXPECT_FALSE(s.signingCapable);
     EXPECT_TRUE(s.alwaysAuthenticate);
 }
@@ -297,8 +353,8 @@ TEST(LmCertReaderKat, GarbageDerYieldsDiagnosticNotCrash)
 {
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = {0xDE, 0xAD, 0xBE, 0xEF};
-    cd.keyFID = std::uint16_t{0x1};
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, one(key));
     EXPECT_EQ(s.certId.size(), 64u) << "certId still minted from the raw bytes";
     EXPECT_FALSE(s.signingCapable) << "unparseable cert is never a usable signing handle";
     EXPECT_TRUE(field(s, "diagnostic", "parseError").has_value()) << "failure surfaced in the reserved group";
@@ -316,7 +372,7 @@ TEST(LmCertReaderKat, SanAndIanDecodePerType)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     EXPECT_EQ(field(s, "san", "dns0"), "example.org");
     EXPECT_EQ(field(s, "san", "email1"), "pera@example.org");
@@ -329,7 +385,7 @@ TEST(LmCertReaderKat, BasicConstraintsDecodesCaAndPathLen)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     EXPECT_EQ(field(s, "basicConstraints", "isCa"), "true");
     EXPECT_EQ(field(s, "basicConstraints", "pathLen"), "1");
@@ -341,7 +397,7 @@ TEST(LmCertReaderKat, SubjectAndAuthorityKeyIdentifierAreCleanHex)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     const auto ski = field(s, "cert", "subjectKeyIdentifier");
     ASSERT_TRUE(ski.has_value());
@@ -361,7 +417,7 @@ TEST(LmCertReaderKat, CrlDpAiaAndPoliciesDecode)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     EXPECT_EQ(field(s, "crlDp", "url0"), "https://example.org/crl.der");
     EXPECT_EQ(field(s, "aia", "ocsp0"), "https://example.org/ocsp");
@@ -375,7 +431,7 @@ TEST(LmCertReaderKat, CriticalExtensionLabelSuffixAndNoDuplicateRawDump)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     // basicConstraints was minted "critical" above; the generic "ext" dump
     // must not carry a SECOND (raw hex) row for an OID already served by a
@@ -412,7 +468,7 @@ TEST(LmCertReaderKat, TypedGroupsCarryCriticalityAsADataCell)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     // basicConstraints is minted critical: the group grows a "critical" cell
     // whose value says so. The empty labelKey is the cell's own signature --
@@ -449,7 +505,7 @@ TEST(LmCertReaderKat, CriticalSuffixReachesCertGroupCellLabelsToo)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     // SKI and AKI are the two typed OIDs whose values are CELLS of the "cert"
     // group rather than groups of their own, so their marker rides the field
@@ -468,7 +524,7 @@ TEST(LmCertReaderKat, ExtendedKeyUsageGroupCarriesFriendlyNamesWithDottedFallbac
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     // The OID database resolves the first; the second cannot be resolved by
     // anything, and falls back to its dotted form rather than to an empty row.
@@ -489,7 +545,7 @@ TEST(LmCertReaderKat, ExtendedKeyUsageIsNotAlsoDumpedRaw)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     // 2.5.29.37 has been on the typed-OID skip list all along; now that it also
     // owns a group, a client seeing it twice -- once named, once as opaque hex
@@ -513,7 +569,7 @@ TEST(LmCertReaderKat, NoExtendedKeyUsageMeansNoEkuGroup)
     ASSERT_FALSE(der.empty());
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, {});
 
     EXPECT_FALSE(groupLabel(s, "eku").has_value());
     EXPECT_TRUE(s.ekuOids.empty());
@@ -526,9 +582,9 @@ TEST(LmCertReaderKat, CarriesTheCardsKeyIdWhenItHasOne)
     namespace T = LibreSCRS::Agent::Test;
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature,keyEncipherment");
-    cd.keyFID = std::uint16_t{0x47};
-    cd.ckaId = {0xF7, 0x13, 0x4B, 0x02, 0x7C, 0xD6, 0x45, 0x57, 0x86, 0x0A, 0xF5, 0x4E, 0xB9, 0xCD, 0x1D, 0x41};
-    EXPECT_EQ(certSnapshotFromDer(cd).keyId, cd.ckaId);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    key.cardId = {0xF7, 0x13, 0x4B, 0x02, 0x7C, 0xD6, 0x45, 0x57, 0x86, 0x0A, 0xF5, 0x4E, 0xB9, 0xCD, 0x1D, 0x41};
+    EXPECT_EQ(certSnapshotFromDer(cd, one(key)).keyId, key.cardId);
 }
 
 // A card that names no iD still gets a non-empty one, computed from the key.
@@ -537,8 +593,8 @@ TEST(LmCertReaderKat, ComputesTheKeyIdWhenTheCardGivesNone)
     const auto der = makeSelfSignedV3Der("No Id", "critical,digitalSignature");
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = der;
-    cd.keyFID = std::uint16_t{0x01};
-    const CertSnapshot s = certSnapshotFromDer(cd);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    const CertSnapshot s = certSnapshotFromDer(cd, one(key));
     EXPECT_FALSE(s.keyId.empty());
     EXPECT_EQ(s.keyId, LibreSCRS::Agent::Operations::fallbackKeyIdFromCertDer(der));
 }
@@ -556,9 +612,9 @@ TEST(LmCertReaderKat, ClassifiesRsaEcAndOtherKeys)
     const auto snap = [](const std::vector<std::uint8_t>& der) {
         LibreSCRS::Plugin::CertificateData cd;
         cd.derBytes = der;
-        cd.keyFID = std::uint16_t{0x01};
-        cd.canDerive = true;
-        return certSnapshotFromDer(cd);
+        LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+        key.canDerive = true;
+        return certSnapshotFromDer(cd, one(key));
     };
     const auto rsa = snap(makeSelfSignedV3Der("Rsa", "critical,digitalSignature"));
     EXPECT_EQ(rsa.keyType, KeyType::Rsa);
@@ -591,8 +647,8 @@ TEST(LmCertReaderKat, ClassifiesRsaEcAndOtherKeys)
 
     LibreSCRS::Plugin::CertificateData broken;
     broken.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00};
-    broken.keyFID = std::uint16_t{0x01};
-    const auto b = certSnapshotFromDer(broken);
+    LibreSCRS::Plugin::KeyData brokenKey = keyOnTheCardFor(broken);
+    const auto b = certSnapshotFromDer(broken, one(brokenKey));
     EXPECT_EQ(b.keyType, KeyType::Other);
     EXPECT_FALSE(b.keyId.empty()) << "even an unreadable certificate has an ID";
 }
@@ -603,12 +659,12 @@ TEST(LmCertReaderKat, DeriveNeedsThePluginsWordAndAnEcKey)
     namespace T = LibreSCRS::Agent::Test;
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec");
-    cd.keyFID = std::uint16_t{0x47};
-    EXPECT_FALSE(certSnapshotFromDer(cd).canDerive);
-    cd.canDerive = true;
-    EXPECT_TRUE(certSnapshotFromDer(cd).canDerive);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canDerive);
+    key.canDerive = true;
+    EXPECT_TRUE(certSnapshotFromDer(cd, one(key)).canDerive);
     cd.derBytes = makeSelfSignedV3Der("Rsa", "critical,keyAgreement");
-    EXPECT_FALSE(certSnapshotFromDer(cd).canDerive) << "an RSA key never derives";
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canDerive) << "an RSA key never derives";
 }
 
 // A key signs RSA-PSS only when the card's plugin says it can AND the key is
@@ -618,14 +674,14 @@ TEST(LmCertReaderKat, RsaPssNeedsThePluginsWordAndAnRsaKey)
     namespace T = LibreSCRS::Agent::Test;
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = makeSelfSignedV3Der("Rsa", "critical,digitalSignature");
-    cd.keyFID = std::uint16_t{0x9A};
-    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an RSA key alone is not the capability";
-    cd.canSignPss = true;
-    EXPECT_TRUE(certSnapshotFromDer(cd).canSignPss);
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canSignPss) << "an RSA key alone is not the capability";
+    key.canSignPss = true;
+    EXPECT_TRUE(certSnapshotFromDer(cd, one(key)).canSignPss);
     cd.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec", "critical,digitalSignature");
-    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an EC key never signs RSA-PSS";
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canSignPss) << "an EC key never signs RSA-PSS";
     cd.derBytes = T::selfSignedCert(T::namedKey("RSA-PSS").get(), "Other", "critical,digitalSignature");
-    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an RSASSA-PSS key is not an RSA key on this surface";
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canSignPss) << "an RSASSA-PSS key is not an RSA key on this surface";
     cd.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00};
-    EXPECT_FALSE(certSnapshotFromDer(cd).canSignPss) << "an unreadable certificate has no capability";
+    EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canSignPss) << "an unreadable certificate has no capability";
 }

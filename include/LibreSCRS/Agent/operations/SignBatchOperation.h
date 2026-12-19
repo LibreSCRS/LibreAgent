@@ -22,6 +22,8 @@ public:
         // Per-reader shared-session holder, injected by OperationManager from the
         // worker that serialises this reader's ops (single-threaded; no locking).
         CardSessionHolder* holder{nullptr};
+        // Reads the card for the sake of a key or a PIN (one resolution).
+        CardViewSource& cardViews;
         Signer& signer;
         PrompterClientBase& prompter;
         PromptSerializer& serializer;

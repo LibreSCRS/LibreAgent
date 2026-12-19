@@ -4,20 +4,26 @@
 
 #include <LibreSCRS/Agent/SecureZero.h>
 #include <LibreSCRS/Logging.h>
-#include <LibreSCRS/Agent/operations/LmSeams.h>      // selectSigningCandidate, SigningSelection
-#include "operations/RawCryptoFlow.h"                // RawCryptoFlowDeps
+#include <LibreSCRS/Agent/operations/LmSeams.h> // classifyCertKey
+#include "operations/RawCryptoFlow.h"           // RawCryptoFlowDeps
+#include "util/KeyIdentityPrefix.h"
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h> // ecPeerPointOnCertCurve
 
 #include <LibreSCRS/Auth/AuthRequirement.h> // PreReadAuthMethod
 #include <LibreSCRS/Certificate/ParsedCertificate.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>    // CanonicalPublicKey
 #include <LibreSCRS/Plugin/PinDeposit.h> // ScopedPinDeposit
 #include <LibreSCRS/Plugin/PluginTypes.h>
+#include <LibreSCRS/Plugin/SignatureCheck.h>
 #include <LibreSCRS/Secure/Buffer.h>
 #include <LibreSCRS/Secure/String.h>
 
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace LibreSCRS::Agent::Operations {
@@ -46,6 +52,11 @@ RawCryptoStatus mapSignOutcome(LibreSCRS::Plugin::SignResultOutcome o) noexcept
     case O::PinIncorrect:
     case O::PinBlocked:
         return RawCryptoStatus::AuthFailed;
+    case O::KeyMismatch:
+        // The plugin withheld a signature that does not verify with the key
+        // it was asked for: a fault of the card or the plugin, not of the PIN,
+        // and not a channel to recover.
+        return RawCryptoStatus::KeyMismatch;
     case O::Cancelled:
     case O::PluginError:
     case O::Unspecified:
@@ -74,16 +85,22 @@ RawCryptoStatus mapDecipherOutcome(LibreSCRS::Plugin::DecipherResultOutcome o) n
     return RawCryptoStatus::CardError;
 }
 
-// Erases the PIN deposited with @p plugin for @p session. An empty value
-// erases that one credential and nothing else, so the channel's other
-// credentials (the CAN that re-opens secure messaging) stay. setCredentials
-// may throw (allocation, a session that went away); this must not, and losing
-// the erase is logged, never fatal.
-void erasePinFrom(LibreSCRS::Plugin::CardPlugin& plugin, LibreSCRS::SmartCard::CardSession& session) noexcept
+// Erases the value deposited with @p plugin for the PIN @p pin on @p session.
+// An empty value erases that one deposit and nothing else, so deposits for
+// other PINs and the channel's credentials (the CAN that re-opens secure
+// messaging) stay. depositPin contains what its implementation throws and
+// answers false; this must not throw either, and losing the erase is logged,
+// never fatal.
+void erasePinFrom(LibreSCRS::Plugin::CardPlugin& plugin, LibreSCRS::SmartCard::CardSession& session,
+                  const LibreSCRS::Plugin::PinId& pin) noexcept
 {
+    bool erased = false;
     try {
-        plugin.setCredentials(session, "pin", LibreSCRS::Secure::String{});
+        erased = plugin.depositPin(session, pin, LibreSCRS::Secure::String{});
     } catch (...) {
+        erased = false;
+    }
+    if (!erased) {
         try {
             log::warn("rawcrypto: could not erase the deposited PIN from the plugin");
         } catch (...) {
@@ -92,13 +109,27 @@ void erasePinFrom(LibreSCRS::Plugin::CardPlugin& plugin, LibreSCRS::SmartCard::C
     }
 }
 
+// A key the card protects, or may protect, with a PIN its record does not
+// name. There is no PIN to ask for or to present, so the key is not used at
+// all: run without one, it would work on whatever the held session happens to
+// be verified for.
+[[nodiscard]] bool pinIsNotNamed(const LibreSCRS::Plugin::KeyData& key) noexcept
+{
+    return key.protection != LibreSCRS::Plugin::KeyProtection::None && !key.pin;
+}
+
 // One raw operation under the PIN rule of a raw operation. A @p pin given for
-// it is deposited for the operation's one card transaction (ScopedPinDeposit,
-// erased unless kept for the lease); without one, the plugin presents the PIN
-// an earlier operation left for the lease. Either way that PIN stays only after
-// an ordinary key's success: any other outcome erases it, so a card that
-// refused it never sees it again. A plugin's own throw already arrives as a
-// failed outcome (CardPlugin contains it); what can still throw out of
+// it is deposited under @p keyPin -- the PIN the key's record names -- for the
+// operation's one card transaction (ScopedPinDeposit, erased unless kept for
+// the lease); without one, the plugin presents the PIN an earlier operation
+// left for the lease. Either way that PIN stays only after an ordinary key's
+// success: any other outcome erases it, so a card that refused it never sees
+// it again. A plugin that does not take the deposit ends the operation as a
+// device error before the key is used: it never runs without the PIN it was
+// given. A key the card runs without a PIN has nothing deposited and nothing
+// erased. A key whose PIN is not named (pinIsNotNamed) is refused as not
+// found, before a PIN is taken or the plugin is called. A plugin's own throw already arrives
+// as a failed outcome (CardPlugin contains it); what can still throw out of
 // @p operation is this side's work around the call -- the result copy, a log
 // line -- and that erases the PIN too before it propagates. An empty @p pin
 // would itself erase the deposit and let the card run the operation on
@@ -106,15 +137,30 @@ void erasePinFrom(LibreSCRS::Plugin::CardPlugin& plugin, LibreSCRS::SmartCard::C
 // before the key is used.
 template <typename Operation>
 RawCryptoResult underTheOperationsPin(LibreSCRS::Plugin::CardPlugin& plugin, LibreSCRS::SmartCard::CardSession& session,
-                                      const LibreSCRS::Secure::String* pin, bool perOperation, Operation&& operation)
+                                      const LibreSCRS::Plugin::KeyData& key, const LibreSCRS::Secure::String* pin,
+                                      bool perOperation, Operation&& operation)
 {
+    if (pinIsNotNamed(key)) {
+        return err(RawCryptoStatus::KeyNotFound);
+    }
+    const std::optional<LibreSCRS::Plugin::PinId>& keyPin = key.pin;
+    const auto eraseKept = [&]() noexcept {
+        if (keyPin) {
+            erasePinFrom(plugin, session, *keyPin);
+        }
+    };
     if (pin != nullptr && pin->empty()) {
-        erasePinFrom(plugin, session);
+        eraseKept();
         return err(RawCryptoStatus::AuthFailed);
     }
     std::optional<LibreSCRS::Plugin::ScopedPinDeposit> deposit;
-    if (pin != nullptr) {
-        deposit.emplace(plugin, session, *pin); // erases itself if the deposit throws half-way
+    if (pin != nullptr && keyPin) {
+        try {
+            deposit.emplace(plugin, session, *keyPin, *pin); // erases itself when the plugin does not take it
+        } catch (const std::runtime_error&) {
+            log::warn("rawcrypto: the plugin did not take the PIN deposit; the key was not used");
+            return err(RawCryptoStatus::CardError);
+        }
     }
     try {
         RawCryptoResult out = std::forward<Operation>(operation)();
@@ -123,24 +169,43 @@ RawCryptoResult underTheOperationsPin(LibreSCRS::Plugin::CardPlugin& plugin, Lib
                 deposit->keepForLease();
             }
         } else if (!deposit) {
-            erasePinFrom(plugin, session);
+            eraseKept();
         }
         return out;
     } catch (...) {
         if (!deposit) {
-            erasePinFrom(plugin, session);
+            eraseKept();
         }
         throw;
     }
 }
 
-// The resolved plugin, for its per-session PIN deposit. setCredentials is
+// Whether @p signature is the signature of the key the request named, over
+// @p input by @p mechanism -- the same mechanism and input the plugin was
+// given. Two checks, in this order: the key record's public key has the
+// identity the request named (the key the certificate names), so the check
+// is tied to what the caller asked for and not to the plugin's bookkeeping;
+// then the signature verifies under that public key.
+[[nodiscard]] bool isTheNamedKeysSignature(const ResolvedKey& key, LibreSCRS::Plugin::SignMechanism mechanism,
+                                           std::span<const std::uint8_t> input, std::span<const std::uint8_t> signature)
+{
+    if (!key.certificate.key) {
+        return false;
+    }
+    const auto publicKey = LibreSCRS::Plugin::CanonicalPublicKey::fromSpki(key.record.publicKey);
+    if (!publicKey || publicKey->id != *key.certificate.key) {
+        return false;
+    }
+    return LibreSCRS::Plugin::signatureVerifies(publicKey->spki, mechanism, input, signature);
+}
+
+// The resolved plugin, for its per-session PIN deposit. depositPin is
 // non-const, but the candidate routing holds plugins as
 // shared_ptr<const CardPlugin> because the crypto NVIs (sign / decipher) are
 // const. Depositing a per-session credential is a *logically const* mutation:
 // the plugins keep it in session-keyed, mutex-guarded storage and the loaded
 // plugin object is not truly const, so this const_cast is well-defined.
-LibreSCRS::Plugin::CardPlugin& depositPlugin(const SigningSelection& selection)
+LibreSCRS::Plugin::CardPlugin& depositPlugin(const ResolvedKey& selection)
 {
     return const_cast<LibreSCRS::Plugin::CardPlugin&>(*selection.plugin);
 }
@@ -155,12 +220,13 @@ void bindLmRawCrypto(RawCryptoFlowDeps& deps)
     deps.deriveOp = deriveRaw;
 }
 
-void eraseDepositedPin(const CandidateList& candidates, LibreSCRS::SmartCard::CardSession& session) noexcept
+void eraseDepositedPin(const CandidateList& candidates, LibreSCRS::SmartCard::CardSession& session,
+                       const LibreSCRS::Plugin::PinId& pin) noexcept
 {
     for (const auto& candidate : candidates) {
         if (candidate) {
             // const_cast: see depositPlugin.
-            erasePinFrom(const_cast<LibreSCRS::Plugin::CardPlugin&>(*candidate), session);
+            erasePinFrom(const_cast<LibreSCRS::Plugin::CardPlugin&>(*candidate), session, pin);
         }
     }
 }
@@ -199,18 +265,20 @@ std::optional<LibreSCRS::Plugin::SignMechanism> ecdsaMechanismForDigest(std::siz
     }
 }
 
-RawCryptoPreflight preflight(const CandidateList& candidates, const std::string& certId, Mechanism mechanism,
-                             std::span<const std::uint8_t> input, LibreSCRS::SmartCard::CardSession& session)
+RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std::span<const std::uint8_t> input,
+                          LibreSCRS::SmartCard::CardSession& session)
 {
-    const auto refuse = [](RawCryptoStatus s) { return RawCryptoPreflight{.status = s, .key = std::nullopt}; };
-    // Anti-TOCTOU routing reused from the AdES path: resolve certId against the
-    // card present NOW, returning the owning plugin + the exact CertificateData.
-    // Every refusal, KeyAmbiguous included, is KeyNotFound here.
-    auto selection = selectSigningCandidate(candidates, certId, session);
-    if (!selection || !selection->cert.keyFID.has_value()) {
+    const auto refuse = [](RawCryptoStatus s) { return s; };
+    // The key is the one the flow resolved off the card present NOW, with the
+    // plugin that runs the operation; nothing is chosen here.
+    if (!resolved.plugin || !resolved.certificate.key.has_value()) {
         return refuse(RawCryptoStatus::KeyNotFound);
     }
-    auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(selection->cert.derBytes);
+    // Here, so that no PIN and no consent is asked for a key that cannot be used.
+    if (pinIsNotNamed(resolved.record)) {
+        return refuse(RawCryptoStatus::KeyNotFound);
+    }
+    auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(resolved.certificate.derBytes);
     const CertKeyClass key = parsed ? classifyCertKey(*parsed) : CertKeyClass{};
     const std::size_t k = (key.bits + 7) / 8; // RSA modulus bytes; EC field bytes
     switch (mechanism) {
@@ -222,7 +290,7 @@ RawCryptoPreflight preflight(const CandidateList& candidates, const std::string&
         // A PACE card's RSA key hashes the message on the card and takes no
         // caller-built block; the PKCS#11 module offers it the hash-on-card
         // mechanism only. Refused here, before the PIN, for every client.
-        if (selection->plugin->preReadAuth(session) == LibreSCRS::Auth::PreReadAuthMethod::Can) {
+        if (resolved.plugin->preReadAuth(session) == LibreSCRS::Auth::PreReadAuthMethod::Can) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
         break;
@@ -231,7 +299,7 @@ RawCryptoPreflight preflight(const CandidateList& candidates, const std::string&
         // card's RSA key hashes it on the card; any other takes a caller-built
         // block and is never handed a message to hash.
         if (key.type != KeyType::Rsa || input.empty() ||
-            selection->plugin->preReadAuth(session) != LibreSCRS::Auth::PreReadAuthMethod::Can) {
+            resolved.plugin->preReadAuth(session) != LibreSCRS::Auth::PreReadAuthMethod::Can) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
         break;
@@ -248,7 +316,7 @@ RawCryptoPreflight preflight(const CandidateList& candidates, const std::string&
         // hashes the message itself never does, so it needs no rule of its own
         // here -- and only a modulus that holds digest + salt + 2 bytes.
         const auto digestLength = rsaPssDigestLength(mechanism);
-        if (!digestLength || key.type != KeyType::Rsa || !selection->cert.canSignPss || input.size() != *digestLength ||
+        if (!digestLength || key.type != KeyType::Rsa || !resolved.record.canSignPss || input.size() != *digestLength ||
             k < 2 * *digestLength + 2) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
@@ -261,7 +329,7 @@ RawCryptoPreflight preflight(const CandidateList& candidates, const std::string&
         // For PKS the signature key (no keyEncipherment) is decrypt-incapable and
         // the card hard-fails NOT_ALLOWED; refused before consent, so a refused
         // decryption never asks for a PIN.
-        if (!certKeyUsagePermitsDecrypt(selection->cert.derBytes)) {
+        if (!certKeyUsagePermitsDecrypt(resolved.certificate.derBytes)) {
             log::warn("rawcrypto: a decryption with a key whose certificate keyUsage forbids it");
             return refuse(RawCryptoStatus::NotSupported);
         }
@@ -274,25 +342,25 @@ RawCryptoPreflight preflight(const CandidateList& candidates, const std::string&
         // peer's uncompressed point on that key's curve. Checked here because
         // the plugin cannot name the curve (its field length does not), and a
         // malformed point under PACE secure messaging ends the session.
-        if (key.type != KeyType::Ec || !selection->cert.canDerive) {
+        if (key.type != KeyType::Ec || !resolved.record.canDerive) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
         if (input.size() != 1 + 2 * k || input.front() != 0x04 ||
-            !ecPeerPointOnCertCurve(selection->cert.derBytes, input)) {
+            !ecPeerPointOnCertCurve(resolved.certificate.derBytes, input)) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
         break;
     default:
         return refuse(RawCryptoStatus::NotSupported);
     }
-    return RawCryptoPreflight{.status = RawCryptoStatus::Ok, .key = std::move(*selection)};
+    return RawCryptoStatus::Ok;
 }
 
-RawCryptoResult signRaw(const SigningSelection& key, Mechanism mechanism, std::span<const std::uint8_t> input,
+RawCryptoResult signRaw(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
                         const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
                         LibreSCRS::CancelToken token)
 {
-    if (!key.plugin || !key.cert.keyFID.has_value()) {
+    if (!key.plugin || !key.certificate.key.has_value() || pinIsNotNamed(key.record)) {
         return err(RawCryptoStatus::KeyNotFound);
     }
     using SM = LibreSCRS::Plugin::SignMechanism;
@@ -324,19 +392,29 @@ RawCryptoResult signRaw(const SigningSelection& key, Mechanism mechanism, std::s
     }
     // Consent per operation is the card's rule, read from the card in the
     // reader now. Without a PIN for THIS operation such a key is not touched.
-    const bool perOperation = key.cert.alwaysAuthenticate;
+    const bool perOperation = key.record.alwaysAuthenticate;
     if (perOperation && pin == nullptr) {
         return RawCryptoResult{.status = RawCryptoStatus::ConsentRequired, .bytes = {}, .alwaysAuthenticate = true};
     }
     // A PIN goes to the plugin, which verifies it and uses the key in one card
     // transaction; how long it stays there is underTheOperationsPin's rule.
-    return underTheOperationsPin(depositPlugin(key), session, pin, perOperation, [&] {
-        auto sr = key.plugin->sign(session, *key.cert.keyFID, input, *pluginMechanism, token);
+    return underTheOperationsPin(depositPlugin(key), session, key.record, pin, perOperation, [&] {
+        auto sr = key.plugin->sign(session, key.record.id, input, *pluginMechanism, token);
         RawCryptoResult out;
         out.status = mapSignOutcome(sr.outcome);
         out.alwaysAuthenticate = perOperation;
+        // Checked here, inside the operation: a signature that fails the check
+        // also erases the PIN deposited for it.
+        if (out.status == RawCryptoStatus::Ok && !isTheNamedKeysSignature(key, *pluginMechanism, input, sr.signature)) {
+            out.status = RawCryptoStatus::KeyMismatch;
+        }
         if (out.status == RawCryptoStatus::Ok) {
-            out.bytes = sr.signature;
+            out.bytes = std::move(sr.signature);
+        } else if (out.status == RawCryptoStatus::KeyMismatch) {
+            LibreSCRS::Agent::secureZero(sr.signature);
+            sr.signature.clear();
+            log::errorf("rawcrypto: the signature is not one of key {}; it is not returned",
+                        keyIdentityPrefix(key.certificate.key.value_or(key.record.id).bytes));
         } else if (out.status == RawCryptoStatus::NotSupported) {
             log::warn("rawcrypto: the resolving plugin does not implement the requested sign mechanism");
         }
@@ -351,20 +429,24 @@ namespace {
 // result copied out through a cleansing buffer and the plugin's copy wiped on
 // every outcome (a plaintext and a derived secret alike). The caller has
 // checked that the request's mechanism is the one @p pluginMechanism runs.
-RawCryptoResult decipherWithKey(const SigningSelection& key, LibreSCRS::Plugin::DecipherMechanism pluginMechanism,
+RawCryptoResult decipherWithKey(const ResolvedKey& key, LibreSCRS::Plugin::DecipherMechanism pluginMechanism,
                                 std::span<const std::uint8_t> input, const LibreSCRS::Secure::String* pin,
                                 LibreSCRS::SmartCard::CardSession& session, LibreSCRS::CancelToken token,
                                 const char* notSupportedWarning)
 {
+    // Before the consent rule: a key that cannot be used asks for no consent.
+    if (pinIsNotNamed(key.record)) {
+        return err(RawCryptoStatus::KeyNotFound);
+    }
     // The card's per-operation consent rule, as in signRaw.
-    const bool perOperation = key.cert.alwaysAuthenticate;
+    const bool perOperation = key.record.alwaysAuthenticate;
     if (perOperation && pin == nullptr) {
         return RawCryptoResult{.status = RawCryptoStatus::ConsentRequired, .bytes = {}, .alwaysAuthenticate = true};
     }
     // The PIN for this operation goes to the plugin and lives as in signRaw:
     // VERIFY and the decipher in one card transaction.
-    return underTheOperationsPin(depositPlugin(key), session, pin, perOperation, [&] {
-        auto dr = key.plugin->decipher(session, *key.cert.keyFID, input, pluginMechanism, token);
+    return underTheOperationsPin(depositPlugin(key), session, key.record, pin, perOperation, [&] {
+        auto dr = key.plugin->decipher(session, key.record.id, input, pluginMechanism, token);
         RawCryptoResult out;
         out.status = mapDecipherOutcome(dr.outcome);
         out.alwaysAuthenticate = perOperation;
@@ -384,11 +466,11 @@ RawCryptoResult decipherWithKey(const SigningSelection& key, LibreSCRS::Plugin::
 
 } // namespace
 
-RawCryptoResult decryptRaw(const SigningSelection& key, Mechanism mechanism, std::span<const std::uint8_t> ciphertext,
+RawCryptoResult decryptRaw(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> ciphertext,
                            const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
                            LibreSCRS::CancelToken token)
 {
-    if (!key.plugin || !key.cert.keyFID.has_value()) {
+    if (!key.plugin || !key.certificate.key.has_value()) {
         return err(RawCryptoStatus::KeyNotFound);
     }
     if (mechanism != Mechanism::RsaPkcs1Decrypt) {
@@ -402,11 +484,11 @@ RawCryptoResult decryptRaw(const SigningSelection& key, Mechanism mechanism, std
                            "(pkcs15/NAM family)");
 }
 
-RawCryptoResult deriveRaw(const SigningSelection& key, Mechanism mechanism, std::span<const std::uint8_t> peerPoint,
+RawCryptoResult deriveRaw(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> peerPoint,
                           const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
                           LibreSCRS::CancelToken token)
 {
-    if (!key.plugin || !key.cert.keyFID.has_value()) {
+    if (!key.plugin || !key.certificate.key.has_value()) {
         return err(RawCryptoStatus::KeyNotFound);
     }
     if (mechanism != Mechanism::EcdhDerive) {
@@ -417,7 +499,7 @@ RawCryptoResult deriveRaw(const SigningSelection& key, Mechanism mechanism, std:
     // The secret is ceil(bits/8) bytes of the key's curve -- what the wire
     // promises every client. A plugin answer of another length is not passed on.
     if (out.status == RawCryptoStatus::Ok) {
-        const auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(key.cert.derBytes);
+        const auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(key.certificate.derBytes);
         const CertKeyClass curve = parsed ? classifyCertKey(*parsed) : CertKeyClass{};
         if (curve.type != KeyType::Ec || out.bytes.size() != (curve.bits + 7) / 8) {
             LibreSCRS::Agent::secureZero(out.bytes);

@@ -31,6 +31,9 @@ class CardSessionHolder;
 struct KeyActivationFlowDeps
 {
     CardSessionHolder& holder;
+    // The one read of the card for the sake of a key or a PIN: the flow
+    // hands it every plugin of the card, the resolution decides the rest.
+    CardViewSource& cardViews;
     CredentialManager& credentials;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
@@ -46,11 +49,6 @@ struct KeyActivationFlowDeps
     // gates on record.keyActivatable BEFORE prompting: a card that cannot activate
     // its signing key answers Unsupported without ever raising a PIN dialog.
     CredentialRecord record;
-    // Identity of the plugin whose listing produced the snapshot `record` was
-    // resolved from (CredentialSnapshot::listPluginId; empty when unknown). The
-    // activation is routed to this plugin FIRST — the record belongs to its
-    // listing, so another candidate must not intercept the mutation.
-    std::string listPluginId;
     std::string cardKey;
     std::string requester; // resolved, sanitized caller id (audit line only)
     std::string reader;    // human reader name (audit line only)
@@ -62,9 +60,10 @@ struct KeyActivationFlowDeps
 };
 
 // Pure orchestration, no LM types in the public result: gate on the record's
-// keyActivatable capability -> open the held session + install the channel
-// credential provider -> prompt the SIGN PIN once (single secret, never cached,
-// never an fd) -> activateSigningKey(session, signPin) -> map PINResult onto a
+// keyActivatable capability and the key it names (activationKey) -> open the
+// held session + install the channel credential provider -> prompt the SIGN PIN
+// once (single secret, never cached, never an fd) ->
+// activateSigningKey(session, key, signPin) -> map PINResult onto a
 // wire-facing CredentialOpResult (the LM outcome —
 // including KeyActivationFailed — is preserved verbatim, its wire ErrorCode
 // mapping being a later task's job). No bus, no threading.

@@ -64,6 +64,7 @@ void SignBatchOperation::doWork()
 
     BatchSignFlow flow(BatchSignFlowDeps{
         .holder = *m_deps.holder,
+        .cardViews = m_deps.cardViews,
         .signer = m_deps.signer,
         .prompter = m_deps.prompter,
         .serializer = m_deps.serializer,

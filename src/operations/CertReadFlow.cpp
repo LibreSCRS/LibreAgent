@@ -4,7 +4,7 @@
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include <LibreSCRS/Logging.h>
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // pkiCandidates
+#include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum
 #include <atomic>
@@ -158,10 +158,9 @@ CertReadFlow::Result CertReadFlow::run()
         return makeError(opened.code, "op.open_failed", std::move(opened.msgFallback));
     }
     auto session = std::move(opened.session);
-    // Thread the resolved candidate list forward; the cert read routes across the
-    // PKI-capable subset (capability-aware routing, lazy fallback in the seam).
+    // Every plugin of the card goes to the card view; which of them reads a
+    // list is decided there.
     auto candidates = std::move(opened.candidates);
-    auto pkiCands = pkiCandidates(candidates);
 
     // Set true by the credential provider iff a prompt fails because the
     // prompter UI broke / was absent (NOT cancellation, NOT a wrong secret);
@@ -205,7 +204,11 @@ CertReadFlow::Result CertReadFlow::run()
     }
     m_deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
     m_deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Reading));
-    auto outcome = m_deps.certReader.read(*session, pkiCands, m_deps.token);
+    // The list is the card view's: the same resolution an operation with a
+    // key runs, so the list offers what an operation finds. Only a card of one
+    // plugin is not asked for its PINs, which no part of the list comes from.
+    const auto view = m_deps.cardViews.readForCertificateListing(session, candidates, m_provider, m_deps.token);
+    auto outcome = m_deps.certReader.read(*view);
     // A cancelled token wins over the read status: on shutdown the token is the
     // agent-wide shutdown-cancel token, so bailing here returns Cancelled BEFORE
     // the AuthFailed branch below touches the credential cache — which an

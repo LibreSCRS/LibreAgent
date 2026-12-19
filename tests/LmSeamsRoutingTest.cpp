@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
-// Deterministic, card-free unit coverage for the seam routing-selection logic
-// extracted out of LmSigner::sign and LmCertificateReader::read. Both decisions
-// are exercised here against stub plugins that return canned CertificateData
-// (no real signing engine, no real card I/O), so the certId-owner selection and
-// the first-non-empty selection are no longer HW-smoke-only.
+// Deterministic, card-free unit coverage for what LmSigner::sign and
+// LmCertificateReader::read take from the card view: the key a certId
+// resolves to, and the certificates a read lists. Both are exercised here
+// against stub plugins that return canned CertificateData (no real signing
+// engine, no real card I/O), through the production resolution of the card.
 //
 // The expected certId is computed with the production sha256Hex(DER) so each
 // case is a true known-answer test, not a tautology against the same code path.
@@ -13,7 +13,9 @@
 #include <LibreSCRS/Agent/config/ConfigStore.h>
 #include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <LibreSCRS/Agent/operations/SigningEngineProvider.h>
-#include "TestCertMint.h"
+#include "fakes/CardScenarios.h"
+#include "operations/CardView.h"
+#include "fakes/ScriptedCardPlugin.h"
 #include "../src/operations/LmSignResultMapping.h" // mapSigningResultStatus (extracted, unit-testable)
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
@@ -26,11 +28,10 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include <LibreSCRS/Secure/String.h>
-#include <openssl/evp.h>
-#include <openssl/rsa.h>
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <filesystem>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <span>
@@ -44,8 +45,9 @@ namespace sign = LibreSCRS::Signing;
 
 namespace {
 
-// Stub CardPlugin whose readCertificates returns a canned list (or throws). The
-// rest of the CardPlugin surface is unused by the routing decisions under test.
+// Stub CardPlugin whose readCertificates returns a canned list (or throws),
+// and whose readKeys describes every key those certificates name. The rest of
+// the CardPlugin surface is unused by the routing decisions under test.
 class CertStubPlugin final : public LibreSCRS::Plugin::CardPlugin
 {
 public:
@@ -54,6 +56,10 @@ public:
     {
         setIdentity(std::move(id), 0);
     }
+
+    // false: the plugin names keys on its certificates and describes none.
+    bool describesKeys = true;
+    mutable int keyReads = 0;
 
     LibreSCRS::Plugin::CardCapabilities capabilities() const override
     {
@@ -73,6 +79,23 @@ protected:
         }
         return m_certs;
     }
+    std::vector<LibreSCRS::Plugin::KeyData> doReadKeys(LibreSCRS::SmartCard::CardSession&) const override
+    {
+        ++keyReads;
+        std::vector<LibreSCRS::Plugin::KeyData> keys;
+        if (!describesKeys) {
+            return keys;
+        }
+        for (const auto& cd : m_certs) {
+            if (cd.key && std::ranges::find(keys, *cd.key, &LibreSCRS::Plugin::KeyData::id) == keys.end()) {
+                // A key used without a PIN: one the card view offers.
+                auto& key = keys.emplace_back();
+                key.id = *cd.key;
+                key.protection = LibreSCRS::Plugin::KeyProtection::None;
+            }
+        }
+        return keys;
+    }
     LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
     {
         return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
@@ -83,12 +106,21 @@ private:
     bool m_throw;
 };
 
+// The name of a key; `tag` tells one key from another.
+LibreSCRS::Plugin::KeyId keyNamed(std::uint8_t tag)
+{
+    LibreSCRS::Plugin::KeyId id;
+    id.bytes.fill(tag);
+    return id;
+}
+
 // A certificate the card pairs with a key (a signing candidate).
-LibreSCRS::Plugin::CertificateData certWithDer(std::vector<std::uint8_t> der)
+LibreSCRS::Plugin::CertificateData certWithDer(std::vector<std::uint8_t> der, std::uint8_t keyTag = 0x01)
 {
     LibreSCRS::Plugin::CertificateData cd;
     cd.derBytes = std::move(der);
-    cd.keyFID = 0x4401;
+    cd.pairing = LibreSCRS::Plugin::Pairing::Proven;
+    cd.key = keyNamed(keyTag);
     return cd;
 }
 
@@ -100,8 +132,8 @@ LibreSCRS::Plugin::CertificateData certWithoutKey(std::vector<std::uint8_t> der)
     return cd;
 }
 
-std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>
-mkStub(std::string id, std::vector<LibreSCRS::Plugin::CertificateData> certs, bool throwOnRead = false)
+std::shared_ptr<CertStubPlugin> mkStub(std::string id, std::vector<LibreSCRS::Plugin::CertificateData> certs,
+                                       bool throwOnRead = false)
 {
     return std::make_shared<CertStubPlugin>(std::move(id), std::move(certs), throwOnRead);
 }
@@ -113,27 +145,16 @@ std::shared_ptr<LibreSCRS::SmartCard::CardSession> detachedSession()
     return LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
 }
 
+// The card as a flow reads it for the use of a key.
+std::shared_ptr<const CardView> viewOf(const CandidateList& candidates,
+                                       const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session)
+{
+    return resolveCardView(*session, candidates, CardViewPurpose::KeyUse, LibreSCRS::CancelToken{});
+}
+
 } // namespace
 
-// --- selectSigningCandidate (LmSigner::sign routing) ----------------------
-
-TEST(LmSeamsRouting, SelectsTheCandidateOwningTheTargetCertId)
-{
-    const std::vector<std::uint8_t> derA{0x01, 0x02, 0x03};
-    const std::vector<std::uint8_t> derB{0x0A, 0x0B, 0x0C};
-    const std::string certIdB = sha256Hex(derB); // the target
-
-    CandidateList candidates{
-        mkStub("plugin-a", {certWithDer(derA)}),
-        mkStub("plugin-b", {certWithDer(derB)}),
-    };
-    auto session = detachedSession();
-
-    auto sel = selectSigningCandidate(candidates, certIdB, *session);
-    ASSERT_TRUE(sel.has_value()) << "the cert owner must be found";
-    EXPECT_EQ(sel->plugin->pluginId(), "plugin-b") << "selects the candidate whose DER hashes to certId";
-    EXPECT_EQ(sel->cert.derBytes, derB) << "returns the exact CertificateData selected";
-}
+// --- the key a certId resolves to (what LmSigner::sign is handed) ----------
 
 TEST(LmSeamsRouting, SkipsAThrowingCandidateAndChoosesTheNextOwner)
 {
@@ -148,10 +169,11 @@ TEST(LmSeamsRouting, SkipsAThrowingCandidateAndChoosesTheNextOwner)
     };
     auto session = detachedSession();
 
-    auto sel = selectSigningCandidate(candidates, certId, *session);
+    auto sel = viewOf(candidates, session)->resolveByCert(certId);
     ASSERT_TRUE(sel.has_value()) << "a throwing candidate is skipped, not fatal";
     EXPECT_EQ(sel->plugin->pluginId(), "plugin-owner");
-    EXPECT_EQ(sel->cert.derBytes, derTarget);
+    EXPECT_EQ(sel->certificate.derBytes, derTarget);
+    EXPECT_EQ(sel->record.id, sel->certificate.key) << "with the record of the key that certificate names";
 }
 
 TEST(LmSeamsRouting, NoCandidateOwnsCertIdYieldsNullopt)
@@ -166,167 +188,39 @@ TEST(LmSeamsRouting, NoCandidateOwnsCertIdYieldsNullopt)
     };
     auto session = detachedSession();
 
-    auto sel = selectSigningCandidate(candidates, certIdAbsent, *session);
+    auto sel = viewOf(candidates, session)->resolveByCert(certIdAbsent);
     ASSERT_FALSE(sel.has_value());
-    EXPECT_EQ(sel.error(), SignOutcome::Status::KeyNotFound) << "an unowned certId is a key not found";
+    EXPECT_EQ(sel.error(), KeyRefusal::NotFound) << "an unowned certId is a key not found";
+    EXPECT_EQ(unresolvedKeyOutcome(sel.error()).status, SignOutcome::Status::KeyNotFound);
 }
 
-TEST(LmSeamsRouting, NullCandidateEntryIsSkipped)
+// A certificate whose plugin does not describe the key it names: the key is
+// the record of the plugin that does, and the operation goes through that
+// plugin -- the view of the card is one, whichever plugin listed the
+// certificate first.
+TEST(LmSeamsRouting, AKeyOnlyAnotherPluginDescribesIsUsedThroughThatPlugin)
 {
-    const std::vector<std::uint8_t> der{0x42};
-    const std::string certId = sha256Hex(der);
-    CandidateList candidates{nullptr, mkStub("plugin-owner", {certWithDer(der)})};
+    const std::vector<std::uint8_t> der{0x6C, 0x6D};
+    auto owner = mkStub("plugin-owner", {certWithDer(der, 0x10)});
+    owner->describesKeys = false;
+    auto other = mkStub("plugin-other", {certWithDer(der, 0x10)});
+    CandidateList candidates{owner, other};
     auto session = detachedSession();
 
-    auto sel = selectSigningCandidate(candidates, certId, *session);
+    auto sel = viewOf(candidates, session)->resolveByCert(sha256Hex(der));
     ASSERT_TRUE(sel.has_value());
-    EXPECT_EQ(sel->plugin->pluginId(), "plugin-owner");
-}
-
-// One candidate that lists the same certificate under two different keys does
-// not say which key signs: refused as ambiguous, never the first guessed.
-TEST(LmSeamsRouting, OneCandidateWithTheSameCertUnderTwoKeysIsAmbiguous)
-{
-    const std::vector<std::uint8_t> der{0x5A, 0x5B};
-    const std::string certId = sha256Hex(der);
-    auto first = certWithDer(der);
-    first.keyFID = 0x4410;
-    auto second = certWithDer(der);
-    second.keyFID = 0x4411;
-    CandidateList candidates{mkStub("plugin-dup", {first, second})};
-    auto session = detachedSession();
-
-    auto sel = selectSigningCandidate(candidates, certId, *session);
-    ASSERT_FALSE(sel.has_value());
-    EXPECT_EQ(sel.error(), SignOutcome::Status::KeyAmbiguous);
-}
-
-// Two candidates that expose the same certificate expose the same key: the
-// card holds one private key per public key. The first candidate, in priority
-// order, signs -- a card two plugins both claim is not refused.
-TEST(LmSeamsRouting, TwoCandidatesExposingTheSameCertSelectTheFirst)
-{
-    const std::vector<std::uint8_t> der{0x6A, 0x6B};
-    const std::string certId = sha256Hex(der);
-    auto cert = certWithDer(der);
-    cert.keyFID = 0x4410;
-    CandidateList candidates{mkStub("plugin-first", {cert}), mkStub("plugin-second", {cert})};
-    auto session = detachedSession();
-
-    auto sel = selectSigningCandidate(candidates, certId, *session);
-    ASSERT_TRUE(sel.has_value());
-    EXPECT_EQ(sel->plugin->pluginId(), "plugin-first");
+    EXPECT_EQ(sel->plugin->pluginId(), "plugin-other");
+    EXPECT_EQ(sel->record.id, keyNamed(0x10));
 }
 
 // --- LmSigner::sign: one read of the card per signature -----------------
 
 namespace {
 
-// A card with two RSA keys held in memory: readCertificates reports both
-// certificates (and counts the reads), sign answers with a real PKCS#1 v1.5
-// signature by the key the handle names, so the signing service's own checks
-// of the result pass.
-class TwoKeyCard final : public LibreSCRS::Plugin::CardPlugin
-{
-public:
-    static constexpr std::uint16_t kSignerKey = 0x4410;
-    static constexpr std::uint16_t kOtherKey = 0x4411;
-
-    TwoKeyCard()
-    {
-        setIdentity("two-key", 0);
-        signerCert = LibreSCRS::Agent::Test::selfSignedCert(m_signer.get(), "Signer", "critical,digitalSignature");
-        otherCert = LibreSCRS::Agent::Test::selfSignedCert(m_other.get(), "Other", "critical,digitalSignature");
-    }
-
-    LibreSCRS::Plugin::CardCapabilities capabilities() const override
-    {
-        return LibreSCRS::Plugin::CardCapabilities::PKI | LibreSCRS::Plugin::CardCapabilities::PinManagement;
-    }
-    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
-    {
-        return {};
-    }
-    std::vector<std::uint8_t> signerCert;
-    std::vector<std::uint8_t> otherCert;
-    mutable int reads = 0;
-    mutable std::vector<std::uint16_t> signedWith;
-
-protected:
-    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
-    {
-        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
-    }
-    std::vector<LibreSCRS::Plugin::CertificateData>
-    doReadCertificates(LibreSCRS::SmartCard::CardSession&) const override
-    {
-        ++reads;
-        LibreSCRS::Plugin::CertificateData signer;
-        signer.label = "Signer";
-        signer.derBytes = signerCert;
-        signer.keyFID = kSignerKey;
-        signer.ckaId = {0x45};
-        LibreSCRS::Plugin::CertificateData other;
-        other.label = "Other";
-        other.derBytes = otherCert;
-        other.keyFID = kOtherKey;
-        other.ckaId = {0x46};
-        return {other, signer};
-    }
-    LibreSCRS::Plugin::SignResult doSign(LibreSCRS::SmartCard::CardSession&, std::uint16_t keyReference,
-                                         std::span<const std::uint8_t> data,
-                                         LibreSCRS::Plugin::SignMechanism mechanism) const override
-    {
-        signedWith.push_back(keyReference);
-        LibreSCRS::Plugin::SignResult r;
-        r.outcome = LibreSCRS::Plugin::SignResultOutcome::PluginError;
-        EVP_PKEY* key = keyReference == kSignerKey  ? m_signer.get()
-                        : keyReference == kOtherKey ? m_other.get()
-                                                    : nullptr;
-        if (key == nullptr) {
-            return r;
-        }
-        // RSA_SHA256 hashes on the card; RSA_PKCS takes the DigestInfo as is.
-        const EVP_MD* md = mechanism == LibreSCRS::Plugin::SignMechanism::RSA_SHA256 ? EVP_sha256() : nullptr;
-        if (md == nullptr && mechanism != LibreSCRS::Plugin::SignMechanism::RSA_PKCS) {
-            r.outcome = LibreSCRS::Plugin::SignResultOutcome::NotImplemented;
-            return r;
-        }
-        std::vector<std::uint8_t> digest(data.begin(), data.end());
-        if (md != nullptr) {
-            digest.resize(32);
-            unsigned int len = 0;
-            EVP_Digest(data.data(), data.size(), digest.data(), &len, md, nullptr);
-        }
-        EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(key, nullptr);
-        std::size_t sigLen = 0;
-        bool ok = ctx != nullptr && EVP_PKEY_sign_init(ctx) == 1 &&
-                  EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) == 1 &&
-                  (md == nullptr || EVP_PKEY_CTX_set_signature_md(ctx, md) == 1) &&
-                  EVP_PKEY_sign(ctx, nullptr, &sigLen, digest.data(), digest.size()) == 1;
-        if (ok) {
-            r.signature.resize(sigLen);
-            ok = EVP_PKEY_sign(ctx, r.signature.data(), &sigLen, digest.data(), digest.size()) == 1;
-            r.signature.resize(sigLen);
-        }
-        EVP_PKEY_CTX_free(ctx);
-        if (ok) {
-            r.outcome = LibreSCRS::Plugin::SignResultOutcome::Ok;
-        } else {
-            r.signature.clear();
-        }
-        return r;
-    }
-
-private:
-    LibreSCRS::Agent::Test::PkeyPtr m_signer = LibreSCRS::Agent::Test::rsaKey();
-    LibreSCRS::Agent::Test::PkeyPtr m_other = LibreSCRS::Agent::Test::rsaKey();
-};
-
 LibreSCRS::Auth::CredentialResult aPin(const LibreSCRS::Auth::AuthRequirement&)
 {
     std::vector<LibreSCRS::Auth::CredentialEntry> values;
-    values.emplace_back("pin", LibreSCRS::Secure::String{"0000"});
+    values.emplace_back("pin", LibreSCRS::Secure::String{CardScenarios::kPinValue});
     return LibreSCRS::Auth::CredentialResult::ok(std::move(values));
 }
 
@@ -349,35 +243,48 @@ TEST(LmSignerSign, OneSignatureReadsTheCardsCertificatesOnceAndSignsWithTheChose
         ASSERT_NE(engine.snapshot().engine, nullptr);
         LmSigner signer{engine};
 
-        auto card = std::make_shared<TwoKeyCard>();
+        // Two keys under one PIN; the request names the second.
+        CardScenarios::CardScenario card = CardScenarios::operationalPinActiveRsaKey();
+        CardScenarios::Detail::addSecondKey(card, {0x02}, card.pin);
         SignParams params;
-        params.certId = sha256Hex(card->signerCert);
+        params.certId = sha256Hex(card.otherCertificate);
         params.inputDocument = {'a', ' ', 'd', 'o', 'c', 'u', 'm', 'e', 'n', 't'};
         params.format = "cades";
         params.level = "b-b";
         params.packaging = "enveloped";
 
-        const auto out = signer.sign(detachedSession(), params, CandidateList{card}, aPin, LibreSCRS::CancelToken{});
+        const auto key = viewOf(card.candidates(), card.session)->resolveByCert(params.certId);
+        ASSERT_TRUE(key.has_value());
+        const auto out = signer.sign(card.session, params, *key, aPin, LibreSCRS::CancelToken{});
 
         EXPECT_EQ(out.status, SignOutcome::Status::Ok) << out.msgFallback;
         EXPECT_FALSE(out.signedDocumentBytes.empty());
-        EXPECT_EQ(card->reads, 1) << "the certificates are read once per signature";
-        EXPECT_EQ(card->signedWith, std::vector<std::uint16_t>{TwoKeyCard::kSignerKey});
+        EXPECT_EQ(card.card->log.count(CardEntry::ReadCertificates), 1u)
+            << "the certificates are read once per signature: by the card view, never by the signer";
+        std::vector<LibreSCRS::Plugin::KeyId> signedWith;
+        for (const CardCall& call : card.card->log.calls()) {
+            if (call.entry == CardEntry::Sign && call.key) {
+                signedWith.push_back(*call.key);
+            }
+        }
+        EXPECT_EQ(signedWith, std::vector<LibreSCRS::Plugin::KeyId>{card.otherKey})
+            << "one signature, by the key the request names";
+        EXPECT_EQ(card.card->pin(card.pin).retriesLeft, 3) << "the card took the PIN";
     }
     fs::remove_all(dir);
 }
 
-// A certificate the card lists without a key handle names no key to sign with:
+// A certificate the card lists without a key names no key to sign with:
 // not found, before any PIN is asked for or any key touched.
-TEST(LmSeamsRouting, ACertificateWithoutAKeyHandleIsNotASigningKey)
+TEST(LmSeamsRouting, ACertificateWithoutAKeyIsNotASigningKey)
 {
     const std::vector<std::uint8_t> der{0x7A, 0x7B};
     CandidateList candidates{mkStub("plugin-no-key", {certWithoutKey(der)})};
     auto session = detachedSession();
 
-    auto sel = selectSigningCandidate(candidates, sha256Hex(der), *session);
+    auto sel = viewOf(candidates, session)->resolveByCert(sha256Hex(der));
     ASSERT_FALSE(sel.has_value());
-    EXPECT_EQ(sel.error(), SignOutcome::Status::KeyNotFound);
+    EXPECT_EQ(sel.error(), KeyRefusal::NotFound);
 }
 
 // --- LmCertificateReader::read (first-non-empty routing) ------------------
@@ -392,9 +299,8 @@ TEST(LmCertReaderRouting, FirstCandidateWithANonEmptyCertListWins)
         mkStub("has-certs", {certWithDer(derA), certWithDer(derB)}),
     };
     auto session = detachedSession();
-    LibreSCRS::CancelSource source;
 
-    auto outcome = LmCertificateReader{}.read(*session, candidates, source.token());
+    auto outcome = LmCertificateReader{}.read(*viewOf(candidates, session));
     EXPECT_EQ(outcome.status, CertReadOutcome::Status::Ok);
     ASSERT_EQ(outcome.certs.size(), 2u) << "the first non-empty candidate's certs are returned";
 }
@@ -403,9 +309,8 @@ TEST(LmCertReaderRouting, AllEmptyCandidatesYieldOkWithNoCerts)
 {
     CandidateList candidates{mkStub("empty-1", {}), mkStub("empty-2", {})};
     auto session = detachedSession();
-    LibreSCRS::CancelSource source;
 
-    auto outcome = LmCertificateReader{}.read(*session, candidates, source.token());
+    auto outcome = LmCertificateReader{}.read(*viewOf(candidates, session));
     EXPECT_EQ(outcome.status, CertReadOutcome::Status::Ok) << "all-empty is Ok-with-no-certs, not an error";
     EXPECT_TRUE(outcome.certs.empty());
 }
@@ -420,11 +325,46 @@ TEST(LmCertReaderRouting, ThrowingCandidateIsSkippedThenNextOwnerWins)
         mkStub("has-certs", {certWithDer(der)}),
     };
     auto session = detachedSession();
-    LibreSCRS::CancelSource source;
 
-    auto outcome = LmCertificateReader{}.read(*session, candidates, source.token());
+    auto outcome = LmCertificateReader{}.read(*viewOf(candidates, session));
     EXPECT_EQ(outcome.status, CertReadOutcome::Status::Ok);
     ASSERT_EQ(outcome.certs.size(), 1u) << "a throwing candidate is skipped, the next owner wins";
+}
+
+// The production card-view source: a listing of certificates from a card of
+// one plugin asks it for its certificates and keys only; an operation with a
+// key and a listing of PINs ask it for every list.
+TEST(LmCardViewSourceRouting, OnlyTheCertificateListingOfOnePluginLeavesOutItsPins)
+{
+    namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
+    using Entry = CardEntry;
+    const LibreSCRS::Auth::CredentialProvider noSecret = [](const LibreSCRS::Auth::AuthRequirement&) {
+        return LibreSCRS::Auth::CredentialResult::cancelled();
+    };
+    LmCardViewSource source;
+    {
+        const auto s = Scenarios::operationalPinActiveKey();
+        (void)source.readForCertificateListing(s.session, s.candidates(), noSecret, LibreSCRS::CancelToken{});
+        EXPECT_EQ(s.card->log.entries(), (std::vector{Entry::ReadCertificates, Entry::ReadKeys}));
+    }
+    {
+        const auto s = Scenarios::operationalPinActiveKey();
+        (void)source.read(s.session, s.candidates(), noSecret, LibreSCRS::CancelToken{});
+        EXPECT_EQ(s.card->log.entries(), (std::vector{Entry::ReadCertificates, Entry::ReadKeys, Entry::GetPinList}));
+    }
+    {
+        const auto s = Scenarios::operationalPinActiveKey();
+        (void)source.readForPinManagement(s.session, s.candidates(), noSecret, LibreSCRS::CancelToken{});
+        EXPECT_EQ(s.card->log.entries(), (std::vector{Entry::GetPinList, Entry::ReadCertificates, Entry::ReadKeys}));
+    }
+    {
+        const auto s = Scenarios::twoPluginsAgree();
+        (void)source.readForCertificateListing(s.session, s.candidates(), noSecret, LibreSCRS::CancelToken{});
+        const std::vector everyList{Entry::ReadCertificates, Entry::ReadKeys, Entry::GetPinList};
+        std::vector<Entry> expected = everyList;
+        expected.insert(expected.end(), everyList.begin(), everyList.end());
+        EXPECT_EQ(s.card->log.entries(), expected) << "two plugins: their PINs are read";
+    }
 }
 
 // --- mapSigningResultStatus (BatchSignFlow's halt-code seam) ---------------

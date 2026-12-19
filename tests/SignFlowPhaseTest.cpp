@@ -19,6 +19,9 @@
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/SignFlow.h>
 
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
+
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
 #include <LibreSCRS/Auth/ErrorKeys.h>
@@ -42,38 +45,6 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
-
-class StubPlugin final : public LibreSCRS::Plugin::CardPlugin
-{
-public:
-    StubPlugin(std::string id, LibreSCRS::Plugin::CardCapabilities caps) : m_caps(caps)
-    {
-        setIdentity(std::move(id), 0);
-    }
-    LibreSCRS::Plugin::CardCapabilities capabilities() const override
-    {
-        return m_caps;
-    }
-    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
-    {
-        return {};
-    }
-
-protected:
-    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
-    {
-        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
-    }
-
-private:
-    LibreSCRS::Plugin::CardCapabilities m_caps;
-};
-
-std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> mkSigning(std::string id)
-{
-    return std::make_shared<StubPlugin>(std::move(id), LibreSCRS::Plugin::CardCapabilities::PKI |
-                                                           LibreSCRS::Plugin::CardCapabilities::PinManagement);
-}
 
 std::unique_ptr<CardSessionHolder> makeHolder(CandidateList candidates)
 {
@@ -127,7 +98,7 @@ public:
     std::vector<std::uint32_t> phasesAtEntry;
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
-                     const CandidateList&, LibreSCRS::Auth::CredentialProvider credentials,
+                     const ResolvedKey&, LibreSCRS::Auth::CredentialProvider credentials,
                      LibreSCRS::CancelToken) override
     {
         if (sink != nullptr) {
@@ -157,6 +128,7 @@ public:
 
 struct Harness
 {
+    FakeCardViewSource cardViews;
     std::unique_ptr<CardSessionHolder> holder;
     FakePrompter prompter;
     PromptSerializer serializer;
@@ -168,7 +140,7 @@ struct Harness
     static SignParams baseParams()
     {
         SignParams p;
-        p.certId = "abc123";
+        p.certId = SigningCard::certId();
         p.inputDocument = {0x01};
         p.format = "pades";
         p.level = "b-b";
@@ -179,9 +151,10 @@ struct Harness
     SignFlow make()
     {
         signer.sink = &phaseSink;
-        holder = makeHolder(CandidateList{mkSigning("stub-plugin")});
+        holder = makeHolder(SigningCard::candidates());
         return SignFlow{SignFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .signer = signer,
             .prompter = prompter,
             .serializer = serializer,

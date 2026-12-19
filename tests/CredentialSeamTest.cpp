@@ -3,11 +3,11 @@
 //
 // Deterministic, card-free unit coverage for the credential seam and the
 // multi-secret prompter seam:
-//  - LmCredentialManager routing: every method reaches the matching CardPlugin
-//    entry point on the passed session; list() lazy-falls-back to the first
-//    non-empty getPINList; the mutating entry points route a REAL base-default
-//    Unsupported to the next candidate but NEVER retry a mutation after any
-//    other outcome (retry-counter safety).
+//  - LmCredentialManager: list() gives the PINs a card view lists (those of the
+//    first plugin with a non-empty getPINList) and the keys it lists; every
+//    mutating method reaches the matching CardPlugin entry point on the passed
+//    session and NEVER retries a mutation after an outcome other than a real
+//    base-default Unsupported (retry-counter safety).
 //  - PrompterClientBase::requestPinChange: the appended defaulted virtual
 //    fails closed (status Error, no secrets) for implementers of the frozen
 //    single-secret surface.
@@ -28,8 +28,10 @@
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 
 #include "fakes/FakeCredentialManager.h"
+#include "operations/CardView.h"
 #include "fakes/FakePrompter.h"
-#include "fakes/PinStubPlugin.h"
+#include "fakes/CardScenarios.h"
+#include "fakes/ScriptedCardPlugin.h"
 
 #include <gtest/gtest.h>
 #include <memory>
@@ -51,8 +53,12 @@ static_assert(std::is_abstract_v<CredentialManager>);
 static_assert(std::is_base_of_v<CredentialManager, LmCredentialManager>);
 static_assert(std::is_base_of_v<CredentialManager, FakeCredentialManager>);
 
-// PinOpsRecorder / BasePinPlugin / PinStubPlugin moved to fakes/PinStubPlugin.h
-// (shared with the flow-level routing tests).
+namespace Scenarios = CardScenarios;
+
+LibreSCRS::Secure::String secret(std::string_view value)
+{
+    return LibreSCRS::Secure::String{value};
+}
 
 LibreSCRS::Plugin::PINResult pinResult(LibreSCRS::Plugin::PINResultOutcome outcome,
                                        std::optional<int> retriesLeft = std::nullopt)
@@ -70,7 +76,15 @@ LibreSCRS::Plugin::PinStatusEntry pinEntry(std::string label)
     return e;
 }
 
-// A detached CardSession: the stubs ignore it, so it is never touched.
+// The listing of a card the way the list flow takes it: through the card view
+// read for the management of PINs.
+CredentialListing listOf(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates)
+{
+    const auto view = resolveCardView(session, candidates, CardViewPurpose::PinManagement, LibreSCRS::CancelToken{});
+    return LmCredentialManager{}.list(*view);
+}
+
+// A detached CardSession, for the candidates that have no card of their own.
 std::shared_ptr<LibreSCRS::SmartCard::CardSession> detachedSession()
 {
     return LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
@@ -112,140 +126,187 @@ private:
 
 TEST(CredentialSeamRouting, ListFirstCandidateWithANonEmptyPinListWins)
 {
-    auto recEmpty = std::make_shared<PinOpsRecorder>();
-    auto empty = std::make_shared<PinStubPlugin>("empty", recEmpty);
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto owner = std::make_shared<PinStubPlugin>("owner", rec);
-    owner->pinList = {pinEntry("UserPIN"), pinEntry("SignaturePIN")};
+    Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
+    Scenarios::Detail::listsNothing(s.plugin(0));
 
-    CandidateList candidates{empty, owner};
-    auto session = detachedSession();
-
-    auto listing = LmCredentialManager{}.list(*session, candidates);
+    auto listing = listOf(*s.session, s.candidates());
     ASSERT_EQ(listing.entries.size(), 2u) << "the first non-empty candidate's PIN list is returned";
-    EXPECT_EQ(listing.entries[0].label, "UserPIN");
-    EXPECT_EQ(listing.pluginId, "owner") << "the listing is bound to the winning candidate's identity";
-    EXPECT_EQ(recEmpty->pinListCalls, 1) << "the empty candidate was consulted first";
-    EXPECT_EQ(rec->pinListCalls, 1);
+    EXPECT_EQ(listing.entries[0].id, s.pin);
+    EXPECT_EQ(listing.entries[1].id, s.puk);
+    EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::GetPinList), 1u)
+        << "the empty candidate was consulted first";
+    EXPECT_EQ(s.card->log.count("scripted-second", CardEntry::GetPinList), 1u);
+}
+
+// The keys are those the card view lists, each as the plugin that decides for
+// it describes it: the state of the key a PIN protects is the deciding
+// plugin's, whichever plugin listed the PIN.
+TEST(CredentialSeamRouting, ListCarriesTheKeysTheCardViewLists)
+{
+    Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
+    s.plugin(0).script.pinView = [](LibreSCRS::Plugin::PinStatusEntry&) { return false; };
+
+    auto listing = listOf(*s.session, s.candidates());
+    ASSERT_EQ(listing.entries.size(), 2u) << "the PINs of the plugin that lists any";
+    ASSERT_EQ(listing.keys.size(), 1u);
+    EXPECT_EQ(listing.keys[0].id, s.key);
+    EXPECT_EQ(listing.keys[0].pin, std::optional{s.pin});
+}
+
+// A key the card view describes and does not offer is listed with no
+// activation offered: the listing and the operation judge the same.
+TEST(CredentialSeamRouting, ListOffersNoActivationOfAKeyTheViewDoesNotOffer)
+{
+    Scenarios::CardScenario s = Scenarios::operationalPinKeyPendingActivatable();
+    s.card->certificates.clear(); // a key without a certificate is described, not offered
+
+    auto listing = listOf(*s.session, s.candidates());
+    ASSERT_EQ(listing.keys.size(), 1u);
+    EXPECT_EQ(listing.keys[0].id, s.key);
+    EXPECT_FALSE(listing.keys[0].activatable);
 }
 
 TEST(CredentialSeamRouting, ListReachesGetPinListThroughTheLmBaseDefault)
 {
     // A plugin that never overrode getPINList answers through the LM base
     // default: an empty list, not an error.
-    CandidateList candidates{std::make_shared<BasePinPlugin>("base-only")};
+    CandidateList candidates{std::make_shared<BareCardPlugin>("base-only")};
     auto session = detachedSession();
 
-    auto listing = LmCredentialManager{}.list(*session, candidates);
+    auto listing = listOf(*session, candidates);
     EXPECT_TRUE(listing.entries.empty()) << "the LM base default reports no PINs";
-    EXPECT_TRUE(listing.pluginId.empty()) << "no winner for an all-empty list";
+    EXPECT_TRUE(listing.keys.empty());
 }
 
 // The listing's throw does not cross CardPlugin::getPINList: it arrives as an
 // empty list, which the router passes over like any other.
 TEST(CredentialSeamRouting, ListSkipsNullAndThrowingCandidates)
 {
-    auto recThrow = std::make_shared<PinOpsRecorder>();
-    auto throwing = std::make_shared<PinStubPlugin>("throws", recThrow);
-    throwing->throwOnPinList = true;
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto owner = std::make_shared<PinStubPlugin>("owner", rec);
-    owner->pinList = {pinEntry("UserPIN")};
+    Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
+    s.plugin(0).script.throwing.insert(CardEntry::GetPinList);
+    CandidateList candidates{nullptr};
+    for (const auto& plugin : s.candidates()) {
+        candidates.push_back(plugin);
+    }
 
-    CandidateList candidates{nullptr, throwing, owner};
-    auto session = detachedSession();
+    auto listing = listOf(*s.session, candidates);
+    ASSERT_EQ(listing.entries.size(), 2u) << "a throwing candidate is skipped, not fatal (read-only op)";
+    EXPECT_EQ(listing.entries[0].id, s.pin);
+    EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::GetPinList), 1u) << "the throwing candidate was asked";
+}
 
-    auto listing = LmCredentialManager{}.list(*session, candidates);
-    ASSERT_EQ(listing.entries.size(), 1u) << "a throwing candidate is skipped, not fatal (read-only op)";
-    EXPECT_EQ(listing.entries[0].label, "UserPIN");
-    EXPECT_EQ(listing.pluginId, "owner") << "the skip does not confuse the winner identity";
+// Under the rules of secure messaging a listing of PINs reads no
+// certificate, so no key is offered; the key a PIN protects is activatable as
+// the plugin that decides for it says -- the one the activation then goes to.
+TEST(CredentialSeamRouting, UnderSecureMessagingTheKeyIsActivatableAsItsDecidingPluginSays)
+{
+    for (const bool activatable : {true, false}) {
+        Scenarios::CardScenario s = Scenarios::firstReadRaisesLiveChannelAnnounced();
+        Scenarios::Detail::keyWaitsForActivation(s, activatable);
+
+        auto listing = listOf(*s.session, s.candidates());
+        ASSERT_EQ(listing.keys.size(), 1u);
+        EXPECT_EQ(listing.keys[0].id, s.key);
+        EXPECT_EQ(listing.keys[0].activatable, activatable);
+        EXPECT_EQ(s.card->log.count(CardEntry::ReadCertificates), 0u) << "a listing of PINs reads no certificate";
+        EXPECT_TRUE(s.card->log.calls("scripted-second").empty());
+    }
 }
 
 TEST(CredentialSeamRouting, ListAllEmptyYieldsEmpty)
 {
-    auto rec = std::make_shared<PinOpsRecorder>();
-    CandidateList candidates{std::make_shared<PinStubPlugin>("empty", rec)};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::Detail::signingCard();
+    Scenarios::Detail::listsNothing(s.plugin());
 
-    auto listing = LmCredentialManager{}.list(*session, candidates);
+    auto listing = listOf(*s.session, s.candidates());
     EXPECT_TRUE(listing.entries.empty());
-    EXPECT_TRUE(listing.pluginId.empty());
+    EXPECT_TRUE(listing.keys.empty()) << "no PIN listed, no key carried";
 }
 
 // --- LmCredentialManager::changePIN ----------------------------------------
 
-TEST(CredentialSeamRouting, ChangePinRoutesLabelAndSecretsToThePlugin)
+// The PIN is addressed by its PinId and both values reach the card: the card
+// took the old one (no try spent) and answers to the new one from now on.
+TEST(CredentialSeamRouting, ChangePinAddressesThePinAndChangesItOnTheCard)
 {
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto stub = std::make_shared<PinStubPlugin>("owner", rec);
-    stub->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
-    CandidateList candidates{stub};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::Detail::signingCard();
 
-    auto r = LmCredentialManager{}.changePIN(*session, candidates, "UserPIN", LibreSCRS::Secure::String{"1111"},
-                                             LibreSCRS::Secure::String{"2222"});
+    auto r = LmCredentialManager{}.changePIN(*s.session, s.candidates(), s.pin, secret(Scenarios::kPinValue),
+                                             secret(Scenarios::kNewPinValue));
+    EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
+
+    const auto calls = s.card->log.calls();
+    ASSERT_EQ(calls.size(), 1u) << "one call, to changePIN and to no other entry point";
+    EXPECT_EQ(calls[0].entry, CardEntry::ChangePin);
+    EXPECT_EQ(calls[0].pin, std::optional{s.pin});
+    EXPECT_EQ(calls[0].valueLengths,
+              (std::vector<std::size_t>{Scenarios::kPinValue.size(), Scenarios::kNewPinValue.size()}))
+        << "the old value first, the new one second";
+    EXPECT_EQ(s.card->pin(s.pin).retriesLeft, 3) << "the card accepted the old value";
+    EXPECT_TRUE(s.card->pin(s.pin).value == secret(Scenarios::kNewPinValue)) << "the card holds the new value";
+    EXPECT_TRUE(s.card->pin(s.puk).value == secret(Scenarios::kPukValue)) << "no other PIN was touched";
+}
+
+TEST(CredentialSeamRouting, ChangePinReturnsThePluginsAnswerUnmodified)
+{
+    Scenarios::CardScenario s = Scenarios::Detail::signingCard();
+    s.plugin().script.pinResults[CardEntry::ChangePin].push_back(pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3));
+
+    auto r = LmCredentialManager{}.changePIN(*s.session, s.candidates(), s.pin, secret(Scenarios::kPinValue),
+                                             secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
     EXPECT_EQ(r.retriesLeft, 3) << "the plugin's PINResult is returned unmodified";
-    EXPECT_EQ(rec->changeCalls, 1);
-    EXPECT_EQ(rec->lastLabel, "UserPIN");
-    EXPECT_TRUE(rec->lastOldPin == LibreSCRS::Secure::String{"1111"}) << "oldPin reaches the plugin verbatim";
-    EXPECT_TRUE(rec->lastNewPin == LibreSCRS::Secure::String{"2222"}) << "newPin reaches the plugin verbatim";
+    EXPECT_EQ(s.card->log.count(CardEntry::ChangePin), 1u);
 }
 
 TEST(CredentialSeamRouting, ChangePinBaseDefaultUnsupportedFallsThroughToTheNextCandidate)
 {
     // First candidate never overrode changePIN: the seam observes the REAL LM
     // base default (Unsupported, no card interaction) and keeps routing.
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto impl = std::make_shared<PinStubPlugin>("implements", rec);
-    impl->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok);
-    CandidateList candidates{std::make_shared<BasePinPlugin>("base-only"), impl};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::Detail::signingCard();
+    CandidateList candidates{std::make_shared<BareCardPlugin>("base-only"), s.plugins.front()};
 
-    auto r = LmCredentialManager{}.changePIN(*session, candidates, "UserPIN", LibreSCRS::Secure::String{"1111"},
-                                             LibreSCRS::Secure::String{"2222"});
+    auto r = LmCredentialManager{}.changePIN(*s.session, candidates, s.pin, secret(Scenarios::kPinValue),
+                                             secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
-    EXPECT_EQ(rec->changeCalls, 1) << "the implementing candidate was reached";
+    EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::ChangePin), 1u)
+        << "the implementing candidate was reached";
 }
 
 TEST(CredentialSeamRouting, ChangePinRealFailureNeverFallsThrough)
 {
-    // InvalidPin is the card's answer (a retry was burned): the seam must
-    // return it immediately and MUST NOT retry the mutation on the next
-    // candidate — that would burn a second retry counter.
-    auto recA = std::make_shared<PinOpsRecorder>();
-    auto rejects = std::make_shared<PinStubPlugin>("rejects", recA);
-    rejects->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::InvalidPin, 2);
-    auto recB = std::make_shared<PinOpsRecorder>();
-    auto wouldAccept = std::make_shared<PinStubPlugin>("would-accept", recB);
-    wouldAccept->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok);
-    CandidateList candidates{rejects, wouldAccept};
-    auto session = detachedSession();
+    // InvalidPin is the card's answer (a try was spent): the seam must return
+    // it immediately and MUST NOT retry the mutation on the next candidate --
+    // that would spend a second try.
+    Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
 
-    auto r = LmCredentialManager{}.changePIN(*session, candidates, "UserPIN", LibreSCRS::Secure::String{"0000"},
-                                             LibreSCRS::Secure::String{"2222"});
+    auto r = LmCredentialManager{}.changePIN(*s.session, s.candidates(), s.pin, secret(Scenarios::kWrongValue),
+                                             secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::InvalidPin);
     EXPECT_EQ(r.retriesLeft, 2);
-    EXPECT_EQ(recB->changeCalls, 0) << "a mutation is never retried on another candidate";
+    EXPECT_EQ(s.card->log.count("scripted-second", CardEntry::ChangePin), 0u)
+        << "a mutation is never retried on another candidate";
+    EXPECT_EQ(s.card->pin(s.pin).retriesLeft, 2) << "one try spent, not two";
+    EXPECT_TRUE(s.card->pin(s.pin).value == secret(Scenarios::kPinValue)) << "the PIN is what it was";
 }
 
 TEST(CredentialSeamRouting, ChangePinAllUnsupportedYieldsUnsupported)
 {
     // A card whose plugins advertise no PIN change: a VALID call whose answer
     // is the Unsupported outcome (not an entry error).
-    CandidateList candidates{std::make_shared<BasePinPlugin>("base-only")};
+    CandidateList candidates{std::make_shared<BareCardPlugin>("base-only")};
     auto session = detachedSession();
 
-    auto r = LmCredentialManager{}.changePIN(*session, candidates, "UserPIN", LibreSCRS::Secure::String{"1111"},
-                                             LibreSCRS::Secure::String{"2222"});
+    auto r = LmCredentialManager{}.changePIN(*session, candidates, Scenarios::Detail::kKeyPin,
+                                             secret(Scenarios::kPinValue), secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
 }
 
 TEST(CredentialSeamRouting, ChangePinEmptyCandidateListYieldsUnsupported)
 {
     auto session = detachedSession();
-    auto r = LmCredentialManager{}.changePIN(*session, CandidateList{}, "UserPIN", LibreSCRS::Secure::String{"1111"},
-                                             LibreSCRS::Secure::String{"2222"});
+    auto r = LmCredentialManager{}.changePIN(*session, CandidateList{}, Scenarios::Detail::kKeyPin,
+                                             secret(Scenarios::kPinValue), secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
 }
 
@@ -253,47 +314,47 @@ TEST(CredentialSeamRouting, ChangePinThrowingCandidateYieldsPluginErrorAndStopsR
 {
     // A throw mid-mutation leaves the card state unknown. CardPlugin reports
     // it as PluginError, and the router does NOT try the next candidate.
-    auto recA = std::make_shared<PinOpsRecorder>();
-    auto throwing = std::make_shared<PinStubPlugin>("throws", recA);
-    throwing->throwOnMutation = true;
-    auto recB = std::make_shared<PinOpsRecorder>();
-    auto next = std::make_shared<PinStubPlugin>("next", recB);
-    next->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok);
-    CandidateList candidates{throwing, next};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
+    s.plugin(0).script.throwing.insert(CardEntry::ChangePin);
 
-    auto r = LmCredentialManager{}.changePIN(*session, candidates, "UserPIN", LibreSCRS::Secure::String{"1111"},
-                                             LibreSCRS::Secure::String{"2222"});
+    auto r = LmCredentialManager{}.changePIN(*s.session, s.candidates(), s.pin, secret(Scenarios::kPinValue),
+                                             secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
-    EXPECT_EQ(recB->changeCalls, 0) << "routing stops after a throw (card state unknown)";
+    EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::ChangePin), 1u);
+    EXPECT_EQ(s.card->log.count("scripted-second", CardEntry::ChangePin), 0u)
+        << "routing stops after a throw (card state unknown)";
+    EXPECT_TRUE(s.card->pin(s.pin).value == secret(Scenarios::kPinValue)) << "the PIN is what it was";
 }
 
 // --- LmCredentialManager::activateTransportPin -----------------------------
 
 TEST(CredentialSeamRouting, ActivateTransportPinReachesItsEntryPoint)
 {
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto stub = std::make_shared<PinStubPlugin>("owner", rec);
-    stub->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok);
-    CandidateList candidates{stub};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::transportPinActivatableKeyActive();
 
     auto r = LmCredentialManager{}.activateTransportPin(
-        *session, candidates, "UserPIN", LibreSCRS::Secure::String{"77777"}, LibreSCRS::Secure::String{"2222"});
+        *s.session, s.candidates(), s.pin, secret(Scenarios::kTransportValue), secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
-    EXPECT_EQ(rec->transportCalls, 1) << "reaches activateTransportPin, not another entry point";
-    EXPECT_EQ(rec->changeCalls, 0);
-    EXPECT_EQ(rec->lastLabel, "UserPIN");
-    EXPECT_TRUE(rec->lastTransportValue == LibreSCRS::Secure::String{"77777"});
-    EXPECT_TRUE(rec->lastNewPin == LibreSCRS::Secure::String{"2222"});
+
+    const auto calls = s.card->log.calls();
+    ASSERT_EQ(calls.size(), 1u) << "reaches activateTransportPin, not another entry point";
+    EXPECT_EQ(calls[0].entry, CardEntry::ActivateTransportPin);
+    EXPECT_EQ(calls[0].pin, std::optional{s.pin});
+    EXPECT_EQ(calls[0].valueLengths,
+              (std::vector<std::size_t>{Scenarios::kTransportValue.size(), Scenarios::kNewPinValue.size()}))
+        << "the transport value first, the new PIN second";
+    EXPECT_EQ(s.card->pin(s.pin).state(), LibreSCRS::Plugin::PinState::Operational)
+        << "the card took the transport value: the PIN left the transport state";
+    EXPECT_TRUE(s.card->pin(s.pin).value == secret(Scenarios::kNewPinValue)) << "the card holds the new PIN";
 }
 
 TEST(CredentialSeamRouting, ActivateTransportPinAllUnsupportedYieldsUnsupported)
 {
-    CandidateList candidates{std::make_shared<BasePinPlugin>("base-only")};
+    CandidateList candidates{std::make_shared<BareCardPlugin>("base-only")};
     auto session = detachedSession();
-    auto r = LmCredentialManager{}.activateTransportPin(
-        *session, candidates, "UserPIN", LibreSCRS::Secure::String{"77777"}, LibreSCRS::Secure::String{"2222"});
+    auto r =
+        LmCredentialManager{}.activateTransportPin(*session, candidates, Scenarios::Detail::kKeyPin,
+                                                   secret(Scenarios::kTransportValue), secret(Scenarios::kNewPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
 }
 
@@ -301,32 +362,42 @@ TEST(CredentialSeamRouting, ActivateTransportPinAllUnsupportedYieldsUnsupported)
 
 TEST(CredentialSeamRouting, ActivateSigningKeyReachesItsEntryPoint)
 {
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto stub = std::make_shared<PinStubPlugin>("owner", rec);
-    stub->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::KeyActivationFailed, 3);
-    CandidateList candidates{stub};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::operationalPinKeyPendingActivatable();
 
-    auto r = LmCredentialManager{}.activateSigningKey(*session, candidates, LibreSCRS::Secure::String{"123456"});
+    auto r = LmCredentialManager{}.activateSigningKey(*s.session, s.candidates(), s.key, secret(Scenarios::kPinValue));
+    EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
+
+    const auto calls = s.card->log.calls();
+    ASSERT_EQ(calls.size(), 1u) << "reaches activateSigningKey, not another entry point";
+    EXPECT_EQ(calls[0].entry, CardEntry::ActivateSigningKey);
+    EXPECT_EQ(calls[0].key, std::optional{s.key}) << "the key is named, not picked by the plugin";
+    EXPECT_EQ(calls[0].valueLengths, std::vector<std::size_t>{Scenarios::kPinValue.size()});
+    EXPECT_FALSE(s.card->key(s.key).record.activationPending) << "the card took the PIN: the key is active";
+    EXPECT_EQ(s.card->pin(s.pin).retriesLeft, 3);
+}
+
+TEST(CredentialSeamRouting, ActivateSigningKeyReturnsThePluginsAnswerUnmodified)
+{
+    Scenarios::CardScenario s = Scenarios::operationalPinKeyPendingActivatable();
+    s.plugin().script.pinResults[CardEntry::ActivateSigningKey].push_back(
+        pinResult(LibreSCRS::Plugin::PINResultOutcome::KeyActivationFailed, 3));
+
+    auto r = LmCredentialManager{}.activateSigningKey(*s.session, s.candidates(), s.key, secret(Scenarios::kPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::KeyActivationFailed)
         << "the plugin's outcome is returned unmodified";
     EXPECT_EQ(r.retriesLeft, 3);
-    EXPECT_EQ(rec->signKeyCalls, 1) << "reaches activateSigningKey, not another entry point";
-    EXPECT_EQ(rec->changeCalls, 0);
-    EXPECT_TRUE(rec->lastSignPin == LibreSCRS::Secure::String{"123456"});
+    EXPECT_EQ(s.card->log.count(CardEntry::ActivateSigningKey), 1u);
+    EXPECT_EQ(s.card->log.count(CardEntry::ChangePin), 0u);
 }
 
 TEST(CredentialSeamRouting, ActivateSigningKeyBaseDefaultUnsupportedFallsThrough)
 {
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto impl = std::make_shared<PinStubPlugin>("implements", rec);
-    impl->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok);
-    CandidateList candidates{std::make_shared<BasePinPlugin>("base-only"), impl};
-    auto session = detachedSession();
+    Scenarios::CardScenario s = Scenarios::operationalPinKeyPendingActivatable();
+    CandidateList candidates{std::make_shared<BareCardPlugin>("base-only"), s.plugins.front()};
 
-    auto r = LmCredentialManager{}.activateSigningKey(*session, candidates, LibreSCRS::Secure::String{"123456"});
+    auto r = LmCredentialManager{}.activateSigningKey(*s.session, candidates, s.key, secret(Scenarios::kPinValue));
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
-    EXPECT_EQ(rec->signKeyCalls, 1);
+    EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1u);
 }
 
 // --- PrompterClientBase::requestPinChange (appended defaulted virtual) -----
@@ -407,20 +478,22 @@ TEST(FakeCredentialManagerLock, RecordsCallsAndReturnsSeededResults)
     auto session = detachedSession();
     const CandidateList none;
     CredentialManager& seam = fake; // exercised through the seam interface
+    const CardView view{{}, {}};
 
-    auto listing = seam.list(*session, none);
+    auto listing = seam.list(view);
     ASSERT_EQ(listing.entries.size(), 1u);
     EXPECT_EQ(listing.entries[0].label, "UserPIN");
 
+    const LibreSCRS::Plugin::PinId userPin{0x01, LibreSCRS::Plugin::PinScope::Global, {}};
     auto r =
-        seam.changePIN(*session, none, "UserPIN", LibreSCRS::Secure::String{"1111"}, LibreSCRS::Secure::String{"2222"});
+        seam.changePIN(*session, none, userPin, LibreSCRS::Secure::String{"1111"}, LibreSCRS::Secure::String{"2222"});
     EXPECT_EQ(r.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
     EXPECT_EQ(r.retriesLeft, 3);
 
     ASSERT_EQ(fake.calls.size(), 2u);
     EXPECT_EQ(fake.calls[0], FakeCredentialManager::Call::List);
     EXPECT_EQ(fake.calls[1], FakeCredentialManager::Call::ChangePin);
-    EXPECT_EQ(fake.lastPinLabel, "UserPIN");
+    EXPECT_EQ(fake.lastPin, std::optional{userPin});
     EXPECT_TRUE(fake.lastOldPin == LibreSCRS::Secure::String{"1111"});
     EXPECT_TRUE(fake.lastNewPin == LibreSCRS::Secure::String{"2222"});
 }
@@ -433,14 +506,19 @@ TEST(FakeCredentialManagerLock, UnseededMutationsAnswerUnsupported)
     auto session = detachedSession();
     const CandidateList none;
 
-    EXPECT_EQ(fake.activateTransportPin(*session, none, "UserPIN", LibreSCRS::Secure::String{"77777"},
+    const LibreSCRS::Plugin::PinId userPin{0x01, LibreSCRS::Plugin::PinScope::Global, {}};
+    LibreSCRS::Plugin::KeyId key;
+    key.bytes.fill(0x5A);
+    EXPECT_EQ(fake.activateTransportPin(*session, none, userPin, LibreSCRS::Secure::String{"77777"},
                                         LibreSCRS::Secure::String{"2222"})
                   .outcome,
               LibreSCRS::Plugin::PINResultOutcome::Unsupported);
-    EXPECT_EQ(fake.activateSigningKey(*session, none, LibreSCRS::Secure::String{"123456"}).outcome,
+    EXPECT_EQ(fake.activateSigningKey(*session, none, key, LibreSCRS::Secure::String{"123456"}).outcome,
               LibreSCRS::Plugin::PINResultOutcome::Unsupported);
     EXPECT_TRUE(fake.lastTransportValue == LibreSCRS::Secure::String{"77777"});
     EXPECT_TRUE(fake.lastSignPin == LibreSCRS::Secure::String{"123456"});
+    EXPECT_EQ(fake.lastPin, std::optional{userPin});
+    EXPECT_EQ(fake.lastKey, std::optional{key});
 }
 
 // --- change_pin prompt-kind mirror -----------------------------------------

@@ -23,6 +23,11 @@
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/SignFlow.h>
 
+#include "fakes/CardScenarios.h"
+#include "fakes/FakeCardViewSource.h"
+#include "operations/CardView.h"
+#include "util/Sha256Hex.h"
+
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
 #include <LibreSCRS/Auth/ErrorKeys.h> // ErrorKeys::preReadAuthFailed (the card's rejection signal)
@@ -37,6 +42,7 @@
 #include <gtest/gtest.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <expected>
 #include <memory>
 #include <span>
@@ -49,38 +55,6 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
-
-class StubPlugin final : public LibreSCRS::Plugin::CardPlugin
-{
-public:
-    StubPlugin(std::string id, LibreSCRS::Plugin::CardCapabilities caps) : m_caps(caps)
-    {
-        setIdentity(std::move(id), 0);
-    }
-    LibreSCRS::Plugin::CardCapabilities capabilities() const override
-    {
-        return m_caps;
-    }
-    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
-    {
-        return {};
-    }
-
-protected:
-    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
-    {
-        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
-    }
-
-private:
-    LibreSCRS::Plugin::CardCapabilities m_caps;
-};
-
-std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> mkSigning(std::string id)
-{
-    return std::make_shared<StubPlugin>(std::move(id), LibreSCRS::Plugin::CardCapabilities::PKI |
-                                                           LibreSCRS::Plugin::CardCapabilities::PinManagement);
-}
 
 std::unique_ptr<CardSessionHolder> makeHolder(CandidateList candidates)
 {
@@ -153,11 +127,20 @@ public:
     std::vector<bool> canScript;
     std::vector<LibreSCRS::Auth::CredentialResult> canResults;
 
+    // The key each call was handed.
+    std::vector<ResolvedKey> keys;
+    // Run at the start of each call, before anything else.
+    std::function<void()> onSign;
+
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
-                     const CandidateList&, LibreSCRS::Auth::CredentialProvider credentials,
+                     const ResolvedKey& key, LibreSCRS::Auth::CredentialProvider credentials,
                      LibreSCRS::CancelToken) override
     {
         ++calls;
+        keys.push_back(key);
+        if (onSign) {
+            onSign();
+        }
         for (const bool rejected : canScript) {
             canResults.push_back(credentials(canReq(rejected)));
         }
@@ -193,6 +176,9 @@ public:
 
 struct Harness
 {
+    // The card in the reader: one key under an operational PIN.
+    CardScenarios::CardScenario card = CardScenarios::operationalPinActiveKey();
+    FakeCardViewSource cardViews;
     std::unique_ptr<CardSessionHolder> holder;
     FakePrompter prompter;
     PromptSerializer serializer;
@@ -201,10 +187,10 @@ struct Harness
     LibreSCRS::CancelSource source;
     FakeSigner signer;
 
-    static SignParams baseParams()
+    SignParams baseParams() const
     {
         SignParams p;
-        p.certId = "abc123";
+        p.certId = sha256Hex(card.certificate);
         p.inputDocument = {0x01};
         p.format = "pades";
         p.level = "b-b";
@@ -214,9 +200,14 @@ struct Harness
 
     SignFlow make()
     {
-        holder = makeHolder(CandidateList{mkSigning("stub-plugin")});
+        return make(baseParams());
+    }
+    SignFlow make(SignParams params)
+    {
+        holder = makeHolder(card.candidates());
         return SignFlow{SignFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .signer = signer,
             .prompter = prompter,
             .serializer = serializer,
@@ -224,7 +215,7 @@ struct Harness
             .phaseSink = phaseSink,
             .cardKey = "card-A",
             .requester = "test-client",
-            .params = baseParams(),
+            .params = std::move(params),
             .token = source.token(),
             // Read from the cache here, the way OperationLauncher::depsFor does at publish.
             .refusalGenerationAtPublish =
@@ -370,4 +361,75 @@ TEST(SignFlow, ARejectionSignalAfterAnAnsweredWindowStillEvicts)
     ASSERT_TRUE(h.cache.getCan("card-A").has_value());
     EXPECT_EQ(h.cache.getCan("card-A")->view(), std::string_view{"123456"})
         << "the rejected value was evicted; what is cached now is what the fresh dialog collected";
+}
+
+// --- the key the flow resolved is the key that signs ---------------------------
+
+// The flow reads the card once and hands the signer the key that read resolved:
+// its record and its certificate, and the plugin that decides for it -- which
+// here is not the first plugin of the card.
+TEST(SignFlow, SignerReceivesTheKeyTheFlowResolved)
+{
+    Harness h;
+    h.card = CardScenarios::firstPluginWithoutPinManagement();
+
+    const auto r = h.make().run();
+
+    ASSERT_EQ(r.outcome, SignFlow::Outcome::Ok);
+    ASSERT_EQ(h.signer.keys.size(), 1U);
+    const ResolvedKey& key = h.signer.keys.front();
+    EXPECT_EQ(key.record.id, h.card.key);
+    EXPECT_EQ(key.certificate.derBytes, h.card.certificate);
+    ASSERT_NE(key.plugin, nullptr);
+    EXPECT_EQ(key.plugin->pluginId(), "scripted-second") << "the plugin that can present the key's PIN";
+    EXPECT_FALSE(key.cardCertificates.empty());
+}
+
+// Between the last read of the card and the signature nothing reads the card
+// again: one resolution, and no list read by anyone after it.
+TEST(SignFlow, CardIsResolvedOnceBetweenTheLastReadAndTheSignature)
+{
+    Harness h;
+    std::size_t callsAfterRead = 0;
+    std::size_t callsAtSign = 0;
+    h.cardViews.onRead = [&](const CardView&) { callsAfterRead = h.card.card->log.calls().size(); };
+    h.signer.onSign = [&] { callsAtSign = h.card.card->log.calls().size(); };
+
+    const auto r = h.make().run();
+
+    ASSERT_EQ(r.outcome, SignFlow::Outcome::Ok);
+    EXPECT_EQ(h.cardViews.reads, std::vector{CardViewPurpose::KeyUse});
+    EXPECT_GT(callsAfterRead, 0U) << "the read did read the card";
+    EXPECT_EQ(callsAtSign, callsAfterRead) << describe(h.card.card->log.calls());
+}
+
+// A certificate the card does not offer is refused before anyone is asked for
+// a PIN, and the signer is never called.
+TEST(SignFlow, CertificateTheCardDoesNotOfferIsKeyNotFoundWithoutAPrompt)
+{
+    Harness h;
+    SignParams params = h.baseParams();
+    params.certId = sha256Hex(std::vector<std::uint8_t>{0x30, 0x00}); // a certificate this card does not hold
+
+    const auto r = h.make(std::move(params)).run();
+
+    EXPECT_EQ(r.outcome, SignFlow::Outcome::Error);
+    EXPECT_EQ(r.code, ErrorCode::KeyNotFound);
+    EXPECT_EQ(h.signer.calls, 0);
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+}
+
+// Two plugins that read the certificate's key differently: no key is chosen
+// for it, and nothing is asked.
+TEST(SignFlow, CertificateTwoPluginsPairDifferentlyIsKeyAmbiguousWithoutAPrompt)
+{
+    Harness h;
+    h.card = CardScenarios::twoPluginsPairCertificateAsProvenAndUnpaired();
+
+    const auto r = h.make().run();
+
+    EXPECT_EQ(r.outcome, SignFlow::Outcome::Error);
+    EXPECT_EQ(r.code, ErrorCode::KeyAmbiguous);
+    EXPECT_EQ(h.signer.calls, 0);
+    EXPECT_EQ(h.prompter.pinCalls, 0);
 }

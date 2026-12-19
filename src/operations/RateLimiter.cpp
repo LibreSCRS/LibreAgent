@@ -58,4 +58,21 @@ bool RateLimiter::allow(const CallerToken& callerKey)
     return true;
 }
 
+bool RateLimiter::wouldAllow(const CallerToken& callerKey)
+{
+    const auto now = m_clock();
+    std::lock_guard lock(m_mutex);
+    const auto it = m_callers.find(callerKey);
+    if (it == m_callers.end()) {
+        return true;
+    }
+    const CallerState& s = it->second;
+    if (s.backoffUntil > now) {
+        return false;
+    }
+    const auto inWindow =
+        std::count_if(s.recent.begin(), s.recent.end(), [&](const auto& at) { return (now - at) <= kWindow; });
+    return static_cast<std::size_t>(inWindow) < kMaxPerWindow;
+}
+
 } // namespace LibreSCRS::Agent::Operations

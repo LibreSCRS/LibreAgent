@@ -39,6 +39,9 @@ struct PinManageRequest
 struct PinManageFlowDeps
 {
     CardSessionHolder& holder;
+    // The one read of the card for the sake of a key or a PIN: the flow
+    // hands it every plugin of the card, the resolution decides the rest.
+    CardViewSource& cardViews;
     CredentialManager& credentialManager;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
@@ -68,9 +71,8 @@ struct PinManageFlowDeps
 // (InvalidCombination), a pinId that resolves to no record — including the
 // null-snapshot case, i.e. a client that never listed (UnknownCredential; the
 // flow never auto-runs an implicit list, which could prompt for CAN inside a
-// call the user did not frame as a read) — and a pinId whose record's label is
-// not unique within the snapshot (AmbiguousCredential: the seam addresses the
-// card by label, so the plugin must never guess between two same-label PINs).
+// call the user did not frame as a read). Labels play no part: the card is
+// addressed by the record's PinId, so two PINs sharing a label are both valid.
 // The undefined-options-key case is constructed at the adaptor layer and maps
 // to UnknownOption there.
 [[nodiscard]] std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest& r,

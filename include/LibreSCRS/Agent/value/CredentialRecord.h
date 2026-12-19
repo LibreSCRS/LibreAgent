@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include <LibreSCRS/Agent/value/PinIdText.h>
 #include <LibreSCRS/LocalizedText.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <format>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -52,7 +55,7 @@ enum class CredentialOutcome {
 // Swift mirrors derive from.
 struct CredentialRecord
 {
-    std::string id; // agent-synthesized "<kind>:<reference>", stable per card session (see disambiguateCredentialIds)
+    std::string id; // the PIN's name on the wire: pinIdText() of `pin`, opaque to clients
     std::string label;
     std::string kind;  // "user"|"sign"|"puk"|"can"|"unknown"
     std::string state; // "unknown"|"transport"|"operational"|"needsChange"|"blocked"
@@ -63,6 +66,23 @@ struct CredentialRecord
     std::string recovery; // "unknown"|"holderViaPuk"|"issuerProcess"|"none"
     std::optional<std::string> blockedGuidanceKey, blockedGuidanceFallback;
     std::optional<std::string> keyActivationGuidanceKey, keyActivationGuidanceFallback;
+    // AGENT-INTERNAL, never on the wire. What the card plugin calls this PIN:
+    // a mutation finds its record by `id` and hands `pin` back to the plugin
+    // unchanged; nothing parses `id`.
+    LibreSCRS::Plugin::PinId pin;
+    // AGENT-INTERNAL, never on the wire. The key the keyActivation* members
+    // describe: engaged exactly when this PIN protects ONE key the card
+    // describes. With none or several the members stay false/absent, and no
+    // key is picked for them.
+    std::optional<LibreSCRS::Plugin::KeyId> activationKey;
+    // AGENT-INTERNAL, never on the wire. What the listing decided, for a
+    // change made under the rules of secure messaging, which reads no list
+    // again: the plugin that decided for `pin` and the one that decided for
+    // `activationKey` (empty: none), and whether the listing itself ran under
+    // those rules.
+    std::string pinPluginId;
+    std::string keyPluginId;
+    bool listedUnderSecureMessaging = false;
     [[nodiscard]] bool operator==(const CredentialRecord&) const = default;
 };
 
@@ -71,23 +91,13 @@ struct CredentialSnapshot
 {
     std::vector<CredentialRecord> records;
     std::uint64_t version = 0; // monotonic; bumped by the credential cache
-    // Identity (CardPlugin::pluginId) of the candidate whose non-empty
-    // getPINList produced this listing; empty for an empty listing. AGENT-
-    // INTERNAL like `version` — never crosses the wire. The mutation flows
-    // route to this plugin FIRST (prioritizeCandidate), so the plugin that
-    // minted the id/label namespace answers a mutation addressed against it
-    // and another candidate cannot intercept a mutation for a card it listed
-    // nothing for.
-    std::string listPluginId;
 };
 
 // Closed entry-validation error vocabulary: entry gating produces these and
 // toSyncError() (value/SyncErrorTaxonomy.h) names the wire error each one goes
-// out as. Extend only together with that mapping. AmbiguousCredential rejects a mutation whose addressed
-// record's LABEL is not unique within the snapshot: ids were disambiguated
-// for kind:reference collisions, but the seam addresses the card by label,
-// so the plugin would have to guess which of two same-label PINs the user
-// meant. Maps to the InvalidRequest wire error.
+// out as. Extend only together with that mapping. AmbiguousCredential maps to
+// the InvalidRequest wire error; entry validation no longer produces it, since
+// a PIN is addressed by its PinId and a label is display text.
 enum class EntryError { UnknownVerb, UnknownOption, UnknownCredential, InvalidCombination, AmbiguousCredential };
 
 // Uniform result for every credential mutation verb; rides the Result
@@ -218,15 +228,27 @@ splitGuidance(const std::optional<LocalizedText>& guidance)
 
 #pragma GCC diagnostic pop
 
-// Build a record from LM's extended PinStatusEntry. Single-argument pure
-// mapping; synthesizes the BARE id "<kind>:<reference>" with the reference
-// in zero-padded lowercase hex (e.g. "sign:0x92").
+// Build a record from one PIN the plugin lists and the keys the SAME plugin
+// describes (CardPlugin::readKeys of the plugin whose getPINList gave @p e).
+//
+// The id is pinIdText(e.id). A PIN whose PinId has no text is not a record:
+// std::nullopt, and the caller leaves it out of the listing.
+//
+// keyActivation* describe the key this PIN protects, and only when that is
+// ONE key: of the keys @p e names in `protects`, exactly one is in @p keys.
+// With none or several they stay false/absent — no key is picked.
 // @throws std::overflow_error on a length bound beyond int range.
-[[nodiscard]] inline CredentialRecord toCredentialRecord(const LibreSCRS::Plugin::PinStatusEntry& e)
+[[nodiscard]] inline std::optional<CredentialRecord>
+toCredentialRecord(const LibreSCRS::Plugin::PinStatusEntry& e, std::span<const LibreSCRS::Plugin::KeyData> keys)
 {
+    auto id = pinIdText(e.id);
+    if (!id) {
+        return std::nullopt;
+    }
     CredentialRecord record;
+    record.id = std::move(*id);
+    record.pin = e.id;
     record.kind = detail::credentialKindToken(e.kind);
-    record.id = std::format("{}:0x{:02x}", record.kind, e.reference);
     record.label = e.label;
     record.state = detail::credentialStateToken(e.state);
     record.retriesLeft = e.retriesLeft;
@@ -239,38 +261,60 @@ splitGuidance(const std::optional<LocalizedText>& guidance)
     record.canChange = e.canChange;
     record.unblockable = e.unblockable;
     record.activatable = e.activatable;
-    record.keyActivationPending = e.keyActivationPending;
-    record.keyActivatable = e.keyActivatable;
     record.recovery = detail::recoveryToken(e.recovery);
     auto [blockedKey, blockedFallback] = detail::splitGuidance(e.blockedGuidance);
     record.blockedGuidanceKey = std::move(blockedKey);
     record.blockedGuidanceFallback = std::move(blockedFallback);
-    auto [activationKey, activationFallback] = detail::splitGuidance(e.keyActivationGuidance);
-    record.keyActivationGuidanceKey = std::move(activationKey);
-    record.keyActivationGuidanceFallback = std::move(activationFallback);
+
+    const LibreSCRS::Plugin::KeyData* protectedKey = nullptr;
+    std::size_t protectedKeys = 0;
+    for (const auto& key : keys) {
+        if (std::ranges::find(e.protects, key.id) != e.protects.end()) {
+            protectedKey = &key;
+            ++protectedKeys;
+        }
+    }
+    if (protectedKeys == 1) {
+        record.activationKey = protectedKey->id;
+        record.keyActivationPending = protectedKey->activationPending;
+        record.keyActivatable = protectedKey->activatable;
+        auto [activationKey, activationFallback] = detail::splitGuidance(protectedKey->activationGuidance);
+        record.keyActivationGuidanceKey = std::move(activationKey);
+        record.keyActivationGuidanceFallback = std::move(activationFallback);
+    }
     return record;
 }
 
-// Id uniqueness rule (ids are unique within one card session): the bare id
-// is "<kind>:<reference>". When two or more records on one card collide on
-// kind+reference (e.g. kind=unknown, reference=0), EVERY member of the
-// colliding group gets a deterministic ":<index>" suffix in zero-based
-// list order ("unknown:0x00:0", "unknown:0x00:1"); non-colliding ids stay
-// bare. Called by the list flow after mapping; the same input order always
-// yields the same ids. A suffixed id can never collide with a bare one —
-// a bare id contains exactly one ':'.
-inline void disambiguateCredentialIds(std::vector<CredentialRecord>& records)
+// The records of one listing, in list order.
+//
+// A PIN without a name is left out (toCredentialRecord). Two entries with the
+// same PinId are a fault of the listing: a mutation addressed to that id
+// could not tell them apart, so NEITHER is offered for one — canChange,
+// unblockable, activatable and keyActivatable are false on every member of
+// the group. They are still listed, under the one id they share.
+// @throws std::overflow_error on a length bound beyond int range.
+[[nodiscard]] inline std::vector<CredentialRecord>
+toCredentialRecords(std::span<const LibreSCRS::Plugin::PinStatusEntry> entries,
+                    std::span<const LibreSCRS::Plugin::KeyData> keys)
 {
-    std::unordered_map<std::string, std::size_t> population;
-    for (const auto& record : records)
-        ++population[record.id];
-    std::unordered_map<std::string, std::size_t> nextIndex;
-    for (auto& record : records) {
-        if (population[record.id] < 2)
-            continue;
-        const std::size_t index = nextIndex[record.id]++;
-        record.id += std::format(":{}", index);
+    std::vector<CredentialRecord> records;
+    records.reserve(entries.size());
+    for (const auto& entry : entries) {
+        if (auto record = toCredentialRecord(entry, keys)) {
+            records.push_back(std::move(*record));
+        }
     }
+    for (auto& record : records) {
+        const auto sameName =
+            std::ranges::count_if(records, [&](const CredentialRecord& other) { return other.pin == record.pin; });
+        if (sameName > 1) {
+            record.canChange = false;
+            record.unblockable = false;
+            record.activatable = false;
+            record.keyActivatable = false;
+        }
+    }
+    return records;
 }
 
 } // namespace LibreSCRS::Agent

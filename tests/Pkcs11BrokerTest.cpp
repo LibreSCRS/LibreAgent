@@ -41,6 +41,8 @@ constexpr const char* kReader = "/org/librescrs/Agent/reader/0";
 constexpr const char* kCertId = "abc123";
 const std::vector<std::uint8_t> kDer{0xde, 0xad, 0xbe, 0xef};
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03};
+// A PIN of the card, as the lease knows it.
+const std::string kPinId = "0x81";
 // The key the read cache files the card's certificates under.
 constexpr const char* kCacheKey = "card-A";
 
@@ -536,12 +538,12 @@ TEST(Pkcs11Broker, ALoginStateQueryLeavesTheVerifiedPinAlone)
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     const Pkcs11::LeaseKey key{.caller = CallerToken{":1.42"}, .card = *h.cardKey};
-    EXPECT_FALSE(h.lease->isPinVerified(key));
+    EXPECT_FALSE(h.lease->isPinVerified(key, kPinId));
     EXPECT_TRUE(obj.loginActive(kReader, appCaller()));
-    EXPECT_FALSE(h.lease->isPinVerified(key)) << "a query is not a verified PIN";
-    h.lease->markPinVerified(key);
+    EXPECT_FALSE(h.lease->isPinVerified(key, kPinId)) << "a query is not a verified PIN";
+    h.lease->markPinVerified(key, kPinId);
     EXPECT_TRUE(obj.loginActive(kReader, appCaller()));
-    EXPECT_TRUE(h.lease->isPinVerified(key)) << "nor does it clear one";
+    EXPECT_TRUE(h.lease->isPinVerified(key, kPinId)) << "nor does it clear one";
 }
 
 TEST(Pkcs11Broker, LoginStateOfAnUnknownCardIsFalse)

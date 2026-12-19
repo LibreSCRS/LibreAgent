@@ -5,6 +5,8 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <set>
+#include <string>
 
 namespace LibreSCRS::Agent::Pkcs11 {
 
@@ -49,20 +51,28 @@ public:
     [[nodiscard]] bool touch(const LeaseKey& key, std::chrono::steady_clock::time_point now);
 
     // PIN-as-consent verified state, scoped to the lease (NOT the PIN itself —
-    // only a boolean). The raw-crypto flow prompts for the PIN on the first op
-    // of a lease, then calls markPinVerified; subsequent ops query
-    // isPinVerified and skip the re-prompt (the card keeps its verified state
-    // on the held session, and for an ordinary key the plugin keeps the PIN
-    // deposited for that session; this boolean decides who may use either).
-    // Reset to false on grant/revoke so a fresh login always re-verifies.
-    // Returns false for an absent lease.
-    [[nodiscard]] bool isPinVerified(const LeaseKey& key);
-    void markPinVerified(const LeaseKey& key);
-    // Reset the lease's verified flag WITHOUT dropping the lease — used by the
+    // only which PINs, each by the pinId it goes by on the wire). The
+    // raw-crypto flow prompts for a key's PIN on the first op of a lease with
+    // a key under it, then calls markPinVerified with that pinId; subsequent
+    // ops with a key under the same PIN query isPinVerified and skip the
+    // re-prompt (the card keeps its verified state on the held session, and
+    // for an ordinary key the plugin keeps the PIN deposited for that
+    // session; this set decides who may use either). A PIN verified in the
+    // lease never stands for another PIN of the card. Every PIN is forgotten
+    // on grant/revoke, so a fresh login always re-verifies. Returns false for
+    // an absent lease.
+    [[nodiscard]] bool isPinVerified(const LeaseKey& key, const std::string& pinId);
+    void markPinVerified(const LeaseKey& key, const std::string& pinId);
+    // True iff the lease holds any verified PIN; false for an absent lease.
+    // The raw-crypto flow asks it before the card is read: a lease with none
+    // prompts for every key under a PIN.
+    [[nodiscard]] bool anyPinVerified(const LeaseKey& key);
+    // Forget one verified PIN WITHOUT dropping the lease — used by the
     // raw-crypto flow when a verify-skipped op finds the held channel was
     // silently dropped (the lease idle-timeout outlives the holder's idle-close),
-    // so the next op re-prompts + re-verifies. No-op for an absent lease.
-    void clearPinVerified(const LeaseKey& key);
+    // so the next op with a key under that PIN re-prompts + re-verifies. No-op
+    // for an absent lease.
+    void clearPinVerified(const LeaseKey& key, const std::string& pinId);
 
     void revoke(const LeaseKey& key);             // C_Logout for one (caller,card)
     void revokeCard(ObjectId card);               // card removed
@@ -78,7 +88,7 @@ private:
     {
         std::chrono::steady_clock::time_point lastUse;
         std::chrono::steady_clock::time_point origin; // grant time (for maxLifetime)
-        bool pinVerified{false};                      // PIN-as-consent verified for this lease
+        std::set<std::string> pinVerified;            // pinIds verified as consent in this lease
     };
     [[nodiscard]] bool isActiveLocked(const Entry& e, std::chrono::steady_clock::time_point now) const noexcept;
 

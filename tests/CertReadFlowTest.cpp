@@ -11,6 +11,8 @@
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/CertReadFlow.h>
+
+#include "fakes/FakeCardViewSource.h"
 #include "operations/FlowPrelude.h"
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum, OperationPhaseSink
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
@@ -58,24 +60,24 @@ inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::Sm
 class FakeCertReader final : public CertificateReader
 {
 public:
-    CertReadOutcome read(LibreSCRS::SmartCard::CardSession& session, const CandidateList&,
-                         LibreSCRS::CancelToken) override
+    CertReadOutcome read(const CardView& view) override
     {
         ++reads;
         // Production LM invokes the flow-installed credential provider from
-        // INSIDE readCertificates on a channel cache miss. CardSession exposes
+        // INSIDE readCertificates on a channel cache miss -- in the card view's
+        // read, which this flow runs just before this seam. CardSession exposes
         // no accessor for the installed provider, so a hermetic reader fake can
         // only model that callback through a hook the test wires to the flow's
         // own provider — see CertReadFlow::credentialProvider().
         if (onRead) {
-            onRead(reads, session);
+            onRead(reads, view);
         }
         return outcome;
     }
     CertReadOutcome outcome;
     int reads = 0;
     // Called at the top of every read with the 1-based pass index.
-    std::function<void(int, LibreSCRS::SmartCard::CardSession&)> onRead;
+    std::function<void(int, const CardView&)> onRead;
 };
 
 // Records every verify() call (by leaf DER) and answers either a fixed
@@ -171,6 +173,7 @@ struct Harness
     // Set BEFORE make() to drive an acquire failure (mirrors the old
     // FakeOpener.failWith); the holder is built lazily in make().
     std::optional<LibreSCRS::SmartCard::OpenError> failWith;
+    FakeCardViewSource cardViews;
     std::unique_ptr<CardSessionHolder> holder;
     FakeCertReader certReader;
     FakeTrustVerifier trustVerifier;
@@ -197,6 +200,7 @@ struct Harness
         holder = makeHolder(failWith);
         return CertReadFlow{CertReadFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .certReader = certReader,
             .trustVerifier = trustVerifier,
             .prompter = prompter,
@@ -428,7 +432,7 @@ TEST(CertReadFlow, AuthFailedAfterProviderMarkedCountsOneAttempt)
     h.certReader.outcome = CertReadOutcome{CertReadOutcome::Status::AuthFailed, {}, "auth rejected"};
 
     auto flow = h.make();
-    h.certReader.onRead = [&flow](int, LibreSCRS::SmartCard::CardSession&) {
+    h.certReader.onRead = [&flow](int, const CardView&) {
         // Models LM's on-cache-miss provider callback inside readCertificates,
         // carrying the card's re-prompt signal.
         static_cast<void>(flow.credentialProvider()(rejectedPaceReq(LibreSCRS::Auth::PaceSecretKind::Can)));
@@ -474,7 +478,7 @@ TEST(CertReadFlow, ExpiredPromptDoesNotMarkCredentialWrong)
     h.certReader.outcome = CertReadOutcome{CertReadOutcome::Status::AuthFailed, {}, "auth failed"};
 
     auto flow = h.make();
-    h.certReader.onRead = [&flow](int, LibreSCRS::SmartCard::CardSession&) {
+    h.certReader.onRead = [&flow](int, const CardView&) {
         static_cast<void>(flow.credentialProvider()(paceReq(LibreSCRS::Auth::PaceSecretKind::Can)));
     };
     const auto result = flow.run();
@@ -496,7 +500,7 @@ TEST(CertReadFlow, DismissedPromptCancelsAndDoesNotMarkCredentialWrong)
     h.certReader.outcome = CertReadOutcome{CertReadOutcome::Status::AuthFailed, {}, "Authentication failed."};
 
     auto flow = h.make();
-    h.certReader.onRead = [&flow](int, LibreSCRS::SmartCard::CardSession&) {
+    h.certReader.onRead = [&flow](int, const CardView&) {
         static_cast<void>(flow.credentialProvider()(paceReq(LibreSCRS::Auth::PaceSecretKind::Can)));
     };
     const auto result = flow.run();
@@ -520,7 +524,7 @@ TEST(CertReadFlow, AWindowThatClosedEmptyAfterPublishSilencesThisOperation)
 
     auto flow = h.make();
     h.cache.noteRefusal("card-A", CredentialCache::RefusalKind::Cancelled);
-    h.certReader.onRead = [&flow](int, LibreSCRS::SmartCard::CardSession&) {
+    h.certReader.onRead = [&flow](int, const CardView&) {
         static_cast<void>(flow.credentialProvider()(paceReq(LibreSCRS::Auth::PaceSecretKind::Can)));
     };
     const auto result = flow.run();
@@ -542,7 +546,7 @@ TEST(CertReadFlow, RefusedPromptSurfacesCapabilityMissingWithRemedyMessage)
     h.certReader.outcome = CertReadOutcome{CertReadOutcome::Status::AuthFailed, {}, "Authentication failed."};
 
     auto flow = h.make();
-    h.certReader.onRead = [&flow](int, LibreSCRS::SmartCard::CardSession&) {
+    h.certReader.onRead = [&flow](int, const CardView&) {
         static_cast<void>(flow.credentialProvider()(paceReq(LibreSCRS::Auth::PaceSecretKind::Can)));
     };
     const auto result = flow.run();
@@ -566,7 +570,7 @@ TEST(CertReadFlow, CredentialProviderIsClearedAtFlowExit)
     // run's cardKey/requester/artifact captures alive with it.
     Harness h;
     auto flow = h.make();
-    h.certReader.onRead = [&flow](int, LibreSCRS::SmartCard::CardSession&) {
+    h.certReader.onRead = [&flow](int, const CardView&) {
         EXPECT_TRUE(static_cast<bool>(flow.credentialProvider())) << "callable while the run is live";
     };
     static_cast<void>(flow.run());
@@ -607,4 +611,16 @@ TEST(CertReadFlow, EmptySecurityStatusAppendsNoSecurityGroup)
             EXPECT_NE(g.groupKey, "security");
         }
     }
+}
+
+// The list is read through the one resolution of the card: once, for a
+// listing of certificates, and the certificate reader is handed that view.
+TEST(CertReadFlow, ReadsTheCardOnceThroughTheCardView)
+{
+    Harness h;
+    const auto result = h.make().run();
+
+    ASSERT_EQ(result.outcome, CertReadFlow::Outcome::Ok);
+    EXPECT_EQ(h.cardViews.reads, std::vector{CardViewPurpose::CertificateListing});
+    EXPECT_EQ(h.certReader.reads, 1);
 }

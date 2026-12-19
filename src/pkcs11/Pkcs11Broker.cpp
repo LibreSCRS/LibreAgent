@@ -256,11 +256,12 @@ void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism
         return;
     }
 
-    // Lease-scoped PIN-verified state (PIN-as-consent): the seam prompts for the
-    // PIN on the FIRST op of the lease, then marks it verified; subsequent ops
-    // skip the re-prompt unless the card marks the key for consent per
-    // operation. Only the boolean and the prompt gate cross this boundary —
-    // never the PIN. Bound to THIS call's LeaseKey and caller.
+    // Lease-scoped PIN-verified state (PIN-as-consent): the seam prompts for a
+    // PIN on the FIRST op of the lease with a key under it, then marks that
+    // pinId verified; subsequent ops with a key under the same PIN skip the
+    // re-prompt unless the card marks the key for consent per operation. Only
+    // the pinIds and the prompt gate cross this boundary — never the PIN.
+    // Bound to THIS call's LeaseKey and caller.
     //
     // Each callback CO-OWNS the lease (captures a shared_ptr copy, NOT the broker
     // `this`): the raw-crypto worker value-captures this pinState, so a worker
@@ -270,14 +271,22 @@ void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism
     // clearPinVerified on the verify-state-loss recovery path, both PAST the flow's
     // post-prompt cancel gate).
     const LeasePinState pinState{
-        .isVerified = [lease = m_deps.lease, key]() { return lease->isPinVerified(key); },
-        .markVerified = [lease = m_deps.lease, key]() { lease->markPinVerified(key); },
-        .clearVerified = [lease = m_deps.lease, key]() { lease->clearPinVerified(key); },
-        // Every PIN prompt the flow raises -- a cold lease's first, a key the
-        // card marks for consent per operation, the recovery re-prompt -- asks
+        .anyVerified = [lease = m_deps.lease, key]() { return lease->anyPinVerified(key); },
+        .isVerified = [lease = m_deps.lease,
+                       key](const std::string& pinId) { return lease->isPinVerified(key, pinId); },
+        .markVerified = [lease = m_deps.lease, key](const std::string& pinId) { lease->markPinVerified(key, pinId); },
+        .clearVerified = [lease = m_deps.lease, key](const std::string& pinId) { lease->clearPinVerified(key, pinId); },
+        // Every PIN prompt the flow raises -- a cold lease's first, a key under
+        // a PIN the warm lease has not verified, a key the card marks for
+        // consent per operation, the recovery re-prompt -- asks
         // this first, on the worker, so each prompt is charged and none is
         // raised over the cap. Co-owns the limiter (see m_rateLimiter).
         .allowPrompt = [limiter = m_rateLimiter, caller = caller.busName]() { return limiter->allow(caller); },
+        // The same budget, asked before the card is read and counting nothing:
+        // a caller already over it is refused with no card I/O, and an
+        // operation that raises no prompt is never charged.
+        .promptBudgetLeft = [limiter = m_rateLimiter,
+                             caller = caller.busName]() { return limiter->wouldAllow(caller); },
     };
 
     // Thread the caller's display label as the prompt requester so the

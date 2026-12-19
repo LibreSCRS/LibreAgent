@@ -42,7 +42,7 @@ enum class CertTrustStatus : std::uint32_t {
 struct CertSnapshot
 {
     std::string certId;            // lowercase-hex SHA-256(DER); opaque, stable, unique
-    bool signingCapable{false};    // paired on-card private key (keyFID) AND a signing-suitable keyUsage
+    bool signingCapable{false};    // offered with an on-card key AND a signing-suitable keyUsage
     std::uint32_t keyUsageBits{0}; // bit i (1u<<i) set per KeyUsageBit ordinal; client localizes names
     std::vector<std::string> ekuOids;
     std::vector<std::string> chainSubjectCns{}; // leaf..root subject CNs (display); currently just [leaf CN]
@@ -62,13 +62,13 @@ struct CertSnapshot
     KeyType keyType{KeyType::Other};
     // RSA modulus bits, or the curve size (256/384/521); 0 for Other.
     std::uint32_t keyBits{0};
-    // The card's plugin runs ECDH with this key (LM CertificateData::canDerive)
-    // and the key is EC.
+    // The card's plugin runs ECDH with this key (LM KeyData::canDerive) and
+    // the key is EC.
     bool canDerive{false};
     /// @brief The agent signs RSA-PSS (`rsa-pss-sha256/384/512`) with this
     ///        key: the card's plugin pads the block for it (LM
-    ///        CertificateData::canSignPss) and the key is RSA. False for
-    ///        every other key, whatever a plugin reported.
+    ///        KeyData::canSignPss) and the key is RSA. False for every other
+    ///        key, whatever a plugin reported.
     bool canSignPss{false};
     // Closed-vocabulary tokens mirroring trustStatus (see the CertTrustStatus
     // comment above for the pairing): "trusted", "untrusted-root",

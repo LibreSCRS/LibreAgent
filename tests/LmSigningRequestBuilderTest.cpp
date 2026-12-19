@@ -10,9 +10,11 @@
 // PKCS#11 module).
 #include "../src/operations/LmSigningRequestBuilder.h"
 
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Signing/TsaProvider.h>
 
 #include <gtest/gtest.h>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -109,15 +111,19 @@ TEST(LmSigningRequestBuilder, ReasonLocationDisplayNameAndAllowExpiredThreadThro
     params.location = "Belgrade";
     params.displayName = "Doc.pdf";
 
+    LibreSCRS::Plugin::KeyId signingKey;
+    signingKey.bytes.fill(0xAB);
+    signingKey.bytes.back() = 0xCD;
+
     auto request = buildSigningRequest(params, sign::SignatureFormat::Pades, sign::SignatureLevel::B_B,
-                                       sign::PackagingMode::Enveloped, {0xAB, 0xCD}, /*allowExpiredCert=*/true);
+                                       sign::PackagingMode::Enveloped, signingKey, /*allowExpiredCert=*/true);
     EXPECT_EQ(request.reason(), "why");
     EXPECT_EQ(request.location(), "Belgrade");
     EXPECT_TRUE(request.allowExpiredCert());
     EXPECT_EQ(request.format(), sign::SignatureFormat::Pades);
     EXPECT_EQ(request.level(), sign::SignatureLevel::B_B);
     EXPECT_EQ(request.packaging(), sign::PackagingMode::Enveloped);
-    EXPECT_EQ(request.keyId(), (std::vector<std::uint8_t>{0xAB, 0xCD}));
+    EXPECT_EQ(request.keyId(), std::optional{signingKey}) << "the request names the key that signs";
     // The display name rides LM's documentName API: this is the buffer-sign
     // path, where nothing is ever opened.
     EXPECT_EQ(request.documentName(), "Doc.pdf");

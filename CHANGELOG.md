@@ -389,6 +389,12 @@ Three targets ship, each independently usable:
   free, no I/O; async-signal-safe), or leave it empty if the transport has no
   connection of its own.
 
+- **A PIN's `pinId` is derived from the PIN's own identity on the card
+  only.** `0x<ref>` for a card-wide PIN, `0x<ref>@app` for an application
+  PIN, `0x<ref>@<path>` for a PIN of a DF, in lower-case hex. The PIN's kind
+  is no longer part of it, so one PIN keeps one name whichever card module
+  lists it. Clients treat it as opaque.
+
 - **The client counts the agent reachable again when every announced quiesce
   has ended.** On both transports `AgentClient` takes the agent as unavailable
   from the first `AgentQuiesced` / `Quiesced` and available again when the

@@ -67,12 +67,13 @@ class Authorizer;
 //  - Every PIN prompt the raw-crypto flow raises is rate-limited per caller
 //    (RateLimiter policy, keyed on the reuse-immune unique bus name, same as the
 //    Card1.Sign throttle) through LeasePinState::allowPrompt, asked on the
-//    worker immediately before the prompt: the first op of a lease, every op
-//    with a key the card marks for consent per operation, and the recovery
-//    re-prompt. A refused prompt is never raised: a cold-lease prompt is
-//    refused before the card session is even opened, a re-prompt before the
-//    operation is retried; either way the op fails RateLimited. Ops that raise
-//    no prompt are never throttled and consume no budget.
+//    worker immediately before the prompt: the first op of a lease with a key
+//    under a PIN it has not verified, every op with a key the card marks for
+//    consent per operation, and the recovery re-prompt. A refused prompt is
+//    never raised; the op fails RateLimited. A caller already over its budget
+//    on a lease that has verified no PIN is refused before the card session is
+//    even opened (LeasePinState::promptBudgetLeft, which counts nothing). Ops
+//    that raise no prompt consume no budget.
 //  - The lease key's caller component is the unique bus name (reuse-immune for
 //    the connection lifetime); the requester label is display/audit only.
 class Pkcs11Broker
@@ -144,18 +145,21 @@ public:
     };
 
     // Lease-scoped PIN-verified state passed INTO the crypto seam so the flow
-    // prompts for the PIN only on the FIRST op of a lease and skips the
-    // re-prompt on subsequent ops (the held channel persists the on-card verified
-    // state) -- except for a key the card marks for consent per operation, which
-    // prompts every time. NEVER carries the PIN — only the boolean and the
-    // prompt gate. Bound to the call's LeaseKey and caller before invoking the
-    // seam.
+    // prompts for a PIN only on the FIRST op of a lease with a key under it
+    // and skips the re-prompt on subsequent ops with a key under the same PIN
+    // (the held channel persists the on-card verified state) -- except for a
+    // key the card marks for consent per operation, which prompts every time.
+    // A PIN is named by its pinId; one verified PIN never stands for another.
+    // NEVER carries the PIN — only which PINs are verified and the prompt
+    // gate. Bound to the call's LeaseKey and caller before invoking the seam.
     struct LeasePinState
     {
-        std::function<bool()> isVerified;    // true => skip the prompt
-        std::function<void()> markVerified;  // set after a PIN-presenting op succeeds
-        std::function<void()> clearVerified; // reset when a PIN-less op finds the channel dropped
-        std::function<bool()> allowPrompt;   // asked before EVERY PIN prompt; false = the caller is over its budget
+        std::function<bool()> anyVerified;                           // false => the lease is cold
+        std::function<bool(const std::string& pinId)> isVerified;    // true => skip the prompt for this PIN
+        std::function<void(const std::string& pinId)> markVerified;  // after an op presenting this PIN succeeds
+        std::function<void(const std::string& pinId)> clearVerified; // a PIN-less op found the channel dropped
+        std::function<bool()> allowPrompt;      // asked before EVERY PIN prompt; false = the caller is over its budget
+        std::function<bool()> promptBudgetLeft; // allowPrompt's answer now, counting nothing
     };
 
     // --- Async card-op seams ----------------------------------------------

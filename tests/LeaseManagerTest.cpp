@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 using namespace LibreSCRS::Agent::Pkcs11;
 using LibreSCRS::Agent::CallerToken;
@@ -22,6 +23,9 @@ LeaseKey k(const char* caller, std::uint64_t card)
 {
     return LeaseKey{CallerToken{caller}, ObjectId{card}};
 }
+// Two PINs of one card, by the text they go by on the wire.
+const std::string kUserPin = "0x81";
+const std::string kSignPin = "0x82@app";
 } // namespace
 
 TEST(LeaseManager, GrantThenActiveWithinIdleWindow)
@@ -108,9 +112,9 @@ TEST(LeaseManager, PinVerifiedStartsFalseAndAbsentLeaseIsFalse)
 {
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
-    EXPECT_FALSE(m.isPinVerified(k("app", 1))) << "no lease => not verified";
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin)) << "no lease => not verified";
     m.grant(k("app", 1), now);
-    EXPECT_FALSE(m.isPinVerified(k("app", 1))) << "a fresh grant is unverified";
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin)) << "a fresh grant is unverified";
 }
 
 TEST(LeaseManager, MarkThenIsPinVerified)
@@ -118,15 +122,15 @@ TEST(LeaseManager, MarkThenIsPinVerified)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("app", 1), now);
-    m.markPinVerified(k("app", 1));
-    EXPECT_TRUE(m.isPinVerified(k("app", 1)));
+    m.markPinVerified(k("app", 1), kUserPin);
+    EXPECT_TRUE(m.isPinVerified(k("app", 1), kUserPin));
 }
 
 TEST(LeaseManager, MarkPinVerifiedOnAbsentLeaseIsNoOp)
 {
     LeaseManager m{cfg()};
-    m.markPinVerified(k("app", 1)); // no lease exists
-    EXPECT_FALSE(m.isPinVerified(k("app", 1)));
+    m.markPinVerified(k("app", 1), kUserPin); // no lease exists
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
 }
 
 TEST(LeaseManager, ReGrantResetsPinVerified)
@@ -134,11 +138,11 @@ TEST(LeaseManager, ReGrantResetsPinVerified)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("app", 1), now);
-    m.markPinVerified(k("app", 1));
-    EXPECT_TRUE(m.isPinVerified(k("app", 1)));
+    m.markPinVerified(k("app", 1), kUserPin);
+    EXPECT_TRUE(m.isPinVerified(k("app", 1), kUserPin));
     // A fresh Login (re-grant of an existing lease) is fresh consent.
     m.grant(k("app", 1), now + minutes(1));
-    EXPECT_FALSE(m.isPinVerified(k("app", 1))) << "re-grant re-arms the verify";
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin)) << "re-grant re-arms the verify";
 }
 
 TEST(LeaseManager, ClearPinVerifiedKeepsTheLease)
@@ -146,17 +150,17 @@ TEST(LeaseManager, ClearPinVerifiedKeepsTheLease)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("app", 1), now);
-    m.markPinVerified(k("app", 1));
-    m.clearPinVerified(k("app", 1));
-    EXPECT_FALSE(m.isPinVerified(k("app", 1))) << "cleared => re-verify next op";
+    m.markPinVerified(k("app", 1), kUserPin);
+    m.clearPinVerified(k("app", 1), kUserPin);
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin)) << "cleared => re-verify next op";
     EXPECT_TRUE(m.isActive(k("app", 1), now)) << "the lease itself survives the clear";
 }
 
 TEST(LeaseManager, ClearPinVerifiedOnAbsentLeaseIsNoOp)
 {
     LeaseManager m{cfg()};
-    m.clearPinVerified(k("app", 1)); // must not crash / create a lease
-    EXPECT_FALSE(m.isPinVerified(k("app", 1)));
+    m.clearPinVerified(k("app", 1), kUserPin); // must not crash / create a lease
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
 }
 
 TEST(LeaseManager, IdleReapClearsPinVerified)
@@ -164,12 +168,12 @@ TEST(LeaseManager, IdleReapClearsPinVerified)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("app", 1), now);
-    m.markPinVerified(k("app", 1));
+    m.markPinVerified(k("app", 1), kUserPin);
     // isActive past the idle window reaps the lease (erases the entry).
     EXPECT_FALSE(m.isActive(k("app", 1), now + minutes(11)));
     // A new grant after the reap is unverified (the old verified flag is gone).
     m.grant(k("app", 1), now + minutes(11));
-    EXPECT_FALSE(m.isPinVerified(k("app", 1)));
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
 }
 
 TEST(LeaseManager, RevokeClearsPinVerified)
@@ -177,11 +181,11 @@ TEST(LeaseManager, RevokeClearsPinVerified)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("app", 1), now);
-    m.markPinVerified(k("app", 1));
+    m.markPinVerified(k("app", 1), kUserPin);
     m.revoke(k("app", 1));
-    EXPECT_FALSE(m.isPinVerified(k("app", 1)));
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
     m.grant(k("app", 1), now);
-    EXPECT_FALSE(m.isPinVerified(k("app", 1))) << "post-revoke grant is unverified";
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin)) << "post-revoke grant is unverified";
 }
 
 TEST(LeaseManager, RevokeCardClearsPinVerified)
@@ -189,9 +193,9 @@ TEST(LeaseManager, RevokeCardClearsPinVerified)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("appA", 1), now);
-    m.markPinVerified(k("appA", 1));
+    m.markPinVerified(k("appA", 1), kUserPin);
     m.revokeCard(ObjectId{1});
-    EXPECT_FALSE(m.isPinVerified(k("appA", 1)));
+    EXPECT_FALSE(m.isPinVerified(k("appA", 1), kUserPin));
 }
 
 TEST(LeaseManager, RevokeCallerClearsPinVerified)
@@ -199,7 +203,43 @@ TEST(LeaseManager, RevokeCallerClearsPinVerified)
     steady_clock::time_point now{};
     LeaseManager m{cfg()};
     m.grant(k("app", 1), now);
-    m.markPinVerified(k("app", 1));
+    m.markPinVerified(k("app", 1), kUserPin);
     m.revokeCaller(CallerToken{"app"});
-    EXPECT_FALSE(m.isPinVerified(k("app", 1)));
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
+}
+
+// The lease remembers each PIN by its own name: one verified PIN says nothing
+// about another of the same card, and clearing one leaves the other.
+TEST(LeaseManager, VerifiedPinIsRememberedPerPinId)
+{
+    steady_clock::time_point now{};
+    LeaseManager m{cfg()};
+    m.grant(k("app", 1), now);
+    EXPECT_FALSE(m.anyPinVerified(k("app", 1))) << "a fresh grant has verified no PIN";
+    m.markPinVerified(k("app", 1), kUserPin);
+    EXPECT_TRUE(m.isPinVerified(k("app", 1), kUserPin));
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kSignPin)) << "the user PIN does not stand for the signature PIN";
+    EXPECT_TRUE(m.anyPinVerified(k("app", 1)));
+    m.markPinVerified(k("app", 1), kSignPin);
+    EXPECT_TRUE(m.isPinVerified(k("app", 1), kSignPin));
+    m.clearPinVerified(k("app", 1), kUserPin);
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
+    EXPECT_TRUE(m.isPinVerified(k("app", 1), kSignPin)) << "clearing one PIN leaves the other";
+    EXPECT_FALSE(m.isPinVerified(k("app", 2), kSignPin)) << "nor does it reach another card's lease";
+    EXPECT_FALSE(m.anyPinVerified(k("app", 2))) << "no lease, no verified PIN";
+}
+
+TEST(LeaseManager, GrantClearsEveryPinId)
+{
+    steady_clock::time_point now{};
+    LeaseManager m{cfg()};
+    m.grant(k("app", 1), now);
+    m.markPinVerified(k("app", 1), kUserPin);
+    m.markPinVerified(k("app", 1), kSignPin);
+    // A fresh Login is fresh consent, for every PIN of the card.
+    m.grant(k("app", 1), now + minutes(1));
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kUserPin));
+    EXPECT_FALSE(m.isPinVerified(k("app", 1), kSignPin));
+    EXPECT_FALSE(m.anyPinVerified(k("app", 1)));
+    EXPECT_TRUE(m.isActive(k("app", 1), now + minutes(1))) << "the lease itself stays";
 }

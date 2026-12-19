@@ -124,6 +124,9 @@ private:
 struct BatchSignFlowDeps
 {
     CardSessionHolder& holder;
+    // The one read of the card for the sake of a key or a PIN: the flow
+    // hands it every plugin of the card, the resolution decides the rest.
+    CardViewSource& cardViews;
     Signer& signer;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;

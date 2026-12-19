@@ -14,6 +14,7 @@ OperationSeams OperationSeams::production(AgentCore& core, LibreSCRS::Plugin::Ca
 {
     OperationSeams seams{
         .reader = std::make_shared<LmCardReader>(),
+        .cardViews = std::make_shared<LmCardViewSource>(),
         .certReader = std::make_shared<LmCertificateReader>(),
         // Reuses the signing engine's own trust store rather than building a
         // second one.
@@ -40,6 +41,9 @@ std::shared_ptr<OperationSeams> completeSeams(OperationSeams seams)
     }
     if (!seams.depositor) {
         seams.depositor = std::make_shared<NullCredentialDepositor>();
+    }
+    if (!seams.cardViews) {
+        seams.cardViews = std::make_shared<LmCardViewSource>();
     }
     return std::make_shared<OperationSeams>(std::move(seams));
 }
@@ -215,6 +219,7 @@ ReadCertificatesOperation::Deps OperationLauncher::depsFor(CardSessionHolder* ho
 {
     return {
         .holder = holder,
+        .cardViews = *m_seams->cardViews,
         .certReader = *m_seams->certReader,
         .trustVerifier = *m_seams->trustVerifier,
         .prompter = *m_core.prompter(),
@@ -253,6 +258,7 @@ SignOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, const 
 {
     return {
         .holder = holder,
+        .cardViews = *m_seams->cardViews,
         .signer = *m_seams->signer,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),
@@ -271,6 +277,7 @@ SignBatchOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, c
 {
     return {
         .holder = holder,
+        .cardViews = *m_seams->cardViews,
         .signer = *m_seams->signer,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),
@@ -290,6 +297,7 @@ ListCredentialsOperation::Deps OperationLauncher::depsFor(CardSessionHolder* hol
 {
     return {
         .holder = holder,
+        .cardViews = *m_seams->cardViews,
         .credentials = *m_seams->credentials,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),
@@ -309,6 +317,7 @@ ManagePinOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, c
 {
     return {
         .holder = holder,
+        .cardViews = *m_seams->cardViews,
         .credentials = *m_seams->credentials,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),
@@ -331,6 +340,7 @@ ActivateSigningKeyOperation::Deps OperationLauncher::depsFor(CardSessionHolder* 
 {
     return {
         .holder = holder,
+        .cardViews = *m_seams->cardViews,
         .credentials = *m_seams->credentials,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),

@@ -67,7 +67,7 @@ SyncError toSyncError(EntryError error) noexcept
     case EntryError::UnknownVerb:
     case EntryError::UnknownOption:
     case EntryError::InvalidCombination:
-    case EntryError::AmbiguousCredential: // a non-unique label: the plugin must never guess
+    case EntryError::AmbiguousCredential: // kept for the hosts that name it; nothing produces it
         break;
     }
     return SyncError::InvalidRequest;

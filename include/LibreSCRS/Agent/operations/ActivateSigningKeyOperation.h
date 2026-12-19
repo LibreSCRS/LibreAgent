@@ -27,6 +27,8 @@ public:
     struct Deps
     {
         CardSessionHolder* holder{nullptr};
+        // Reads the card for the sake of a key or a PIN (one resolution).
+        CardViewSource& cardViews;
         CredentialManager& credentials; // the PIN-lifecycle plugin seam
         PrompterClientBase& prompter;
         PromptSerializer& serializer;

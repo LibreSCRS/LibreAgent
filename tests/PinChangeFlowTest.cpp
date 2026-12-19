@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
 // Hermetic exercise of the PIN-management flow (first cut) and its entry
-// validation. Every seam is a Fake; the flow runs synchronously on the test
-// thread. The credential seam (FakeCredentialManager) and the multi-secret
-// prompter seam (FakePrompter) are the shared tests/fakes doubles, seeded per
-// case; no real card, bus, or prompter is involved. Covers:
+// validation. The flow runs synchronously on the test thread. The card is read
+// through the production card view, over a plugin that lists the PINs of the
+// snapshot or over a scripted card; the credential seam
+// (FakeCredentialManager) and the multi-secret prompter seam (FakePrompter)
+// are the shared tests/fakes doubles, seeded per case; no real card, bus, or
+// prompter is involved. Covers:
 //  - validatePinManageRequest: unknown verb / activateKey-combination / unknown
 //    or absent (null-snapshot) credential.
 //  - runPinManage change: prompt -> record-label + both secrets reach changePIN
@@ -19,9 +21,12 @@
 #include <LibreSCRS/Agent/OperationPhase.h> // OperationPhase (phase-sequence assertions)
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/PinChangeFlow.h>
+#include "operations/CardView.h"
+#include "operations/CredentialListFlow.h" // recordDecisions
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h> // seed the read cache for residency assertions
 
+#include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/LocalizedText.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
@@ -29,10 +34,12 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 
+#include "fakes/FakeCardViewSource.h"
 #include "fakes/FakeCredentialManager.h"
 #include "fakes/FakePrompter.h"
-#include "fakes/PinStubPlugin.h"
-#include <LibreSCRS/Agent/operations/LmSeams.h> // real routing seam for the listing-plugin-first rigs
+#include "fakes/CardScenarios.h"
+#include "fakes/ScriptedCardPlugin.h"
+#include <LibreSCRS/Agent/operations/LmSeams.h> // real routing seam for the deciding-plugin rigs
 
 #include <gtest/gtest.h>
 #include <atomic>
@@ -53,13 +60,21 @@ using namespace LibreSCRS::Agent::Operations;
 
 namespace {
 
+namespace Scenarios = CardScenarios;
+
+// `session`, when given, is the session the holder opens: a test that has to
+// see what a plugin keeps for a session needs to know which one it is.
 inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::SmartCard::OpenError> failWith,
-                                                     CandidateList candidates = {})
+                                                     CandidateList candidates = {},
+                                                     std::shared_ptr<LibreSCRS::SmartCard::CardSession> session = {})
 {
-    auto factory = [failWith = std::move(failWith)](const std::string& r)
+    auto factory = [failWith = std::move(failWith), session = std::move(session)](const std::string& r)
         -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
         if (failWith) {
             return std::unexpected{*failWith};
+        }
+        if (session) {
+            return session;
         }
         return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
     };
@@ -78,12 +93,15 @@ public:
     std::vector<std::uint32_t> phases;
 };
 
+const LibreSCRS::Plugin::PinId kUserPin{0x01, LibreSCRS::Plugin::PinScope::Global, {}};
+
 // A single-record snapshot: a changeable, non-unblockable UserPIN with 4..8
-// length bounds, addressed by id "user:0x01".
+// length bounds, addressed by id "0x01".
 CredentialSnapshot makeSnapshot()
 {
     CredentialRecord r;
-    r.id = "user:0x01";
+    r.pin = kUserPin;
+    r.id = "0x01";
     r.label = "UserPIN";
     r.kind = "user";
     r.state = "operational";
@@ -109,6 +127,45 @@ LibreSCRS::Plugin::PINResult pinResult(LibreSCRS::Plugin::PINResultOutcome outco
     return r;
 }
 
+// A plugin that lists the PINs of a snapshot as the card would: the card in
+// the reader for the cases that drive the fake credential seam.
+class ListingPinsPlugin final : public LibreSCRS::Plugin::CardPlugin
+{
+public:
+    explicit ListingPinsPlugin(const CredentialSnapshot& snapshot)
+    {
+        setIdentity("listing-pins", 0);
+        for (const auto& record : snapshot.records) {
+            LibreSCRS::Plugin::PinStatusEntry entry;
+            entry.id = record.pin;
+            entry.label = record.label;
+            entry.canChange = record.canChange;
+            m_pins.push_back(std::move(entry));
+        }
+    }
+    LibreSCRS::Plugin::CardCapabilities capabilities() const override
+    {
+        return LibreSCRS::Plugin::CardCapabilities::PinManagement;
+    }
+    std::span<const LibreSCRS::Plugin::Atr> supportedAtrs() const noexcept override
+    {
+        return {};
+    }
+
+protected:
+    LibreSCRS::Plugin::ReadResult doReadCard(LibreSCRS::SmartCard::CardSession&, GroupCallback) const override
+    {
+        return LibreSCRS::Plugin::ReadResult::communicationError(LibreSCRS::Auth::ErrorKeys::genericComm());
+    }
+    std::vector<LibreSCRS::Plugin::PinStatusEntry> doGetPINList(LibreSCRS::SmartCard::CardSession&) const override
+    {
+        return m_pins;
+    }
+
+private:
+    std::vector<LibreSCRS::Plugin::PinStatusEntry> m_pins;
+};
+
 CardReadSnapshot makeReadSnapshotFixture()
 {
     CardReadSnapshot snap;
@@ -120,10 +177,14 @@ struct Harness
 {
     // Set BEFORE deps() to drive an acquire failure; the holder is built lazily.
     std::optional<LibreSCRS::SmartCard::OpenError> failWith;
-    // Resolved candidate plugin list the holder hands the flow (empty for the
-    // Fake-seam cases; the listing-plugin-first rigs seed stub plugins here).
+    // Resolved candidate plugin list the holder hands the flow. Empty: one
+    // plugin that lists the PINs of `snapshot`; the scripted-card rigs seed
+    // their plugins here.
     CandidateList candidates;
+    // The session the holder opens; empty for a fresh detached one.
+    std::shared_ptr<LibreSCRS::SmartCard::CardSession> session;
     std::unique_ptr<CardSessionHolder> holder;
+    FakeCardViewSource cardViews;
     FakeCredentialManager credentialManager;
     // When set, deps() binds THIS seam instead of `credentialManager` (the
     // REAL LmCredentialManager for the routing rigs).
@@ -157,9 +218,12 @@ struct Harness
 
     PinManageFlowDeps deps()
     {
-        holder = makeHolder(failWith, candidates);
+        holder = makeHolder(
+            failWith, candidates.empty() ? CandidateList{std::make_shared<ListingPinsPlugin>(snapshot)} : candidates,
+            session);
         return PinManageFlowDeps{
             .holder = *holder,
+            .cardViews = cardViews,
             .credentialManager = seamOverride != nullptr ? *seamOverride : credentialManager,
             .prompter = prompter,
             .serializer = serializer,
@@ -180,7 +244,36 @@ struct Harness
 
 PinManageRequest changeReq()
 {
-    return PinManageRequest{.cardKey = "card-A", .pinId = "user:0x01", .verb = "change", .activateKey = false};
+    return PinManageRequest{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = false};
+}
+
+LibreSCRS::Secure::String secret(std::string_view value)
+{
+    return LibreSCRS::Secure::String{value};
+}
+
+// Binds the harness to a scripted card: its plugins are the candidates, its
+// session is the one the holder opens, the snapshot is what a listing of the
+// card gives, and the holder types the card's PIN and a new one.
+void bindToCard(Harness& h, const Scenarios::CardScenario& card)
+{
+    h.candidates = card.candidates();
+    h.session = card.session;
+    const auto pins = card.plugin().getPINList(*card.session);
+    const auto keys = card.plugin().readKeys(*card.session);
+    h.snapshot = CredentialSnapshot{};
+    h.snapshot.records = toCredentialRecords(pins, keys);
+    h.snapshot.version = 1;
+    h.prompter.pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), secret(Scenarios::kNewPinValue), ""};
+    card.card->log.clear();
+}
+
+// The request that changes the PIN of the scripted card's key.
+PinManageRequest changeReqFor(const Scenarios::CardScenario& card)
+{
+    return PinManageRequest{
+        .cardKey = "card-A", .pinId = pinIdText(card.pin).value(), .verb = "change", .activateKey = false};
 }
 
 } // namespace
@@ -190,7 +283,7 @@ PinManageRequest changeReq()
 TEST(ValidatePinManage, UnknownVerbRejected)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "frobnicate", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "frobnicate", .activateKey = false};
     const auto v = validatePinManageRequest(r, &snap);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::UnknownVerb);
@@ -199,7 +292,7 @@ TEST(ValidatePinManage, UnknownVerbRejected)
 TEST(ValidatePinManage, ActivateKeyWithNonActivateVerbRejected)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "change", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = true};
     const auto v = validatePinManageRequest(r, &snap);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::InvalidCombination);
@@ -208,7 +301,7 @@ TEST(ValidatePinManage, ActivateKeyWithNonActivateVerbRejected)
 TEST(ValidatePinManage, UnknownPinIdRejected)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "sign:0x92", .verb = "change", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x92@app", .verb = "change", .activateKey = false};
     const auto v = validatePinManageRequest(r, &snap);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::UnknownCredential);
@@ -218,7 +311,7 @@ TEST(ValidatePinManage, NullSnapshotRejected)
 {
     // A client that never ran ListCredentials: no implicit list is run; the
     // call is rejected at entry.
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "change", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = false};
     const auto v = validatePinManageRequest(r, nullptr);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::UnknownCredential);
@@ -230,55 +323,53 @@ TEST(ValidatePinManage, ValidChangeAccepted)
     EXPECT_TRUE(validatePinManageRequest(changeReq(), &snap).has_value());
 }
 
-// Two DISTINCT ids sharing one label (a dual-applet card exposing the same PIN
-// role twice): the ids disambiguate on the wire, but the seam addresses the
-// card by LABEL — so a mutation against either record would make the plugin
-// guess which PIN the user meant. Entry validation must reject it.
-TEST(ValidatePinManage, AmbiguousLabelRejected)
+// Two PINs sharing one label (a card exposing the same PIN role in two
+// directories): the card is addressed by the PinId, so each of the two is
+// reachable and neither is taken for the other.
+TEST(ValidatePinManage, TwoPinsSharingALabelAreBothAddressable)
 {
     auto snap = makeSnapshot();
     CredentialRecord twin = snap.records[0];
-    twin.id = "user:0x01:1"; // disambiguated id, SAME label
-    snap.records[0].id = "user:0x01:0";
+    twin.pin = LibreSCRS::Plugin::PinId{0x01, LibreSCRS::Plugin::PinScope::Df, {0x0D, 0xF5}};
+    twin.id = pinIdText(twin.pin).value(); // another id, SAME label
     snap.records.push_back(std::move(twin));
+    ASSERT_NE(snap.records[0].id, snap.records[1].id);
 
-    for (const char* pinId : {"user:0x01:0", "user:0x01:1"}) {
-        PinManageRequest r{.cardKey = "card-A", .pinId = pinId, .verb = "change", .activateKey = false};
+    for (const auto& record : snap.records) {
+        PinManageRequest r{.cardKey = "card-A", .pinId = record.id, .verb = "change", .activateKey = false};
         const auto v = validatePinManageRequest(r, &snap);
-        ASSERT_FALSE(v.has_value()) << "pinId " << pinId << " addresses a non-unique label";
-        EXPECT_EQ(v.error(), EntryError::AmbiguousCredential);
+        EXPECT_TRUE(v.has_value()) << "pinId " << record.id << " names one PIN, whatever its label";
     }
 }
 
-// The uniqueness rule keys on the ADDRESSED record's label only: a snapshot
-// that also carries an unrelated colliding pair must not poison a mutation
-// addressing a uniquely-labelled record.
-TEST(ValidatePinManage, UniqueLabelStillAcceptedNextToAnUnrelatedCollision)
+// Two records under ONE id (a listing that names one PinId twice) do not
+// poison a mutation that addresses another record of the same snapshot.
+TEST(ValidatePinManage, RecordStaysAddressableNextToADuplicatedPinId)
 {
-    auto snap = makeSnapshot(); // "UserPIN", unique
+    auto snap = makeSnapshot(); // "UserPIN", under its own id
     CredentialRecord a;
-    a.id = "puk:0x04:0";
+    a.pin = LibreSCRS::Plugin::PinId{0x04, LibreSCRS::Plugin::PinScope::Global, {}};
+    a.id = "0x04";
     a.label = "PUK";
     a.kind = "puk";
     CredentialRecord b = a;
-    b.id = "puk:0x04:1";
     snap.records.push_back(std::move(a));
     snap.records.push_back(std::move(b));
 
     EXPECT_TRUE(validatePinManageRequest(changeReq(), &snap).has_value())
-        << "an unrelated label collision must not reject a uniquely-labelled record";
+        << "a duplicated id elsewhere must not reject a record that has its own";
 }
 
 TEST(ValidatePinManage, ActivatePinWithActivateKeyAccepted)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "activate_pin", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = true};
     EXPECT_TRUE(validatePinManageRequest(r, &snap).has_value());
 }
 
 // --- runPinManage: change --------------------------------------------------
 
-TEST(RunPinManageChange, HappyPathPromptsAndDrivesSeamWithRecordLabel)
+TEST(RunPinManageChange, HappyPathPromptsAndDrivesSeamWithTheRecordsPinId)
 {
     Harness h;
     h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
@@ -296,9 +387,65 @@ TEST(RunPinManageChange, HappyPathPromptsAndDrivesSeamWithRecordLabel)
 
     ASSERT_EQ(h.credentialManager.calls.size(), 1u);
     EXPECT_EQ(h.credentialManager.calls[0], FakeCredentialManager::Call::ChangePin);
-    EXPECT_EQ(h.credentialManager.lastPinLabel, "UserPIN") << "the addressed record's label selects the PIN";
+    EXPECT_EQ(h.credentialManager.lastPin, std::optional{kUserPin}) << "the addressed record's PinId selects the PIN";
     EXPECT_TRUE(h.credentialManager.lastOldPin == LibreSCRS::Secure::String{"1111"});
     EXPECT_TRUE(h.credentialManager.lastNewPin == LibreSCRS::Secure::String{"2222"});
+}
+
+// Two PINs share a label. The change reaches the PIN whose id was addressed:
+// the label says nothing about which of the two the card is asked to change.
+TEST(RunPinManageChange, ChangeAddressesThePinOfTheRecordNotItsLabel)
+{
+    const LibreSCRS::Plugin::PinId inDirectory{0x01, LibreSCRS::Plugin::PinScope::Df, {0x0D, 0xF5}};
+    Harness h;
+    CredentialRecord twin = h.snapshot.records[0];
+    twin.pin = inDirectory;
+    twin.id = pinIdText(inDirectory).value();
+    h.snapshot.records.push_back(std::move(twin));
+    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
+                                                       LibreSCRS::Secure::String{"2222"}, ""};
+    h.credentialManager.changePinResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
+
+    auto d = h.deps();
+    const auto result = runPinManage(
+        d, PinManageRequest{.cardKey = "card-A", .pinId = "0x01@0df5", .verb = "change", .activateKey = false});
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+    ASSERT_EQ(h.credentialManager.calls.size(), 1u);
+    EXPECT_EQ(h.credentialManager.lastPin, std::optional{inDirectory})
+        << "the second of two PINs with one label is the one that was addressed";
+}
+
+// A listing that names one PinId twice cannot say which of the two a mutation
+// means: neither is offered, so the change is Unsupported before any prompt
+// and nothing reaches the card.
+TEST(RunPinManageChange, PinIdListedTwiceIsUnsupportedWithoutPrompting)
+{
+    LibreSCRS::Plugin::PinStatusEntry first;
+    first.id = kUserPin;
+    first.label = "UserPIN";
+    first.kind = LibreSCRS::Plugin::PinKind::UserPin;
+    first.canChange = true;
+    LibreSCRS::Plugin::PinStatusEntry second = first;
+    second.label = "UserPIN (again)";
+    const std::vector<LibreSCRS::Plugin::PinStatusEntry> listed{first, second};
+
+    Harness h;
+    h.snapshot.records = toCredentialRecords(listed, {});
+    ASSERT_EQ(h.snapshot.records.size(), 2u);
+    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
+                                                       LibreSCRS::Secure::String{"2222"}, ""};
+    h.credentialManager.changePinResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
+    h.seedCaches();
+
+    auto d = h.deps();
+    ASSERT_TRUE(validatePinManageRequest(changeReq(), &h.snapshot).has_value()) << "the id is known";
+    const auto result = runPinManage(d, changeReq());
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+    EXPECT_TRUE(h.prompter.calls.empty()) << "no PIN is asked for a change that cannot be addressed";
+    EXPECT_TRUE(h.credentialManager.calls.empty());
+    EXPECT_TRUE(h.snapshotPresent()) << "no card contact, so nothing is invalidated";
 }
 
 TEST(RunPinManageChange, WrongOldPinPropagatesRetriesLeft)
@@ -493,62 +640,99 @@ TEST(RunPinManageChange, ChangePromptCarriesCardAndPinLabelsAndLeavesTitleToTheP
 
 // --- runPinManage: snapshot-bound mutation routing ---------------------------
 
-// Two-candidate rig where the LISTING plugin differs from the first mutation-
-// capable candidate: the snapshot is bound to the listing plugin's identity,
-// so the change must be routed to IT first — the priority-first candidate
-// would otherwise intercept the mutation (its InvalidPin answer is final under
-// first-non-Unsupported-wins routing and would burn a retry on the wrong
-// plugin). Drives the REAL LmCredentialManager over stub plugins.
-TEST(RunPinManageChange, MutationRoutesToTheSnapshotListingPluginFirst)
+// Two plugins read one card, and the first in priority does not list the
+// PIN: the PIN is decided by the plugin that lists it, so the change goes to
+// that plugin and to no other -- the first would otherwise intercept the
+// mutation (its InvalidPin answer is final under first-non-Unsupported-wins
+// routing). Drives the REAL LmCredentialManager over the scripted card.
+TEST(RunPinManageChange, MutationGoesOnlyToThePluginThatDecidesForThePin)
 {
+    Scenarios::CardScenario card = Scenarios::Detail::twoPluginCard();
     Harness h;
-    auto recFirst = std::make_shared<PinOpsRecorder>();
-    auto first = std::make_shared<PinStubPlugin>("first-in-priority", recFirst);
-    first->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::InvalidPin, 1);
-    auto recListing = std::make_shared<PinOpsRecorder>();
-    auto listing = std::make_shared<PinStubPlugin>("listing-plugin", recListing);
-    listing->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
-    h.candidates = {first, listing};
-    h.snapshot.listPluginId = "listing-plugin";
+    bindToCard(h, card);
+    card.plugin(0).script.pinView = [](LibreSCRS::Plugin::PinStatusEntry&) { return false; };
+    card.plugin(0).script.pinResults[CardEntry::ChangePin].push_back(
+        pinResult(LibreSCRS::Plugin::PINResultOutcome::InvalidPin, 1));
     LmCredentialManager realSeam;
     h.seamOverride = &realSeam;
-    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
-                                                       LibreSCRS::Secure::String{"2222"}, ""};
 
     auto d = h.deps();
-    const auto result = runPinManage(d, changeReq());
+    const auto result = runPinManage(d, changeReqFor(card));
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
-    EXPECT_EQ(recListing->changeCalls, 1) << "the plugin that produced the listing answers the mutation";
-    EXPECT_EQ(recFirst->changeCalls, 0)
-        << "another candidate must not intercept a mutation for a card it listed nothing for";
+    EXPECT_EQ(h.cardViews.reads, std::vector{CardViewPurpose::PinManagement}) << "the card is read once, for its PINs";
+    EXPECT_EQ(card.card->log.count("scripted-second", CardEntry::ChangePin), 1u)
+        << "the plugin that lists the PIN answers the mutation";
+    EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 0u)
+        << "another candidate must not intercept a mutation for a PIN it does not list";
+    EXPECT_TRUE(card.card->pin(card.pin).value == secret(Scenarios::kNewPinValue)) << "the card holds the new PIN";
 }
 
-// Control: with no snapshot binding (empty listPluginId — e.g. a legacy cached
-// snapshot) the plain priority order routes, pinning that the prioritisation
-// is snapshot-driven and not a hardcoded reorder.
-TEST(RunPinManageChange, WithoutSnapshotBindingPriorityOrderRoutes)
+// Control: two plugins that list the PIN alike leave the change to the first
+// in priority, and the second is not asked -- the decision is the card
+// view's, not a hardcoded reorder.
+TEST(RunPinManageChange, PluginsThatAgreeLeaveTheChangeToTheFirstInPriority)
 {
+    Scenarios::CardScenario card = Scenarios::Detail::twoPluginCard();
     Harness h;
-    auto recFirst = std::make_shared<PinOpsRecorder>();
-    auto first = std::make_shared<PinStubPlugin>("first-in-priority", recFirst);
-    first->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
-    auto recSecond = std::make_shared<PinOpsRecorder>();
-    auto second = std::make_shared<PinStubPlugin>("second-in-priority", recSecond);
-    second->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
-    h.candidates = {first, second};
-    h.snapshot.listPluginId.clear();
+    bindToCard(h, card);
     LmCredentialManager realSeam;
     h.seamOverride = &realSeam;
-    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
-                                                       LibreSCRS::Secure::String{"2222"}, ""};
 
     auto d = h.deps();
-    const auto result = runPinManage(d, changeReq());
+    const auto result = runPinManage(d, changeReqFor(card));
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
-    EXPECT_EQ(recFirst->changeCalls, 1);
-    EXPECT_EQ(recSecond->changeCalls, 0);
+    EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 1u);
+    EXPECT_EQ(card.card->log.count("scripted-second", CardEntry::ChangePin), 0u);
+}
+
+// A PIN the snapshot names and the card in the reader no longer lists is not
+// changed: Unsupported before any prompt, and nothing reaches the card.
+TEST(RunPinManageChange, APinTheCardNoLongerListsIsUnsupportedWithoutPrompting)
+{
+    Scenarios::CardScenario card = Scenarios::Detail::signingCard();
+    Harness h;
+    bindToCard(h, card);
+    card.plugin().script.pinView = [](LibreSCRS::Plugin::PinStatusEntry&) { return false; };
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+    h.seedCaches();
+
+    auto d = h.deps();
+    const auto result = runPinManage(d, changeReqFor(card));
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+    EXPECT_TRUE(h.prompter.calls.empty()) << "no PIN is asked for a change the card cannot take";
+    EXPECT_EQ(card.card->log.count(CardEntry::ChangePin), 0u);
+    EXPECT_TRUE(h.snapshotPresent()) << "nothing changed on the card, so nothing is invalidated";
+}
+
+// The PIN the flow hands the card is the PinId of the addressed record, as
+// the listing plugin published it, with the old value first and the new one
+// second.
+TEST(RunPinManageChange, TheCardIsAskedToChangeThePinTheRecordNames)
+{
+    Scenarios::CardScenario card = Scenarios::Detail::signingCard();
+    Harness h;
+    bindToCard(h, card);
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+
+    auto d = h.deps();
+    ASSERT_EQ(runPinManage(d, changeReqFor(card)).outcome, CredentialOutcome::Ok);
+
+    const auto changes = card.card->log.count(CardEntry::ChangePin);
+    ASSERT_EQ(changes, 1u);
+    for (const CardCall& call : card.card->log.calls()) {
+        if (call.entry == CardEntry::ChangePin) {
+            EXPECT_EQ(call.pin, std::optional{card.pin});
+            EXPECT_EQ(call.valueLengths,
+                      (std::vector<std::size_t>{Scenarios::kPinValue.size(), Scenarios::kNewPinValue.size()}));
+        }
+    }
+    EXPECT_TRUE(card.card->pin(card.pin).value == secret(Scenarios::kNewPinValue));
+    EXPECT_TRUE(card.card->pin(card.puk).value == secret(Scenarios::kPukValue)) << "no other PIN was touched";
 }
 
 // --- runPinManage: cache invalidation is card-reach ground truth ------------
@@ -664,7 +848,7 @@ TEST(RunPinManageUnblock, NonUnblockableRecordIsUnsupportedWithoutPrompting)
 {
     Harness h;
     h.snapshot.records[0].unblockable = false;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "unblock", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = false};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -680,7 +864,7 @@ TEST(RunPinManageActivatePin, NonActivatableRecordIsUnsupportedWithoutPrompting)
 {
     Harness h;
     h.snapshot.records[0].activatable = false;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "activate_pin", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = true};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -695,7 +879,7 @@ TEST(RunPinManageActivatePin, NonActivatableRecordIsUnsupportedWithoutPrompting)
 TEST(RunPinManageUnblock, ShortCircuitsUnsupportedWithoutPrompting)
 {
     Harness h;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "unblock", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = false};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -708,7 +892,7 @@ TEST(RunPinManageUnblock, ShortCircuitsUnsupportedWithoutPrompting)
 TEST(RunPinManageActivatePin, ShortCircuitsUnsupportedWithoutPrompting)
 {
     Harness h;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "user:0x01", .verb = "activate_pin", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = true};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -718,44 +902,206 @@ TEST(RunPinManageActivatePin, ShortCircuitsUnsupportedWithoutPrompting)
     EXPECT_TRUE(h.credentialManager.calls.empty());
 }
 
-// The plugin keeps an ordinary key's signing PIN deposited for the lease. Once
-// the card's PIN has changed that deposit is the OLD PIN: presented again it
-// would cost a retry per signature. A successful change erases it (only the
-// PIN); the next signature asks for the new one.
+// The plugin keeps a key's PIN deposited for the lease. Once the card's PIN
+// has changed that deposit is the OLD PIN: presented again it would cost a try
+// per signature. A successful change erases the deposit of that PIN, in every
+// candidate; the next signature asks for the new one.
 TEST(RunPinManageChange, ASuccessfulChangeErasesThePinDepositedForSigning)
 {
+    Scenarios::CardScenario card = Scenarios::Detail::twoPluginCard();
     Harness h;
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto plugin = std::make_shared<PinStubPlugin>("listing-plugin", rec);
-    plugin->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::Ok, 3);
-    h.candidates = {plugin};
-    h.snapshot.listPluginId = "listing-plugin";
+    bindToCard(h, card);
     LmCredentialManager realSeam;
     h.seamOverride = &realSeam;
-    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
-                                                       LibreSCRS::Secure::String{"2222"}, ""};
+    for (const auto& plugin : card.plugins) {
+        ASSERT_TRUE(plugin->depositPin(*card.session, card.pin, secret(Scenarios::kPinValue)));
+        ASSERT_TRUE(plugin->depositPin(*card.session, card.puk, secret(Scenarios::kPukValue)));
+    }
+    card.card->log.clear();
 
     auto d = h.deps();
-    ASSERT_EQ(runPinManage(d, changeReq()).outcome, CredentialOutcome::Ok);
-    ASSERT_EQ(rec->credentialWrites.size(), 1u);
-    EXPECT_EQ(rec->credentialWrites[0], (std::pair<std::string, bool>{"pin", true}));
+    ASSERT_EQ(runPinManage(d, changeReqFor(card)).outcome, CredentialOutcome::Ok);
+
+    for (const auto& plugin : card.plugins) {
+        EXPECT_FALSE(plugin->holdsDeposit(*card.session, card.pin))
+            << plugin->pluginId() << " no longer keeps the PIN the card has replaced";
+        EXPECT_TRUE(plugin->holdsDeposit(*card.session, card.puk))
+            << plugin->pluginId() << " keeps what was deposited under another PIN";
+    }
+    std::size_t erasures = 0;
+    for (const CardCall& call : card.card->log.calls()) {
+        if (call.entry == CardEntry::DepositPin) {
+            ++erasures;
+            EXPECT_EQ(call.pin, std::optional{card.pin});
+            EXPECT_EQ(call.valueLengths, std::vector<std::size_t>{0}) << "an erasure carries no value";
+        }
+    }
+    EXPECT_EQ(erasures, card.plugins.size()) << "one erasure per candidate, and no deposit";
 }
 
 TEST(RunPinManageChange, ARefusedChangeLeavesTheDepositedPinAlone)
 {
     // The card kept its PIN, so the deposit still matches it.
+    Scenarios::CardScenario card = Scenarios::Detail::signingCard();
     Harness h;
-    auto rec = std::make_shared<PinOpsRecorder>();
-    auto plugin = std::make_shared<PinStubPlugin>("listing-plugin", rec);
-    plugin->mutationResult = pinResult(LibreSCRS::Plugin::PINResultOutcome::InvalidPin, 2);
-    h.candidates = {plugin};
-    h.snapshot.listPluginId = "listing-plugin";
+    bindToCard(h, card);
+    h.prompter.pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, secret(Scenarios::kWrongValue), secret(Scenarios::kNewPinValue), ""};
     LmCredentialManager realSeam;
     h.seamOverride = &realSeam;
-    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
-                                                       LibreSCRS::Secure::String{"2222"}, ""};
+    ASSERT_TRUE(card.plugin().depositPin(*card.session, card.pin, secret(Scenarios::kPinValue)));
+    card.card->log.clear();
 
     auto d = h.deps();
-    ASSERT_EQ(runPinManage(d, changeReq()).outcome, CredentialOutcome::InvalidPin);
-    EXPECT_TRUE(rec->credentialWrites.empty());
+    const auto result = runPinManage(d, changeReqFor(card));
+
+    ASSERT_EQ(result.outcome, CredentialOutcome::InvalidPin);
+    EXPECT_EQ(result.retriesLeft, 2);
+    EXPECT_TRUE(card.plugin().holdsDeposit(*card.session, card.pin));
+    EXPECT_EQ(card.card->log.count(CardEntry::DepositPin), 0u);
+}
+
+// --- runPinManage under the rules of secure messaging ------------------------
+//
+// Once a channel is up, the card gets the change the holder asked for and
+// nothing else: no list is read again, and the change goes to the plugin that
+// decided the PIN when the PINs were listed.
+
+namespace {
+
+// The card asks for a channel before a read, and none is ever raised.
+Scenarios::CardScenario channelAnnouncedNeverRaised()
+{
+    Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
+    s.plugin(0).script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
+    return s;
+}
+
+const std::vector<Scenarios::NamedScenario> kSecureMessagingModes{
+    {"secureMessagingAlreadyEstablished", &Scenarios::secureMessagingAlreadyEstablished},
+    {"firstReadRaisesLiveChannelAnnounced", &Scenarios::firstReadRaisesLiveChannelAnnounced},
+    {"firstReadRaisesLiveChannelUnannounced", &Scenarios::firstReadRaisesLiveChannelUnannounced},
+    {"firstReadRaisesFailedChannelAnnounced", &Scenarios::firstReadRaisesFailedChannelAnnounced},
+    {"firstReadRaisesFailedChannelUnannounced", &Scenarios::firstReadRaisesFailedChannelUnannounced},
+    {"channelAnnouncedNeverRaised", &channelAnnouncedNeverRaised},
+};
+
+// The snapshot the list flow makes of @p card: its read for the management
+// of PINs, its listing, and what that read decided for each record.
+CredentialSnapshot listedSnapshot(const Scenarios::CardScenario& card)
+{
+    const auto view =
+        resolveCardView(*card.session, card.candidates(), CardViewPurpose::PinManagement, LibreSCRS::CancelToken{});
+    const auto listing = LmCredentialManager{}.list(*view);
+    CredentialSnapshot snapshot;
+    snapshot.records = toCredentialRecords(listing.entries, listing.keys);
+    recordDecisions(snapshot.records, *view);
+    snapshot.version = 1;
+    return snapshot;
+}
+
+class PinChangeUnderSecureMessaging : public ::testing::TestWithParam<Scenarios::NamedScenario>
+{};
+
+} // namespace
+
+TEST_P(PinChangeUnderSecureMessaging, TheChangeIsTheOnlyCommandAndGoesToThePluginThatListedThePin)
+{
+    Scenarios::CardScenario card = GetParam().make();
+    Harness h;
+    h.snapshot = listedSnapshot(card);
+    ASSERT_FALSE(h.snapshot.records.empty());
+    h.candidates = card.candidates();
+    h.session = card.session;
+    h.prompter.pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), secret(Scenarios::kNewPinValue), ""};
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+    card.card->log.clear();
+
+    auto d = h.deps();
+    const auto result = runPinManage(d, changeReqFor(card));
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+    EXPECT_TRUE(h.cardViews.reads.empty()) << "no read of the card's lists";
+    for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}) {
+        EXPECT_EQ(card.card->log.count(entry), 0U) << describe(card.card->log.calls());
+    }
+    EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 1U);
+    for (const CardCall& call : card.card->log.calls("scripted-second")) {
+        // The one thing the second plugin is told: forget a deposit of the
+        // old PIN -- which reaches no card.
+        EXPECT_EQ(call.entry, CardEntry::DepositPin) << describe(card.card->log.calls("scripted-second"));
+        EXPECT_EQ(call.valueLengths, std::vector<std::size_t>{0});
+    }
+    EXPECT_TRUE(card.card->pin(card.pin).value == secret(Scenarios::kNewPinValue));
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryWay, PinChangeUnderSecureMessaging, ::testing::ValuesIn(kSecureMessagingModes),
+                         [](const ::testing::TestParamInfo<Scenarios::NamedScenario>& info) {
+                             return std::string{info.param.name};
+                         });
+
+// Under the rules of secure messaging a record whose PIN no plugin decided in
+// the listing is changed by none: Unsupported, before any prompt, and the
+// card gets nothing.
+TEST(RunPinManageChange, UnderSecureMessagingARecordNoPluginDecidedIsUnsupportedWithoutPrompting)
+{
+    Scenarios::CardScenario card = Scenarios::secureMessagingAlreadyEstablished();
+    Harness h;
+    h.snapshot = listedSnapshot(card);
+    for (auto& record : h.snapshot.records) {
+        record.pinPluginId.clear();
+    }
+    h.candidates = card.candidates();
+    h.session = card.session;
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+    card.card->log.clear();
+
+    auto d = h.deps();
+    const auto result = runPinManage(d, changeReqFor(card));
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+    EXPECT_TRUE(h.prompter.calls.empty());
+    EXPECT_TRUE(card.card->log.calls().empty()) << describe(card.card->log.calls());
+}
+
+// A channel that comes up after a plain listing puts the change under the
+// rules of secure messaging all the same: the session carries it, or a
+// plugin now says the card asks for one. No list is read, and the change
+// goes to the plugin the listing recorded.
+TEST(RunPinManageChange, SecureMessagingThatCameUpAfterThePlainListingReadsNoList)
+{
+    for (const bool standIn : {true, false}) {
+        Scenarios::CardScenario card = Scenarios::Detail::twoPluginCard();
+        Harness h;
+        h.snapshot = listedSnapshot(card);
+        ASSERT_FALSE(h.snapshot.records.empty());
+        ASSERT_FALSE(h.snapshot.records.front().listedUnderSecureMessaging) << "the listing ran in plain";
+        if (standIn) {
+            LibreSCRS::SmartCard::Testing::installStandInChannel(
+                *card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+        } else {
+            card.plugin(0).script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
+        }
+        h.candidates = card.candidates();
+        h.session = card.session;
+        h.prompter.pinChangeResult =
+            PinChangePromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), secret(Scenarios::kNewPinValue), ""};
+        LmCredentialManager realSeam;
+        h.seamOverride = &realSeam;
+        card.card->log.clear();
+
+        auto d = h.deps();
+        const auto result = runPinManage(d, changeReqFor(card));
+
+        EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << "standIn=" << standIn;
+        EXPECT_TRUE(h.cardViews.reads.empty()) << "standIn=" << standIn;
+        for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}) {
+            EXPECT_EQ(card.card->log.count(entry), 0U) << "standIn=" << standIn << describe(card.card->log.calls());
+        }
+        EXPECT_EQ(card.card->log.count(CardEntry::ChangePin), 1U) << "standIn=" << standIn;
+        EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 1U) << "standIn=" << standIn;
+    }
 }

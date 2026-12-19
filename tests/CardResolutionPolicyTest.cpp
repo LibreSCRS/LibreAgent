@@ -16,7 +16,7 @@
 #include <LibreSCRS/Agent/presence/CardResolutionPolicy.h>
 
 #include "presence/ContactlessAtr.h"
-#include "fakes/PinStubPlugin.h" // BasePinPlugin
+#include "fakes/ScriptedCardPlugin.h" // BareCardPlugin
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -91,7 +91,7 @@ public:
     {
         if (m_serves) {
             return {
-                std::make_shared<Operations::BasePinPlugin>("serving-stub", LibreSCRS::Plugin::CardCapabilities::PKI)};
+                std::make_shared<Operations::BareCardPlugin>("serving-stub", LibreSCRS::Plugin::CardCapabilities::PKI)};
         }
         return {};
     }

@@ -11,6 +11,8 @@
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialProvider.h>
 #include <LibreSCRS/CancelToken.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Plugin/PluginTypes.h> // PINResult
 #include <LibreSCRS/Secure/String.h>
@@ -25,6 +27,13 @@
 #include <vector>
 
 namespace LibreSCRS::Agent::Operations {
+
+// What the card's plugins say about its certificates, keys and PINs, resolved
+// in one place, and one key of it with the plugin every operation with that
+// key goes through. Internal to the agent (src/operations/CardView.h): a seam
+// hands them on, it does not look inside.
+class CardView;
+struct ResolvedKey;
 
 // 3. CardReader — drives the plugin read entry-point and converts the
 //    LM result into a CardReadSnapshot. Production: LmCardReader.
@@ -72,12 +81,40 @@ public:
                                                       LibreSCRS::CancelToken token) = 0;
 };
 
-// 3b. CertificateReader — reads the card's certificates and parses them
-//     agent-side into CertSnapshots (no DER on the wire). Production:
-//     LmCertificateReader wraps CardPlugin::readCertificates + ParsedCertificate.
-//     CardPlugin::readCertificates has no CancelToken, so the token is a
-//     pre-dispatch best-effort check only (checked before the read; the read
-//     itself is not cancellable mid-call).
+// 3a. CardViewSource — the one entry through which a flow reads the card for
+//     the sake of a key or a PIN. Production: LmCardViewSource. The test
+//     double resolves with the same function over scripted plugins, so a flow
+//     test and a resolution test judge the same code.
+class CardViewSource
+{
+public:
+    virtual ~CardViewSource() = default;
+    // For an operation with a key. candidates: EVERY plugin that serves the
+    // card, in priority order; which of them is asked what is decided by the
+    // resolution, nowhere else. credentials: the provider the flow answers a
+    // card's request for an access number with. Never null.
+    [[nodiscard]] virtual std::shared_ptr<const CardView>
+    read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
+         LibreSCRS::Auth::CredentialProvider credentials, LibreSCRS::CancelToken token) = 0;
+    // For a listing of certificates. The same read, but that a card served by
+    // one plugin is not asked for its PINs: nothing of the listing comes from
+    // them.
+    [[nodiscard]] virtual std::shared_ptr<const CardView>
+    readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                              const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
+                              LibreSCRS::CancelToken token) = 0;
+    // For a listing of PINs or a change of a PIN the holder named. The same
+    // read while the card runs without secure messaging; under it, the PINs
+    // are listed and no certificate is read, as such a listing always did.
+    [[nodiscard]] virtual std::shared_ptr<const CardView>
+    readForPinManagement(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                         const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
+                         LibreSCRS::CancelToken token) = 0;
+};
+
+// 3b. CertificateReader — parses the certificates of a card view agent-side
+//     into CertSnapshots (no DER on the wire). Production: LmCertificateReader
+//     over ParsedCertificate. It reads no card: the view was read already.
 struct CertReadOutcome
 {
     using Status = SeamStatus;
@@ -98,10 +135,11 @@ class CertificateReader
 {
 public:
     virtual ~CertificateReader() = default;
-    // candidates: the capability-filtered, priority-ordered PKI plugin list. The
-    // reader routes across them with lazy fallback on the SAME passed session.
-    [[nodiscard]] virtual CertReadOutcome read(LibreSCRS::SmartCard::CardSession& session,
-                                               const CandidateList& candidates, LibreSCRS::CancelToken token) = 0;
+    // The certificates @p view lists, each with the facts of the key it is
+    // offered with. UnsupportedCard when no plugin of the card reads keys.
+    // Sends nothing to the card: the view was read already, and the caller
+    // asks its token after the read.
+    [[nodiscard]] virtual CertReadOutcome read(const CardView& view) = 0;
 };
 
 // 3b'. TrustVerifier — computes the chain/trust verdict for one certificate,
@@ -234,11 +272,11 @@ class Signer
 {
 public:
     virtual ~Signer() = default;
-    // candidates: the capability-filtered (PKI+PinManagement), priority-ordered
-    // plugin list. The signer picks the candidate that OWNS params.certId and
-    // signs through it, all on the SAME passed session.
+    // key: the key the flow resolved for params.certId from its last read of
+    // the card. The signer signs with that key through the plugin it names,
+    // on the SAME passed session; it chooses nothing and reads no list.
     [[nodiscard]] virtual SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
-                                           const SignParams& params, const CandidateList& candidates,
+                                           const SignParams& params, const ResolvedKey& key,
                                            LibreSCRS::Auth::CredentialProvider credentials,
                                            LibreSCRS::CancelToken token) = 0;
 };
@@ -249,49 +287,49 @@ public:
 //     point; signatures mirror the LM virtuals (secrets are cleansing
 //     Secure::Strings — pinned by the LM's own static_asserts — never
 //     std::string copies). The session comes from the flow's
-//     CardSessionHolder exactly like the cert seam; candidates are the
-//     capability-filtered, priority-ordered plugin list for this card, routed
-//     on the SAME passed session — never a new one. A card whose plugins
-//     advertise no credential management answers with the Unsupported
-//     outcome: a VALID result, not an entry error. Production:
+//     CardSessionHolder exactly like the cert seam. A change is asked of ONE
+//     plugin: `candidates` of a mutating entry holds the plugin the flow's
+//     card view names for that PIN or key and no other, on the SAME passed
+//     session — never a new one. A plugin that does not implement the entry
+//     answers Unsupported: a VALID result, not an entry error. Production:
 //     LmCredentialManager; Fake* for tests.
 
-// Result of CredentialManager::list: the entries of the first candidate that
-// reported a non-empty getPINList, plus that candidate's plugin identity
-// (CardPlugin::pluginId). `pluginId` is empty iff no candidate produced
-// entries. The list flow binds the produced snapshot to this identity so a
-// later mutation is routed to the SAME plugin first — the listing plugin owns
-// the label namespace the mutation addresses, so another candidate must not
-// intercept a mutation for a card it listed nothing for.
+// Result of CredentialManager::list: the PINs a card view lists and the keys
+// it lists, each as the plugin that decides for it publishes it. Both empty
+// when the card lists no PIN.
 struct CredentialListing
 {
     std::vector<LibreSCRS::Plugin::PinStatusEntry> entries;
-    std::string pluginId;
+    // What the entries' `protects` name: the record of each key, for the
+    // state of the key a PIN protects.
+    std::vector<LibreSCRS::Plugin::KeyData> keys;
 };
 
 class CredentialManager
 {
 public:
     virtual ~CredentialManager() = default;
-    // -> CardPlugin::getPINList: per-PIN status for all PINs the card exposes,
-    //    bound to the identity of the candidate that produced them.
-    [[nodiscard]] virtual CredentialListing list(LibreSCRS::SmartCard::CardSession& session,
-                                                 const CandidateList& candidates) = 0;
-    // -> CardPlugin::changePIN: change the PIN selected by pinLabel (labels
-    //    come from list(); they are not secret material).
-    [[nodiscard]] virtual LibreSCRS::Plugin::PINResult
-    changePIN(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates, std::string_view pinLabel,
-              const LibreSCRS::Secure::String& oldPin, const LibreSCRS::Secure::String& newPin) = 0;
-    // -> CardPlugin::activateTransportPin: set the holder's PIN from the
-    //    issuance transport value.
+    // Per-PIN status for all PINs @p view lists. Reads no card.
+    [[nodiscard]] virtual CredentialListing list(const CardView& view) = 0;
+    // -> CardPlugin::changePIN: change the PIN @p pin names — the PinId a
+    //    listed entry carries (PinStatusEntry::id), handed back unchanged.
+    [[nodiscard]] virtual LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession& session,
+                                                                 const CandidateList& candidates,
+                                                                 const LibreSCRS::Plugin::PinId& pin,
+                                                                 const LibreSCRS::Secure::String& oldPin,
+                                                                 const LibreSCRS::Secure::String& newPin) = 0;
+    // -> CardPlugin::activateTransportPin: set the holder's PIN @p pin from
+    //    the issuance transport value.
     [[nodiscard]] virtual LibreSCRS::Plugin::PINResult
     activateTransportPin(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
-                         std::string_view pinLabel, const LibreSCRS::Secure::String& transportValue,
+                         const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Secure::String& transportValue,
                          const LibreSCRS::Secure::String& newPin) = 0;
-    // -> CardPlugin::activateSigningKey: VERIFY the operational SIGN PIN and
-    //    perform the key ACTIVATE within one locked session.
+    // -> CardPlugin::activateSigningKey: VERIFY the operational SIGN PIN of
+    //    the key @p key (a KeyData::id from list()) and perform the key
+    //    ACTIVATE within one locked session.
     [[nodiscard]] virtual LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
                                                                           const CandidateList& candidates,
+                                                                          const LibreSCRS::Plugin::KeyId& key,
                                                                           const LibreSCRS::Secure::String& signPin) = 0;
 };
 

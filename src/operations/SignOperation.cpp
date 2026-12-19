@@ -32,6 +32,7 @@ void SignOperation::doWork()
 
     SignFlow flow(SignFlowDeps{
         .holder = *m_deps.holder,
+        .cardViews = m_deps.cardViews,
         .signer = m_deps.signer,
         .prompter = m_deps.prompter,
         .serializer = m_deps.serializer,

@@ -7,7 +7,8 @@
 #include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
-#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // signingCandidates
+#include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
+#include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 #include <LibreSCRS/Agent/operations/OperationBase.h> // OperationPhase enum
 #include "operations/SerializingPrompter.h"
@@ -67,7 +68,9 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // Capability gate, BEFORE any session or prompt: a card that cannot activate
         // its signing key answers Unsupported without ever raising a PIN dialog
         // (prompt-before-capability is forbidden).
-        if (!deps.record.keyActivatable) {
+        // The key is named by the record: a record that says "activatable"
+        // and names no key has nothing to activate, and none is picked for it.
+        if (!deps.record.keyActivatable || !deps.record.activationKey) {
             return nonSeamResult(CredentialOutcome::Unsupported);
         }
 
@@ -90,12 +93,6 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
             return nonSeamResult(FlowPrelude::openFailureOutcome(opened.code));
         }
         auto session = std::move(opened.session);
-        // Activation drives the signing key, so route across the signing-capable
-        // subset (PKI + PinManagement); the seam applies lazy fallback across it.
-        // The snapshot's listing plugin goes FIRST: the addressed record belongs
-        // to that plugin's listing, so another candidate must not intercept the
-        // activation.
-        auto signCands = prioritizeCandidate(signingCandidates(opened.candidates), deps.listPluginId);
 
         // Set true by the provider iff a channel prompt (CAN) fails because the
         // prompter UI broke / was absent; wired for parity with the read flows. On
@@ -106,13 +103,39 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // publish (see IdentityReadFlow's identical field for the full
         // rationale).
         auto attempts = std::make_shared<AttemptContext>(deps.refusalGenerationAtPublish);
-        const auto providerGuard = FlowPrelude::installScopedReadProvider(
-            session, FlowPrelude::makeReadCredentialProvider(deps.cache, deps.prompter, deps.serializer, deps.phaseSink,
-                                                             deps.cardKey, deps.requester, deps.artifact, deps.token,
-                                                             attempts, prompterFailed));
+        const LibreSCRS::Auth::CredentialProvider provider = FlowPrelude::makeReadCredentialProvider(
+            deps.cache, deps.prompter, deps.serializer, deps.phaseSink, deps.cardKey, deps.requester, deps.artifact,
+            deps.token, attempts, prompterFailed);
+        const auto providerGuard = FlowPrelude::installScopedReadProvider(session, provider);
 
         if (deps.token.isCancelled()) {
             return nonSeamResult(CredentialOutcome::UserCancelled);
+        }
+
+        // The activation goes through the ONE plugin that decides for the key,
+        // before the PIN is asked for. Under the rules of secure messaging no
+        // list is read again -- the card gets the activation and nothing else
+        // -- and that plugin is the one that decided the key in the listing.
+        // Otherwise it is the one that decides on the card in the reader now;
+        // a key the card no longer offers -- not listed, read apart by two
+        // plugins, or with no plugin able to run it -- is activated by none.
+        CandidateList decidingPlugin;
+        if (deps.record.listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates)) {
+            auto plugin = candidateNamed(opened.candidates, deps.record.keyPluginId);
+            if (!plugin) {
+                return nonSeamResult(CredentialOutcome::Unsupported);
+            }
+            decidingPlugin.push_back(std::move(plugin));
+        } else {
+            const auto view = deps.cardViews.read(session, opened.candidates, provider, deps.token);
+            if (deps.token.isCancelled()) {
+                return nonSeamResult(CredentialOutcome::UserCancelled);
+            }
+            const auto decided = view->resolveByKey(*deps.record.activationKey);
+            if (!decided) {
+                return nonSeamResult(CredentialOutcome::Unsupported);
+            }
+            decidingPlugin.push_back(decided->plugin);
         }
 
         // Prompt the operational SIGN PIN once, through the single agent-wide prompt
@@ -149,7 +172,8 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // SIGN PIN collected: arm the watchdog and verify+activate on the card.
         deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
         reachedCard = true; // ground truth: the card is now being contacted
-        const auto pin = deps.credentials.activateSigningKey(*session, signCands, *prompt.secret);
+        const auto pin =
+            deps.credentials.activateSigningKey(*session, decidingPlugin, *deps.record.activationKey, *prompt.secret);
         return mapSeamResult(pin);
     }();
 

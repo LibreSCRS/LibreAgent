@@ -24,6 +24,9 @@
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/SignBatchOperation.h>
 
+#include "fakes/FakeCardViewSource.h"
+#include "fakes/SigningCardFixture.h"
+
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
 #include <LibreSCRS/Auth/ErrorKeys.h>
@@ -50,13 +53,22 @@ using namespace LibreSCRS::Agent::Operations;
 
 namespace {
 
+// Stateless beyond its record of reads; shared by every operation here.
+FakeCardViewSource& cardViews()
+{
+    static FakeCardViewSource source;
+    return source;
+}
+
 std::unique_ptr<CardSessionHolder> makeHolder()
 {
     auto factory = [](const std::string& r)
         -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
         return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
     };
-    auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) { return CandidateList{}; };
+    auto resolver = [](std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) {
+        return SigningCard::candidates();
+    };
     return std::make_unique<CardSessionHolder>("FakeReader", std::move(factory), std::move(resolver));
 }
 
@@ -115,7 +127,7 @@ public:
     std::map<int, SignOutcome::Status> scriptedStatus;
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
-                     const CandidateList&, LibreSCRS::Auth::CredentialProvider credentials,
+                     const ResolvedKey&, LibreSCRS::Auth::CredentialProvider credentials,
                      LibreSCRS::CancelToken) override
     {
         ++calls;
@@ -191,7 +203,7 @@ std::vector<BatchDocumentInput> threeDocuments()
 SignParams baseParams()
 {
     SignParams p;
-    p.certId = "abc123";
+    p.certId = SigningCard::certId();
     p.format = "pades";
     p.level = "b-b";
     p.packaging = "enveloped";
@@ -214,6 +226,7 @@ FakeOperationChannel* runBatch(CardSessionHolder& holder, FakeSigner& signer, Fa
         std::move(channel),
         SignBatchOperation::Deps{
             .holder = &holder,
+            .cardViews = cardViews(),
             .signer = signer,
             .prompter = prompter,
             .serializer = serializer,
@@ -438,6 +451,7 @@ TEST(SignBatchOperation, MemfdSealFailureFinishesErrorClosed)
     SignBatchOperation op(std::move(channel),
                           SignBatchOperation::Deps{
                               .holder = holder.get(),
+                              .cardViews = cardViews(),
                               .signer = signer,
                               .prompter = prompter,
                               .serializer = serializer,

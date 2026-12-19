@@ -4,6 +4,7 @@
 #include <LibreSCRS/Agent/SecureZero.h>
 #include "cache/FullScrubCaches.h"
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
+#include <LibreSCRS/Agent/operations/LmSeams.h> // LmCardViewSource
 #include "operations/CertDerExport.h"
 #include "operations/LmRawCrypto.h"
 #include "operations/RawCryptoFlow.h"
@@ -48,6 +49,8 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
                                         PublishedRefusalGeneration refusalGenerationAtPublish)
 {
     NullPhaseSink phaseSink;
+    // Stateless: the one resolution of the card, as every other flow reads it.
+    Operations::LmCardViewSource cardViews;
 
     // The token is the aggregate's shutdown-cancel token: on the normal path it
     // is never cancelled, but at teardown it trips so this flow returns Cancelled
@@ -56,6 +59,7 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
     // aggregate is gone.
     Operations::RawCryptoFlowDeps deps{
         .holder = holder,
+        .cardViews = cardViews,
         .prompter = prompter,
         .serializer = serializer,
         .cache = cache,
@@ -69,10 +73,12 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
         .decryptOp = {},
         .deriveOp = {},
         .token = std::move(token),
+        .anyPinVerified = pinState.anyVerified,
         .isPinVerified = pinState.isVerified,
         .markPinVerified = pinState.markVerified,
         .clearPinVerified = pinState.clearVerified,
         .allowPrompt = pinState.allowPrompt,
+        .promptBudgetLeft = pinState.promptBudgetLeft,
         .refusalGenerationAtPublish = refusalGenerationAtPublish,
     };
     // The preflight and the three card operations, each in its own slot.

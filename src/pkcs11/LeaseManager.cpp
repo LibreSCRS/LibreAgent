@@ -20,10 +20,10 @@ void LeaseManager::grant(const LeaseKey& key, std::chrono::steady_clock::time_po
     std::lock_guard lock(m_mutex);
     auto it = m_leases.find(key);
     if (it == m_leases.end()) {
-        m_leases.emplace(key, Entry{.lastUse = now, .origin = now});
+        m_leases.emplace(key, Entry{.lastUse = now, .origin = now, .pinVerified = {}});
     } else {
         it->second.lastUse = now;       // re-login refreshes idle; origin (lifetime) unchanged
-        it->second.pinVerified = false; // a fresh Login is fresh consent: re-verify the PIN next op
+        it->second.pinVerified.clear(); // a fresh Login is fresh consent: re-verify every PIN next op
     }
 }
 
@@ -55,28 +55,35 @@ bool LeaseManager::touch(const LeaseKey& key, std::chrono::steady_clock::time_po
     return true;
 }
 
-bool LeaseManager::isPinVerified(const LeaseKey& key)
+bool LeaseManager::isPinVerified(const LeaseKey& key, const std::string& pinId)
 {
     std::lock_guard lock(m_mutex);
     auto it = m_leases.find(key);
-    return it != m_leases.end() && it->second.pinVerified;
+    return it != m_leases.end() && it->second.pinVerified.contains(pinId);
 }
 
-void LeaseManager::markPinVerified(const LeaseKey& key)
+void LeaseManager::markPinVerified(const LeaseKey& key, const std::string& pinId)
 {
     std::lock_guard lock(m_mutex);
     auto it = m_leases.find(key);
     if (it != m_leases.end()) {
-        it->second.pinVerified = true;
+        it->second.pinVerified.insert(pinId);
     }
 }
 
-void LeaseManager::clearPinVerified(const LeaseKey& key)
+bool LeaseManager::anyPinVerified(const LeaseKey& key)
+{
+    std::lock_guard lock(m_mutex);
+    auto it = m_leases.find(key);
+    return it != m_leases.end() && !it->second.pinVerified.empty();
+}
+
+void LeaseManager::clearPinVerified(const LeaseKey& key, const std::string& pinId)
 {
     std::lock_guard lock(m_mutex);
     auto it = m_leases.find(key);
     if (it != m_leases.end()) {
-        it->second.pinVerified = false;
+        it->second.pinVerified.erase(pinId);
     }
 }
 

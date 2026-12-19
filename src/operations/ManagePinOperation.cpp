@@ -31,6 +31,7 @@ void ManagePinOperation::doWork()
 
     PinManageFlowDeps deps{
         .holder = *m_deps.holder,
+        .cardViews = m_deps.cardViews,
         .credentialManager = m_deps.credentials,
         .prompter = m_deps.prompter,
         .serializer = m_deps.serializer,

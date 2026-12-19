@@ -429,7 +429,7 @@ TEST(RawCryptoCaptureGuard, BrokerPinStateCoOwnsTheLeaseShare)
     // zombie would deref after the broker is freed). Exact capture-list equality:
     // it pins the co-owned share AND makes the pre-fix `this` capture impossible.
     const std::vector<std::string> leaseShare{"lease = m_deps.lease", "key"};
-    for (const char* anchor : {".isVerified =", ".markVerified =", ".clearVerified ="}) {
+    for (const char* anchor : {".anyVerified =", ".isVerified =", ".markVerified =", ".clearVerified ="}) {
         const auto captures = capturesAfter(code, anchor);
         ASSERT_TRUE(captures.has_value()) << anchor << " callback not found exactly once in the broker";
         EXPECT_EQ(*captures, leaseShare) << anchor
@@ -446,10 +446,12 @@ TEST(RawCryptoCaptureGuard, BrokerPromptGateCoOwnsTheLimiterShare)
     // The prompt gate runs on the worker before every PIN prompt, and an
     // abandoned worker may run it after the broker is gone: it co-owns the
     // limiter and holds the caller by value, never the broker `this`.
-    const auto captures = capturesAfter(code, ".allowPrompt =");
-    ASSERT_TRUE(captures.has_value()) << ".allowPrompt callback not found exactly once in the broker";
-    EXPECT_EQ(*captures, (std::vector<std::string>{"limiter = m_rateLimiter", "caller = caller.busName"}))
-        << "got " << fmtCaptures(*captures);
+    for (const char* anchor : {".allowPrompt =", ".promptBudgetLeft ="}) {
+        const auto captures = capturesAfter(code, anchor);
+        ASSERT_TRUE(captures.has_value()) << anchor << " callback not found exactly once in the broker";
+        EXPECT_EQ(*captures, (std::vector<std::string>{"limiter = m_rateLimiter", "caller = caller.busName"}))
+            << anchor << " got " << fmtCaptures(*captures);
+    }
 }
 
 TEST(RawCryptoCaptureGuard, AgentCoreHandsThePromptGateToTheFlow)
@@ -462,6 +464,8 @@ TEST(RawCryptoCaptureGuard, AgentCoreHandsThePromptGateToTheFlow)
     // (RateLimited), while the broker and flow suites both stay green.
     EXPECT_EQ(countOf(code, ".allowPrompt = pinState.allowPrompt"), 1u)
         << "runRawCrypto must hand the broker's prompt gate to RawCryptoFlow";
+    EXPECT_EQ(countOf(code, ".promptBudgetLeft = pinState.promptBudgetLeft"), 1u)
+        << "runRawCrypto must hand the broker's budget query to RawCryptoFlow";
 }
 
 TEST(RawCryptoCaptureGuard, LoginContinuationCoOwnsTheLeaseShareNotTheBroker)
