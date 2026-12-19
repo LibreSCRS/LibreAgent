@@ -459,6 +459,62 @@ TEST(ModuleAbi, SignInitRejectsRsaPssOnASlotThatDoesNotOfferIt)
     EXPECT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_MECHANISM_INVALID);
 }
 
+// A key the card reports as not yet usable, which the agent cannot activate,
+// is a key the module does not sign with: C_SignInit refuses it from the
+// model, before any PIN and without a word to the agent. The pair stays where
+// it was, under its own CKA_ID; the card's other key still signs.
+TEST(ModuleAbi, SignInitOnInactiveKeyIsFunctionNotPermittedWithoutAgentCall)
+{
+    constexpr const char* kInactiveCert = "cert-inactive";
+    const std::vector<std::uint8_t> inactiveKeyId{0x1A, 0x2B};
+    SocketFixture agent(true, "None", [&](FakeSocketAgent& f) {
+        f.addCert(kCard0, kInactiveCert);
+        f.setKeyFacts(kInactiveCert, inactiveKeyId, LibreSCRS::Agent::KeyType::Rsa, 2048, /*canDerive=*/false);
+        f.setKeyActivation(kInactiveCert, /*activationPending=*/true, /*activatable=*/false);
+    });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SLOT_ID slot = firstPresentSlot(m.fn);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+
+    CK_OBJECT_CLASS priv = CKO_PRIVATE_KEY;
+    auto id = inactiveKeyId;
+    const auto inactive = findAll(m.fn, session, {{CKA_CLASS, &priv, sizeof(priv)}, {CKA_ID, id.data(), id.size()}});
+    ASSERT_EQ(inactive.size(), 1u) << "the inactive key is still a key object under its CKA_ID";
+    CK_BBOOL canSign = CK_TRUE;
+    CK_ATTRIBUTE signAttr{CKA_SIGN, &canSign, sizeof(canSign)};
+    ASSERT_EQ(m.fn->C_GetAttributeValue(session, inactive[0], &signAttr, 1), CKR_OK);
+    EXPECT_EQ(canSign, CK_FALSE);
+    ASSERT_EQ(m.fn->C_Login(session, CKU_USER, nullptr, 0), CKR_OK);
+
+    const std::vector<Call> every{Call::Hello,       Call::GetState,  Call::ReadCertificates, Call::GetCertDer,
+                                  Call::PkPublicKey, Call::PkLogin,   Call::PkLogout,         Call::PkLoginState,
+                                  Call::PkSignRaw,   Call::PkDecrypt, Call::PkDerive};
+    std::vector<int> before;
+    for (const Call c : every)
+        before.push_back(agent.fake->callCount(c));
+
+    CK_MECHANISM mech{CKM_RSA_PKCS, nullptr, 0};
+    EXPECT_EQ(m.fn->C_SignInit(session, &mech, inactive[0]), CKR_KEY_FUNCTION_NOT_PERMITTED);
+    std::vector<CK_BYTE> data(32, 0x11);
+    CK_BYTE sig[512];
+    CK_ULONG sigLen = sizeof(sig);
+    EXPECT_EQ(m.fn->C_Sign(session, data.data(), data.size(), sig, &sigLen), CKR_OPERATION_NOT_INITIALIZED);
+    for (std::size_t i = 0; i < every.size(); ++i)
+        EXPECT_EQ(agent.fake->callCount(every[i]), before[i]) << "call " << static_cast<int>(every[i]);
+
+    // The control: the card's usable key signs on the same token.
+    std::vector<std::uint8_t> activeId(kCertId, kCertId + std::char_traits<char>::length(kCertId));
+    const auto active =
+        findAll(m.fn, session, {{CKA_CLASS, &priv, sizeof(priv)}, {CKA_ID, activeId.data(), activeId.size()}});
+    ASSERT_EQ(active.size(), 1u);
+    ASSERT_EQ(m.fn->C_SignInit(session, &mech, active[0]), CKR_OK);
+    sigLen = sizeof(sig);
+    ASSERT_EQ(m.fn->C_Sign(session, data.data(), data.size(), sig, &sigLen), CKR_OK);
+    EXPECT_EQ(agent.fake->lastKey(Call::PkSignRaw), FakeSocketAgent::keyIdentityOf(kCertId));
+}
+
 TEST(ModuleAbi, SignSizeQueryReturnsModulusBytes)
 {
     SocketFixture agent;

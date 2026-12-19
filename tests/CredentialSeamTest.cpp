@@ -149,8 +149,8 @@ TEST(CredentialSeamRouting, ListCarriesTheKeysTheCardViewLists)
     auto listing = listOf(*s.session, s.candidates());
     ASSERT_EQ(listing.entries.size(), 2u) << "the PINs of the plugin that lists any";
     ASSERT_EQ(listing.keys.size(), 1u);
-    EXPECT_EQ(listing.keys[0].id, s.key);
-    EXPECT_EQ(listing.keys[0].pin, std::optional{s.pin});
+    EXPECT_EQ(listing.keys[0].record.id, s.key);
+    EXPECT_EQ(listing.keys[0].record.pin, std::optional{s.pin});
 }
 
 // A key the card view describes and does not offer is listed with no
@@ -162,8 +162,11 @@ TEST(CredentialSeamRouting, ListOffersNoActivationOfAKeyTheViewDoesNotOffer)
 
     auto listing = listOf(*s.session, s.candidates());
     ASSERT_EQ(listing.keys.size(), 1u);
-    EXPECT_EQ(listing.keys[0].id, s.key);
-    EXPECT_FALSE(listing.keys[0].activatable);
+    EXPECT_EQ(listing.keys[0].record.id, s.key);
+    EXPECT_FALSE(listing.keys[0].offered);
+    const auto keys = LibreSCRS::Agent::toCredentialKeys(listing.keys);
+    ASSERT_EQ(keys.size(), 1u);
+    EXPECT_FALSE(keys[0].activatable);
 }
 
 TEST(CredentialSeamRouting, ListReachesGetPinListThroughTheLmBaseDefault)
@@ -206,8 +209,12 @@ TEST(CredentialSeamRouting, UnderSecureMessagingTheKeyIsActivatableAsItsDeciding
 
         auto listing = listOf(*s.session, s.candidates());
         ASSERT_EQ(listing.keys.size(), 1u);
-        EXPECT_EQ(listing.keys[0].id, s.key);
-        EXPECT_EQ(listing.keys[0].activatable, activatable);
+        EXPECT_EQ(listing.keys[0].record.id, s.key);
+        EXPECT_TRUE(listing.keys[0].offered) << "the plugin that decides for the key offers it";
+        EXPECT_FALSE(listing.keys[0].pluginId.empty());
+        const auto keys = LibreSCRS::Agent::toCredentialKeys(listing.keys);
+        ASSERT_EQ(keys.size(), 1u);
+        EXPECT_EQ(keys[0].activatable, activatable);
         EXPECT_EQ(s.card->log.count(CardEntry::ReadCertificates), 0u) << "a listing of PINs reads no certificate";
         EXPECT_TRUE(s.card->log.calls("scripted-second").empty());
     }

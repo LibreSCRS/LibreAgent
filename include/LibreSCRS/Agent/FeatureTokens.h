@@ -49,9 +49,17 @@ namespace LibreSCRS::Agent {
 /// one without it drops the connection on the unknown request. The D-Bus
 /// module calls `LoginState` without checking: an older agent answers
 /// `UnknownMethod`, which the module reads as no answer.
-inline constexpr std::array<std::string_view, 9> kAgentFeatures{
+///
+/// `"key-identity"` (@since 5.0): keys addressed by their identity, the SHA-256
+/// of the key's canonical SubjectPublicKeyInfo -- every certificate's
+/// `pairing` and, when it names a key, its `keyIdentity`; the `keys` part of
+/// the certificate listing; the raw operations and key activation by key
+/// identity; a PIN's `pinId` derived from the PIN's own identity on the card.
+/// A client that does not see it knows, before its first call, that the
+/// agent was not built from the client's pinned release.
+inline constexpr std::array<std::string_view, 10> kAgentFeatures{
     "credentials",    "card-type",  "token-info", "tsa-url",     "visual-sign",
-    "layout-preview", "batch-sign", "ec-keys",    "login-state",
+    "layout-preview", "batch-sign", "ec-keys",    "login-state", "key-identity",
 };
 
 // kPlannedFeatures — reserved tokens with NO serving surface yet, so they are

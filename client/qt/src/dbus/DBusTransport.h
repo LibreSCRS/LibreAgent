@@ -73,7 +73,8 @@ public Q_SLOTS:
     // never exports the Identity1 interface at all, so this signal simply
     // cannot arrive for them.
     void onIdentityGroup(QString groupKey, LibreSCRS::AgentClient::IdentityFieldGroupWire fields);
-    void onCertificatesResult(LibreSCRS::AgentClient::CertListWire certificates);
+    void onCertificatesResult(LibreSCRS::AgentClient::CertListWire certificates,
+                              LibreSCRS::AgentClient::KeyRecordsWire keys);
     void onPhotoResult(LibreSCRS::AgentClient::PhotoMapWire photos);
     void onCredentialsResult(QVariantMap result, LibreSCRS::AgentClient::CredentialRecordsWire records);
 };

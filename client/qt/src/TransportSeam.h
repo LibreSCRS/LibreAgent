@@ -141,6 +141,7 @@ struct OperationRequest
     QString pinId;                        ///< ManagePin only.
     QString verb;                         ///< ManagePin only — the wire verb token.
     QVariantMap options;                  ///< Sign/SignBatch/ManagePin — wire-keyed option map.
+    QByteArray keyIdentity;               ///< ActivateSigningKey only — the key to activate, 32 bytes.
 };
 
 /// Outcome of a method-entry call: the minted operation's id, or the entry
@@ -172,6 +173,7 @@ struct OperationPayload
     OperationKind kind = OperationKind::Identity;
     QList<FieldGroup> identity;
     QList<CertificateInfo> certificates;
+    QList<KeyInfo> keys; ///< Certificates only: the key records beside the certificates.
     std::vector<PhotoItem> photos;
     FdHandle signedArtifact;
     QVariantMap signMeta;

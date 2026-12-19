@@ -39,6 +39,12 @@ constexpr std::uint32_t kKeyEncipherment = 1U << 2;
 /// calls; the shipped VALUES are pinned separately, below.
 constexpr P::SocketTimeouts kFastBudgets{/*publicDataSecs=*/2, /*interactiveSecs=*/8};
 
+/// The identity of the key the double's certificate @p certId offers.
+LibreSCRS::Agent::KeyIdentityBytes keyOf(const std::string& certId)
+{
+    return LibreSCRS::Agent::keyIdentityFrom(T::FakeSocketAgent::keyIdentityOf(certId)).value();
+}
+
 TEST(SocketAgentClient, PinsTheTwoShippedBudgets)
 {
     // Named, because a single budget is the failure this design exists to
@@ -401,10 +407,11 @@ TEST(SocketAgentClient, APeerCheckThatRefusesSendsNothingAndReportsDeviceRemoved
     EXPECT_GE(seenFd, 0);
     EXPECT_TRUE(client.snapshot().readers.empty());
     EXPECT_EQ(client.login("r1").status, P::Status::DeviceRemoved);
-    EXPECT_EQ(
-        client.signRaw("r1", "certid-1", LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, std::vector<std::uint8_t>{1, 2, 3})
-            .status,
-        P::Status::DeviceRemoved);
+    EXPECT_EQ(client
+                  .signRaw("r1", keyOf("certid-1"), LibreSCRS::Agent::Mechanism::RsaPkcs1Sign,
+                           std::vector<std::uint8_t>{1, 2, 3})
+                  .status,
+              P::Status::DeviceRemoved);
     // Refused before the handshake: the peer never saw a request.
     EXPECT_EQ(fake.callCount(T::Call::Hello), 0);
     EXPECT_EQ(fake.callCount(T::Call::PkSignRaw), 0);
@@ -549,10 +556,11 @@ TEST(SocketAgentClient, ARawSignatureCarriesTheMechanismToken)
     fake.addCert("c1", "lk");
     fake.start();
     P::SocketAgentClient client{fake.path(), kFastBudgets};
+    static_cast<void>(client.snapshot()); // the listing names each certificate's key
     const std::vector<std::uint8_t> digest(48, 0xAB);
-    EXPECT_EQ(client.signRaw("r1", "lk", LibreSCRS::Agent::Mechanism::EcdsaSign, digest).status, P::Status::Ok);
+    EXPECT_EQ(client.signRaw("r1", keyOf("lk"), LibreSCRS::Agent::Mechanism::EcdsaSign, digest).status, P::Status::Ok);
     EXPECT_EQ(fake.lastSignMechanism(), "ecdsa");
-    EXPECT_EQ(client.signRaw("r1", "lk", LibreSCRS::Agent::Mechanism::Sha256RsaPkcs1Sign, digest).status,
+    EXPECT_EQ(client.signRaw("r1", keyOf("lk"), LibreSCRS::Agent::Mechanism::Sha256RsaPkcs1Sign, digest).status,
               P::Status::Ok);
     EXPECT_EQ(fake.lastSignMechanism(), "sha256-rsa-pkcs");
     using LibreSCRS::Agent::Mechanism;
@@ -560,15 +568,61 @@ TEST(SocketAgentClient, ARawSignatureCarriesTheMechanismToken)
          std::vector<std::pair<Mechanism, std::string>>{{Mechanism::RsaPssSha256Sign, "rsa-pss-sha256"},
                                                         {Mechanism::RsaPssSha384Sign, "rsa-pss-sha384"},
                                                         {Mechanism::RsaPssSha512Sign, "rsa-pss-sha512"}}) {
-        EXPECT_EQ(client.signRaw("r1", "lk", mechanism, digest).status, P::Status::Ok) << token;
+        EXPECT_EQ(client.signRaw("r1", keyOf("lk"), mechanism, digest).status, P::Status::Ok) << token;
         EXPECT_EQ(fake.lastSignMechanism(), token);
     }
     // A decryption mechanism shares its token with a signing one; it is still
     // not a signature, and nothing reaches the agent for it.
     const int signsBefore = fake.callCount(T::Call::PkSignRaw);
-    EXPECT_EQ(client.signRaw("r1", "lk", LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt, digest).status,
+    EXPECT_EQ(client.signRaw("r1", keyOf("lk"), LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt, digest).status,
               P::Status::NotSupported);
     EXPECT_EQ(fake.callCount(T::Call::PkSignRaw), signsBefore);
+}
+
+// The raw operations name a key by its identity. A key no certificate of the
+// last listing offers -- never listed, or listed before the card went -- is
+// KeyNotFound, answered by the client without asking the agent.
+TEST(SocketAgentClient, AKeyTheLastListingDoesNotOfferIsKeyNotFoundWithoutAnAgentCall)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using LibreSCRS::Agent::KeyType;
+    using LibreSCRS::Agent::Mechanism;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "listed");
+    fake.setKeyFacts("listed", {0x01}, KeyType::Ec, 256, /*canDerive=*/true);
+    fake.setEcPoint("listed", "P-256", std::vector<std::uint8_t>(32, 0x11), std::vector<std::uint8_t>(32, 0x22));
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    const std::vector<std::uint8_t> input(32, 0x01);
+
+    const auto asksNothing = [&](const std::string& certId, const char* when) {
+        const int publicKeys = fake.callCount(T::Call::PkPublicKey);
+        const int signs = fake.callCount(T::Call::PkSignRaw);
+        const int decrypts = fake.callCount(T::Call::PkDecrypt);
+        const int derives = fake.callCount(T::Call::PkDerive);
+        EXPECT_EQ(client.publicKey("r1", keyOf(certId), KeyType::Ec), std::unexpected(P::Status::KeyNotFound)) << when;
+        EXPECT_EQ(client.signRaw("r1", keyOf(certId), Mechanism::EcdsaSign, input).status, P::Status::KeyNotFound)
+            << when;
+        EXPECT_EQ(client.decrypt("r1", keyOf(certId), input).status, P::Status::KeyNotFound) << when;
+        EXPECT_EQ(client.derive("r1", keyOf(certId), std::vector<std::uint8_t>(65, 0x04)).status,
+                  P::Status::KeyNotFound)
+            << when;
+        EXPECT_EQ(fake.callCount(T::Call::PkPublicKey), publicKeys) << when;
+        EXPECT_EQ(fake.callCount(T::Call::PkSignRaw), signs) << when;
+        EXPECT_EQ(fake.callCount(T::Call::PkDecrypt), decrypts) << when;
+        EXPECT_EQ(fake.callCount(T::Call::PkDerive), derives) << when;
+    };
+
+    asksNothing("listed", "before any listing");
+    static_cast<void>(client.snapshot());
+    asksNothing("never-listed", "a key the listing does not offer");
+    ASSERT_TRUE(client.publicKey("r1", keyOf("listed"), KeyType::Ec).has_value())
+        << "the control: a listed key is served";
+
+    fake.removeCard();
+    static_cast<void>(client.snapshot());
+    asksNothing("listed", "after a listing without the card");
 }
 
 // The module serves only a NIST curve at that curve's width. A point of
@@ -598,16 +652,19 @@ TEST(SocketAgentClient, AnEcPointOffItsCurvesWidthIsNotServed)
     fake.setEcPoint("p521", "P-521", std::vector<std::uint8_t>(66, 0x11), std::vector<std::uint8_t>(66, 0x22));
     fake.start();
     P::SocketAgentClient client{fake.path(), kFastBudgets};
+    // The listing names each certificate's key; the requests below name it.
+    static_cast<void>(client.snapshot());
 
     for (const char* certId : {"no-point", "short", "uneven", "p192"}) {
-        const auto first = client.publicKey("r1", certId, KeyType::Ec);
+        const auto first = client.publicKey("r1", keyOf(certId), KeyType::Ec);
         EXPECT_EQ(first, std::unexpected(P::Status::DeviceRemoved)) << certId;
         const int asked = fake.callCount(T::Call::PkPublicKey);
-        EXPECT_EQ(client.publicKey("r1", certId, KeyType::Ec), std::unexpected(P::Status::DeviceRemoved)) << certId;
+        EXPECT_EQ(client.publicKey("r1", keyOf(certId), KeyType::Ec), std::unexpected(P::Status::DeviceRemoved))
+            << certId;
         EXPECT_EQ(fake.callCount(T::Call::PkPublicKey), asked + 1) << certId << ": a malformed answer was cached";
     }
     // The control: a well-formed point on the widest curve is served.
-    const auto ok = client.publicKey("r1", "p521", KeyType::Ec);
+    const auto ok = client.publicKey("r1", keyOf("p521"), KeyType::Ec);
     ASSERT_TRUE(ok.has_value());
     const auto* ec = std::get_if<LibreSCRS::Agent::Operations::EcPublicKey>(&*ok);
     ASSERT_NE(ec, nullptr);
@@ -628,10 +685,11 @@ TEST(SocketAgentClient, ACachedKeyAnswersOnlyForItsFamily)
     fake.addCert("c1", "rsa");
     fake.start();
     P::SocketAgentClient client{fake.path(), kFastBudgets};
-    ASSERT_TRUE(client.publicKey("r1", "rsa", KeyType::Rsa).has_value());
-    EXPECT_EQ(client.publicKey("r1", "rsa", KeyType::Ec), std::unexpected(P::Status::NotSupported));
-    EXPECT_EQ(client.publicKey("r1", "rsa", KeyType::Other), std::unexpected(P::Status::NotSupported));
-    const auto again = client.publicKey("r1", "rsa", KeyType::Rsa);
+    static_cast<void>(client.snapshot()); // the listing names each certificate's key
+    ASSERT_TRUE(client.publicKey("r1", keyOf("rsa"), KeyType::Rsa).has_value());
+    EXPECT_EQ(client.publicKey("r1", keyOf("rsa"), KeyType::Ec), std::unexpected(P::Status::NotSupported));
+    EXPECT_EQ(client.publicKey("r1", keyOf("rsa"), KeyType::Other), std::unexpected(P::Status::NotSupported));
+    const auto again = client.publicKey("r1", keyOf("rsa"), KeyType::Rsa);
     ASSERT_TRUE(again.has_value()) << "the cached key is still served";
     EXPECT_TRUE(std::holds_alternative<LibreSCRS::Agent::Operations::RsaPublicKey>(*again));
 }
@@ -654,6 +712,153 @@ TEST(SocketAgentClient, AnRsaKeyMarkedDerivingIsNotAnEntry)
     ASSERT_EQ(snap.readers.size(), 1u);
     ASSERT_EQ(snap.readers[0].certs.size(), 1u);
     EXPECT_EQ(snap.readers[0].certs[0].certId, "ec-derive");
+}
+
+// A raw signature names, on the wire, exactly the key the module asked for --
+// not the first key of the card, not one derived from the certificate id.
+TEST(SocketAgentClient, SignRawSendsKeyIdentity)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "first");
+    fake.addCert("c1", "second");
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    static_cast<void>(client.snapshot());
+    const std::vector<std::uint8_t> block(32, 0x01);
+    ASSERT_EQ(client.signRaw("r1", keyOf("second"), LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, block).status,
+              P::Status::Ok);
+    EXPECT_EQ(fake.lastKey(T::Call::PkSignRaw), T::FakeSocketAgent::keyIdentityOf("second"));
+    ASSERT_EQ(client.signRaw("r1", keyOf("first"), LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, block).status,
+              P::Status::Ok);
+    EXPECT_EQ(fake.lastKey(T::Call::PkSignRaw), T::FakeSocketAgent::keyIdentityOf("first"));
+}
+
+// A decryption and a key agreement name their key the same way.
+TEST(SocketAgentClient, DecryptAndDeriveSendKeyIdentity)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using LibreSCRS::Agent::KeyType;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "rsa", /*signingCapable=*/true, kKeyEncipherment);
+    fake.addCert("c1", "ec");
+    fake.setKeyFacts("ec", {0x02}, KeyType::Ec, 256, /*canDerive=*/true);
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    static_cast<void>(client.snapshot());
+    ASSERT_EQ(client.decrypt("r1", keyOf("rsa"), std::vector<std::uint8_t>(256, 0x01)).status, P::Status::Ok);
+    EXPECT_EQ(fake.lastKey(T::Call::PkDecrypt), T::FakeSocketAgent::keyIdentityOf("rsa"));
+    std::vector<std::uint8_t> point(65, 0x33);
+    point[0] = 0x04;
+    ASSERT_EQ(client.derive("r1", keyOf("ec"), point).status, P::Status::Ok);
+    EXPECT_EQ(fake.lastKey(T::Call::PkDerive), T::FakeSocketAgent::keyIdentityOf("ec"));
+}
+
+// A public key is asked for by the identity of its key, and kept by it: two
+// keys are two questions, the same key asked again is none.
+TEST(SocketAgentClient, PublicKeySendsKeyIdentity)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using LibreSCRS::Agent::KeyType;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "first");
+    fake.addCert("c1", "second");
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    static_cast<void>(client.snapshot());
+    ASSERT_TRUE(client.publicKey("r1", keyOf("second"), KeyType::Rsa).has_value());
+    EXPECT_EQ(fake.lastKey(T::Call::PkPublicKey), T::FakeSocketAgent::keyIdentityOf("second"));
+    ASSERT_TRUE(client.publicKey("r1", keyOf("first"), KeyType::Rsa).has_value());
+    EXPECT_EQ(fake.lastKey(T::Call::PkPublicKey), T::FakeSocketAgent::keyIdentityOf("first"));
+    EXPECT_EQ(fake.callCount(T::Call::PkPublicKey), 2);
+    ASSERT_TRUE(client.publicKey("r1", keyOf("second"), KeyType::Rsa).has_value());
+    EXPECT_EQ(fake.callCount(T::Call::PkPublicKey), 2) << "the key was cached by its identity";
+}
+
+// Each entry carries the identity of the key its certificate offers; a
+// certificate that offers none is not an entry, whatever it signs.
+TEST(SocketAgentClient, AnEntryCarriesTheKeyItsCertificateOffers)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "paired");
+    fake.addCert("c1", "unpaired");
+    fake.setOffersNoKey("unpaired");
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 1u);
+    EXPECT_EQ(snap.readers[0].certs[0].certId, "paired");
+    EXPECT_EQ(snap.readers[0].certs[0].keyIdentity, keyOf("paired"));
+}
+
+// A certificate that names a key the listing has no record of is not a pair:
+// the module gets no entry for it, and a call naming that key is refused here
+// without reaching the agent.
+TEST(SocketAgentClient, ACertificateWhoseKeyHasNoRecordIsNotAPair)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using LibreSCRS::Agent::Mechanism;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "paired");
+    fake.addCert("c1", "orphan");
+    fake.setKeyRecordMissing("orphan");
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 1u) << "only the certificate whose key is described is a pair";
+    EXPECT_EQ(snap.readers[0].certs[0].certId, "paired");
+
+    const int signs = fake.callCount(T::Call::PkSignRaw);
+    EXPECT_EQ(
+        client.signRaw("r1", keyOf("orphan"), Mechanism::RsaPkcs1Sign, std::vector<std::uint8_t>(32, 0x01)).status,
+        P::Status::KeyNotFound);
+    EXPECT_EQ(fake.callCount(T::Call::PkSignRaw), signs) << "nothing signs with a key the listing does not describe";
+    EXPECT_EQ(
+        client.signRaw("r1", keyOf("paired"), Mechanism::RsaPkcs1Sign, std::vector<std::uint8_t>(32, 0x01)).status,
+        P::Status::Ok)
+        << "the control: the described key signs";
+}
+
+// The key record decides what the module may sign with: a key the card reports
+// as pending that the agent cannot activate does not sign, and RSA-PSS is
+// offered on the key record's word, not on the certificate's.
+TEST(SocketAgentClient, TheKeyRecordDecidesSigningAndRsaPss)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "inactive");
+    fake.setKeyActivation("inactive", /*activationPending=*/true, /*activatable=*/false);
+    fake.addCert("c1", "activatable");
+    fake.setKeyActivation("activatable", /*activationPending=*/true, /*activatable=*/true);
+    fake.addCert("c1", "pss-by-key");
+    fake.setSignsRsaPss("pss-by-key");
+    fake.setCertInfoSignsRsaPss("pss-by-key", false);
+    fake.addCert("c1", "pss-by-cert");
+    fake.setCertInfoSignsRsaPss("pss-by-cert", true);
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    const auto entry = [&](const std::string& certId) -> const P::CertEntry& {
+        for (const auto& e : snap.readers[0].certs) {
+            if (e.certId == certId)
+                return e;
+        }
+        throw std::logic_error("no entry " + certId);
+    };
+    EXPECT_FALSE(entry("inactive").canSign);
+    EXPECT_TRUE(entry("activatable").canSign);
+    EXPECT_TRUE(entry("pss-by-key").canSignPss);
+    EXPECT_FALSE(entry("pss-by-cert").canSignPss);
 }
 
 } // namespace

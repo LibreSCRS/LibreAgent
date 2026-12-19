@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
-#include <LibreSCRS/Agent/Identity.h> // CallerToken, ObjectId
+#include <LibreSCRS/Agent/Identity.h>    // CallerToken, ObjectId
+#include <LibreSCRS/Agent/KeyIdentity.h> // KeyIdentityBytes
 #include <LibreSCRS/Agent/Reply.h>
 #include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h>
 #include <LibreSCRS/Agent/operations/RateLimiter.h>
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
-#include <LibreSCRS/Agent/value/CertSnapshot.h>
 #include <LibreSCRS/CancelToken.h>
 #include <chrono>
 #include <cstdint>
@@ -170,27 +170,28 @@ public:
     // capture only by value / shared_ptr — the dispatch frame is long gone by the
     // time the worker runs. Tests inject seams that complete @p done inline.
 
-    // CertDer / PublicKey seams: resolve certId -> DER / public key off the card
-    // on @p reader. CertDer: nullopt on miss (-> Error.KeyNotFound). PublicKey:
-    // KeyNotFound when the certificate is absent, NotSupported when its key is
-    // neither RSA nor EC on a NIST curve.
+    // CertDer seam: resolve certId -> DER off the card on @p reader; nullopt on
+    // miss (-> Error.KeyNotFound). PublicKey seam: the public key of the key
+    // @p key names, from a certificate the card offers it through; KeyNotFound
+    // when there is none, NotSupported when the key is neither RSA nor EC on a
+    // NIST curve.
     using CertDerSeam = std::function<void(const std::string& reader, const std::string& certId,
                                            std::function<void(std::optional<std::vector<std::uint8_t>>)> done)>;
-    using PublicKeySeam = std::function<void(const std::string& reader, const std::string& certId,
+    using PublicKeySeam = std::function<void(const std::string& reader, const KeyIdentityBytes& key,
                                              std::function<void(std::expected<PublicKey, CryptoOutcome>)> done)>;
 
     // Login seam: open + classify the card channel on @p reader; @p done carries
     // whether the channel was established (the lease is granted on Ok).
     using LoginSeam = std::function<void(const std::string& reader, std::function<void(LoginOutcome)> done)>;
 
-    // Sign / Decrypt seams: run the raw crypto op on @p reader for @p certId over
+    // Sign / Decrypt seams: run the raw crypto op on @p reader with the key @p key names over
     // @p bytes. @p mechanism + @p params carry the requested primitive (the core
     // runs exactly the mechanism it is handed; a new arm is additive with no
     // signature change). @p pinState carries the
     // lease-scoped verified flag (PIN never crosses this boundary). @p requester is
     // the caller's display label, threaded so the PIN-as-consent prompt names the
     // app asking. @p done carries the CryptoResult.
-    using CryptoSeam = std::function<void(const std::string& reader, const std::string& certId, Mechanism mechanism,
+    using CryptoSeam = std::function<void(const std::string& reader, const KeyIdentityBytes& key, Mechanism mechanism,
                                           const MechanismParams& params, std::span<const std::uint8_t> bytes,
                                           const std::string& requester, const LeasePinState& pinState,
                                           std::function<void(CryptoResult)> done)>;
@@ -198,9 +199,6 @@ public:
     // reader routing token -> the card's opaque ObjectId (the lease key's card
     // component). nullopt when no card is present.
     using ResolveCardKeySeam = std::function<std::optional<ObjectId>(const std::string& reader)>;
-
-    // The certificates the last completed read left for the card in this reader; nullopt when no read has.
-    using CachedCertificatesSeam = std::function<std::optional<std::vector<CertSnapshot>>(const std::string& reader)>;
 
     using NowSeam = std::function<std::chrono::steady_clock::time_point()>;
 
@@ -221,9 +219,6 @@ public:
         CryptoSeam decrypt;
         CryptoSeam derive; // ECDH, CKD_NULL: bytes are the peer's point
         ResolveCardKeySeam resolveCardKey;
-        // A bare lookup with no policy of its own: which certificates count,
-        // and what a missing entry means, is decided in pssCertificates().
-        CachedCertificatesSeam cachedCertificates;
         // Agent-wide shutdown-cancel token. The runCrypto completion wrapper
         // value-captures a copy so it can re-check cancellation immediately
         // before its AuthFailed lease revoke — the wrapper's only raw broker
@@ -249,20 +244,23 @@ public:
     // own, NOT in the lease-gated runCrypto body (consent is by private-key use).
     void certDer(const std::string& reader, const std::string& certId, const Caller& caller,
                  Reply<CryptoOutcome, std::vector<std::uint8_t>> reply);
-    void publicKey(const std::string& reader, const std::string& certId, const Caller& caller,
+    // The raw operations name their key by identity, as the client sent it: a
+    // @p key that is not 32 bytes is InvalidInput (InvalidRequest on the wire),
+    // answered before the card is resolved and before any seam runs.
+    void publicKey(const std::string& reader, std::span<const std::uint8_t> key, const Caller& caller,
                    Reply<CryptoOutcome, PublicKey> reply);
     void login(const std::string& reader, const Caller& caller, Reply<LoginOutcome, std::uint32_t> reply);
-    void signRaw(const std::string& reader, const std::string& certId, Mechanism mechanism,
+    void signRaw(const std::string& reader, std::span<const std::uint8_t> key, Mechanism mechanism,
                  const MechanismParams& params, std::span<const std::uint8_t> input, const Caller& caller,
                  Reply<CryptoOutcome, std::vector<std::uint8_t>> reply);
-    void decrypt(const std::string& reader, const std::string& certId, Mechanism mechanism,
+    void decrypt(const std::string& reader, std::span<const std::uint8_t> key, Mechanism mechanism,
                  const MechanismParams& params, std::span<const std::uint8_t> ciphertext, const Caller& caller,
                  Reply<CryptoOutcome, std::vector<std::uint8_t>> reply);
     // ECDH with the card's key (CKM_ECDH1_DERIVE, CKD_NULL): lease-gated and
     // audited like SignRaw. @p params must be MechParamsEcdh with kdf ==
     // kEcdhKdfNull and no shared data -- anything else is NotSupported, never
     // run as plain ECDH. The reply carries the raw secret Z.
-    void derive(const std::string& reader, const std::string& certId, const MechanismParams& params,
+    void derive(const std::string& reader, std::span<const std::uint8_t> key, const MechanismParams& params,
                 const Caller& caller, Reply<CryptoOutcome, std::vector<std::uint8_t>> reply);
 
     // Logout is synchronous: pure lease bookkeeping, no card I/O.
@@ -273,21 +271,6 @@ public:
     // PKCS#11 module asks this every second for its loader. Synchronous, no
     // card I/O; false for a reader with no card.
     [[nodiscard]] bool loginActive(const std::string& reader, const Caller& caller);
-
-    /// @brief The certIds of the card in @p reader whose key the agent signs
-    ///        `rsa-pss-sha256/384/512` with.
-    ///
-    /// Synchronous, like loginActive(): answered from what the last completed
-    /// read of the card left in the agent's cache, never by reading the card.
-    /// Public data -- no lease, no authorization, no PIN prompt; audited at info.
-    ///
-    /// @return The certIds, in the card's order; empty when the card was read
-    ///         and has no such key. CryptoOutcome::UnknownCard when the reader
-    ///         has no card; CryptoOutcome::CardError when no read of the card
-    ///         has completed yet -- the caller does not know and asks again,
-    ///         never taking it for "no such key".
-    [[nodiscard]] std::expected<std::vector<std::string>, CryptoOutcome> pssCertificates(const std::string& reader,
-                                                                                         const Caller& caller);
 
     // Lease invalidation hooks, called by the agent's card-removal /
     // client-disconnect observers. Thread-safe via LeaseManager's own mutex.
@@ -317,7 +300,7 @@ private:
     // ("SignRaw"|"Decrypt"|"Derive").
     void runCrypto(const char* opName, std::initializer_list<Mechanism> allowedMechanisms, const CryptoSeam& seam,
                    Mechanism mechanism, const MechanismParams& params, const std::string& reader,
-                   const std::string& certId, std::span<const std::uint8_t> bytes, const Caller& caller,
+                   std::span<const std::uint8_t> key, std::span<const std::uint8_t> bytes, const Caller& caller,
                    Reply<CryptoOutcome, std::vector<std::uint8_t>> reply);
 
     [[nodiscard]] std::chrono::steady_clock::time_point nowOr() const;

@@ -78,17 +78,18 @@ TEST(FakeAgentWireShape, IdentityShapesMatchAgentXml)
 }
 
 // Certificates1: the field tuple is (ssv) — one member SHORTER than Identity1's,
-// with no type string. The entry struct is (s b a{sa{s(ssv)}} u as as u b):
-// eight members, the display strings riding inside the field map rather than being
-// appended to the struct.
+// with no type string. The entry struct ends with the pairing token and the key
+// identity, the display strings riding inside the field map rather than being
+// appended to the struct; the key records beside the array are aa{sv}.
 TEST(FakeAgentWireShape, CertificateShapesMatchAgentXml)
 {
     Harness h{FakeAgent::Config{}};
     EXPECT_EQ(registeredSignature<CertFieldWire>(), QByteArray("(ssv)"));
     EXPECT_EQ(registeredSignature<CertFieldGroupWire>(), QByteArray("a{s(ssv)}"));
     EXPECT_EQ(registeredSignature<CertFieldGroupsWire>(), QByteArray("a{sa{s(ssv)}}"));
-    EXPECT_EQ(registeredSignature<CertInfoWire>(), QByteArray("(sba{sa{s(ssv)}}uasasubaysub)"));
-    EXPECT_EQ(registeredSignature<CertListWire>(), QByteArray("a(sba{sa{s(ssv)}}uasasubaysub)"));
+    EXPECT_EQ(registeredSignature<CertInfoWire>(), QByteArray("(sba{sa{s(ssv)}}uasasubaysubsay)"));
+    EXPECT_EQ(registeredSignature<CertListWire>(), QByteArray("a(sba{sa{s(ssv)}}uasasubaysubsay)"));
+    EXPECT_EQ(registeredSignature<KeyRecordsWire>(), QByteArray("aa{sv}"));
 }
 
 // Photo1 hands out sealed memfds keyed "groupKey:fieldKey", so the value is `h`
@@ -144,6 +145,8 @@ TEST(FakeAgentWireShape, AdaptorReferenceOutParametersResolveUnderTheirRecordedN
 
     const QList<QByteArray> outParams = adaptorReferenceOutParameterTypes();
     ASSERT_FALSE(outParams.isEmpty()) << "the walk found no reference output parameter at all, so it guards nothing";
+    EXPECT_TRUE(outParams.contains(QByteArray("LibreSCRS::AgentClient::KeyRecordsWire&")))
+        << "the certificates key-records out-arg must keep the fully-qualified spelling its registration uses";
     EXPECT_TRUE(outParams.contains(QByteArray("LibreSCRS::AgentClient::CredentialRecordsWire&")))
         << "the credentials records out-arg must keep the fully-qualified spelling its registration uses; the walk "
            "found: "

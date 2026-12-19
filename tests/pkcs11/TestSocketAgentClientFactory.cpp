@@ -44,10 +44,10 @@ public:
     {
         return m_inner->certDer(reader, certId);
     }
-    PublicKeyResult publicKey(const std::string& reader, const std::string& certId,
+    PublicKeyResult publicKey(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                               LibreSCRS::Agent::KeyType keyType) override
     {
-        return m_inner->publicKey(reader, certId, keyType);
+        return m_inner->publicKey(reader, key, keyType);
     }
     LoginResult login(const std::string& reader) override
     {
@@ -65,20 +65,20 @@ public:
     {
         return m_inner->loginActive(reader);
     }
-    BytesResult signRaw(const std::string& reader, const std::string& certId, LibreSCRS::Agent::Mechanism mechanism,
-                        std::span<const std::uint8_t> input) override
+    BytesResult signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
+                        LibreSCRS::Agent::Mechanism mechanism, std::span<const std::uint8_t> input) override
     {
-        return m_inner->signRaw(reader, certId, mechanism, input);
+        return m_inner->signRaw(reader, key, mechanism, input);
     }
-    BytesResult decrypt(const std::string& reader, const std::string& certId,
+    BytesResult decrypt(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                         std::span<const std::uint8_t> ciphertext) override
     {
-        return m_inner->decrypt(reader, certId, ciphertext);
+        return m_inner->decrypt(reader, key, ciphertext);
     }
-    BytesResult derive(const std::string& reader, const std::string& certId,
+    BytesResult derive(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                        std::span<const std::uint8_t> peerPoint) override
     {
-        BytesResult out = m_inner->derive(reader, certId, peerPoint);
+        BytesResult out = m_inner->derive(reader, key, peerPoint);
         CK_ULONG count = 0;
         (void)C_GetSlotList(CK_FALSE, nullptr, &count);
         return out;

@@ -24,7 +24,8 @@
 #include "operations/CardView.h"
 #include "operations/CredentialListFlow.h" // recordDecisions
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
-#include <LibreSCRS/Agent/value/CardReadSnapshot.h> // seed the read cache for residency assertions
+#include <LibreSCRS/Agent/value/CardReadSnapshot.h>  // seed the read cache for residency assertions
+#include <LibreSCRS/Agent/value/SyncErrorTaxonomy.h> // the wire error an entry refusal goes out as
 
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/CancelToken.h>
@@ -97,6 +98,14 @@ const LibreSCRS::Plugin::PinId kUserPin{0x01, LibreSCRS::Plugin::PinScope::Globa
 
 // A single-record snapshot: a changeable, non-unblockable UserPIN with 4..8
 // length bounds, addressed by id "0x01".
+// The key the snapshot's PIN protects, as the wire names it.
+const LibreSCRS::Agent::KeyIdentityBytes kProtectedKeyIdentity = [] {
+    LibreSCRS::Agent::KeyIdentityBytes id{};
+    id.fill(0x3C);
+    return id;
+}();
+const std::vector<std::uint8_t> kProtectedKey(kProtectedKeyIdentity.begin(), kProtectedKeyIdentity.end());
+
 CredentialSnapshot makeSnapshot()
 {
     CredentialRecord r;
@@ -111,6 +120,7 @@ CredentialSnapshot makeSnapshot()
     r.canChange = true;
     r.unblockable = false;
     r.activatable = false;
+    r.protects = {kProtectedKeyIdentity};
     CredentialSnapshot s;
     s.records.push_back(std::move(r));
     s.version = 1;
@@ -244,7 +254,7 @@ struct Harness
 
 PinManageRequest changeReq()
 {
-    return PinManageRequest{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = false};
+    return PinManageRequest{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = std::nullopt};
 }
 
 LibreSCRS::Secure::String secret(std::string_view value)
@@ -260,7 +270,10 @@ void bindToCard(Harness& h, const Scenarios::CardScenario& card)
     h.candidates = card.candidates();
     h.session = card.session;
     const auto pins = card.plugin().getPINList(*card.session);
-    const auto keys = card.plugin().readKeys(*card.session);
+    std::vector<ListingKey> keys;
+    for (auto& key : card.plugin().readKeys(*card.session)) {
+        keys.push_back(ListingKey{.record = std::move(key), .offered = true, .pluginId = {}});
+    }
     h.snapshot = CredentialSnapshot{};
     h.snapshot.records = toCredentialRecords(pins, keys);
     h.snapshot.version = 1;
@@ -273,7 +286,7 @@ void bindToCard(Harness& h, const Scenarios::CardScenario& card)
 PinManageRequest changeReqFor(const Scenarios::CardScenario& card)
 {
     return PinManageRequest{
-        .cardKey = "card-A", .pinId = pinIdText(card.pin).value(), .verb = "change", .activateKey = false};
+        .cardKey = "card-A", .pinId = pinIdText(card.pin).value(), .verb = "change", .activateKey = std::nullopt};
 }
 
 } // namespace
@@ -283,25 +296,74 @@ PinManageRequest changeReqFor(const Scenarios::CardScenario& card)
 TEST(ValidatePinManage, UnknownVerbRejected)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "frobnicate", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "frobnicate", .activateKey = std::nullopt};
     const auto v = validatePinManageRequest(r, &snap);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::UnknownVerb);
 }
 
-TEST(ValidatePinManage, ActivateKeyWithNonActivateVerbRejected)
+// A key named for any verb but activate_pin is refused before anything runs,
+// a key the PIN protects included.
+TEST(ValidatePinManage, ActivateKeyWithOtherVerbIsInvalidRequest)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = true};
+    for (const char* verb : {"change", "unblock"}) {
+        PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = verb, .activateKey = kProtectedKey};
+        const auto v = validatePinManageRequest(r, &snap);
+        ASSERT_FALSE(v.has_value()) << verb;
+        EXPECT_EQ(toSyncError(v.error()), LibreSCRS::Agent::Wire::SyncError::InvalidRequest) << verb;
+    }
+}
+
+// The key to activate must be one the addressed PIN protects in the last
+// listing; any other is refused at entry, without reading the card.
+TEST(ValidatePinManage, ActivateKeyNotInProtectsIsInvalidRequest)
+{
+    const auto snap = makeSnapshot();
+    std::vector<std::uint8_t> other = kProtectedKey;
+    other.back() ^= 0x01;
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = other};
     const auto v = validatePinManageRequest(r, &snap);
     ASSERT_FALSE(v.has_value());
-    EXPECT_EQ(v.error(), EntryError::InvalidCombination);
+    EXPECT_EQ(toSyncError(v.error()), LibreSCRS::Agent::Wire::SyncError::InvalidRequest);
+
+    auto unprotected = makeSnapshot();
+    unprotected.records[0].protects.clear();
+    r.activateKey = kProtectedKey;
+    const auto none = validatePinManageRequest(r, &unprotected);
+    ASSERT_FALSE(none.has_value()) << "a PIN that protects no key has no key to activate";
+    EXPECT_EQ(toSyncError(none.error()), LibreSCRS::Agent::Wire::SyncError::InvalidRequest);
+}
+
+// A key identity is 32 bytes: any other length is refused at entry.
+TEST(ValidatePinManage, ActivateKeyOfWrongLengthIsInvalidRequest)
+{
+    const auto snap = makeSnapshot();
+    for (const std::size_t length : {std::size_t{0}, std::size_t{31}, std::size_t{33}}) {
+        std::vector<std::uint8_t> key(kProtectedKey.begin(), kProtectedKey.end());
+        key.resize(length, 0x3C);
+        PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = key};
+        const auto v = validatePinManageRequest(r, &snap);
+        ASSERT_FALSE(v.has_value()) << length;
+        EXPECT_EQ(toSyncError(v.error()), LibreSCRS::Agent::Wire::SyncError::InvalidRequest) << length;
+    }
+}
+
+// The PIN is looked up before its keys: a key named for a PIN the listing does
+// not know is an unknown PIN, not an invalid key.
+TEST(ValidatePinManage, ActivateKeyForAnUnknownPinIsUnknownCredential)
+{
+    const auto snap = makeSnapshot();
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x7f", .verb = "activate_pin", .activateKey = kProtectedKey};
+    const auto v = validatePinManageRequest(r, &snap);
+    ASSERT_FALSE(v.has_value());
+    EXPECT_EQ(v.error(), EntryError::UnknownCredential);
 }
 
 TEST(ValidatePinManage, UnknownPinIdRejected)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x92@app", .verb = "change", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x92@app", .verb = "change", .activateKey = std::nullopt};
     const auto v = validatePinManageRequest(r, &snap);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::UnknownCredential);
@@ -311,7 +373,7 @@ TEST(ValidatePinManage, NullSnapshotRejected)
 {
     // A client that never ran ListCredentials: no implicit list is run; the
     // call is rejected at entry.
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "change", .activateKey = std::nullopt};
     const auto v = validatePinManageRequest(r, nullptr);
     ASSERT_FALSE(v.has_value());
     EXPECT_EQ(v.error(), EntryError::UnknownCredential);
@@ -336,7 +398,7 @@ TEST(ValidatePinManage, TwoPinsSharingALabelAreBothAddressable)
     ASSERT_NE(snap.records[0].id, snap.records[1].id);
 
     for (const auto& record : snap.records) {
-        PinManageRequest r{.cardKey = "card-A", .pinId = record.id, .verb = "change", .activateKey = false};
+        PinManageRequest r{.cardKey = "card-A", .pinId = record.id, .verb = "change", .activateKey = std::nullopt};
         const auto v = validatePinManageRequest(r, &snap);
         EXPECT_TRUE(v.has_value()) << "pinId " << record.id << " names one PIN, whatever its label";
     }
@@ -363,7 +425,7 @@ TEST(ValidatePinManage, RecordStaysAddressableNextToADuplicatedPinId)
 TEST(ValidatePinManage, ActivatePinWithActivateKeyAccepted)
 {
     const auto snap = makeSnapshot();
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = kProtectedKey};
     EXPECT_TRUE(validatePinManageRequest(r, &snap).has_value());
 }
 
@@ -408,7 +470,7 @@ TEST(RunPinManageChange, ChangeAddressesThePinOfTheRecordNotItsLabel)
 
     auto d = h.deps();
     const auto result = runPinManage(
-        d, PinManageRequest{.cardKey = "card-A", .pinId = "0x01@0df5", .verb = "change", .activateKey = false});
+        d, PinManageRequest{.cardKey = "card-A", .pinId = "0x01@0df5", .verb = "change", .activateKey = std::nullopt});
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
     ASSERT_EQ(h.credentialManager.calls.size(), 1u);
@@ -848,7 +910,7 @@ TEST(RunPinManageUnblock, NonUnblockableRecordIsUnsupportedWithoutPrompting)
 {
     Harness h;
     h.snapshot.records[0].unblockable = false;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = std::nullopt};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -864,7 +926,7 @@ TEST(RunPinManageActivatePin, NonActivatableRecordIsUnsupportedWithoutPrompting)
 {
     Harness h;
     h.snapshot.records[0].activatable = false;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = kProtectedKey};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -879,7 +941,7 @@ TEST(RunPinManageActivatePin, NonActivatableRecordIsUnsupportedWithoutPrompting)
 TEST(RunPinManageUnblock, ShortCircuitsUnsupportedWithoutPrompting)
 {
     Harness h;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = false};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = std::nullopt};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);
@@ -892,7 +954,7 @@ TEST(RunPinManageUnblock, ShortCircuitsUnsupportedWithoutPrompting)
 TEST(RunPinManageActivatePin, ShortCircuitsUnsupportedWithoutPrompting)
 {
     Harness h;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = true};
+    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = kProtectedKey};
 
     auto d = h.deps();
     const auto result = runPinManage(d, r);

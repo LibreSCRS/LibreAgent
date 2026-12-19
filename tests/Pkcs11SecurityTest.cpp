@@ -46,6 +46,16 @@ namespace {
 
 constexpr const char* kReader = "/org/librescrs/Agent/reader/0";
 constexpr const char* kCertId = "deadbeefcafef00d"; // 16-char id; only first 8 should ever be logged
+// The key the raw operations name, by its identity (32 bytes): de ad be ef
+// ca fe f0 0d repeated, so its first 8 hex chars are what may be logged and
+// the 16 after them must not be.
+const std::vector<std::uint8_t> kKey = [] {
+    std::vector<std::uint8_t> key;
+    for (int i = 0; i < 4; ++i) {
+        key.insert(key.end(), {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xF0, 0x0D});
+    }
+    return key;
+}();
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03};
 // The PIN of the key the emulated seam uses, as the lease knows it.
 const std::string kKeyPinId = "0x81";
@@ -111,7 +121,7 @@ struct Harness
                 certDerSeam([](const std::string&, const std::string&) -> std::optional<std::vector<std::uint8_t>> {
                     return std::vector<std::uint8_t>{0x30};
                 }),
-            .publicKey = publicKeySeam([](const std::string&, const std::string&)
+            .publicKey = publicKeySeam([](const std::string&, const KeyIdentityBytes&)
                                            -> std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome> {
                 return Pkcs11Broker::PublicKey{
                     Operations::RsaPublicKey{.modulus = {0xAB}, .exponent = {0x01, 0x00, 0x01}}};
@@ -120,7 +130,7 @@ struct Harness
                 ++loginCalls;
                 return loginOutcome;
             }),
-            .signRaw = cryptoSeam([this](const std::string&, const std::string&, std::span<const std::uint8_t>,
+            .signRaw = cryptoSeam([this](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                          const std::string&, const Pkcs11Broker::LeasePinState& pinState) {
                 // Emulates RawCryptoFlow: a prompt is raised on a cold lease, or
                 // for a key the card marks, and every prompt asks the broker first.
@@ -137,7 +147,7 @@ struct Harness
                 }
                 return signResult;
             }),
-            .decrypt = cryptoSeam([this](const std::string&, const std::string&, std::span<const std::uint8_t>,
+            .decrypt = cryptoSeam([this](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                          const std::string&, const Pkcs11Broker::LeasePinState& pinState) {
                 // Same prompt emulation as signRaw above.
                 if (promptEveryOp || !pinState.isVerified(kKeyPinId)) {
@@ -154,7 +164,6 @@ struct Harness
                 return decryptResult;
             }),
             .resolveCardKey = [this](const std::string&) { return cardKey; },
-            .cachedCertificates = [](const std::string&) { return std::nullopt; },
             .now = [this]() { return clockNow; },
         }};
     }
@@ -204,7 +213,7 @@ TEST(Pkcs11Security, AuthzDenialBlocksLoginBeforeAnyCardOp)
     EXPECT_EQ(h.loginCalls, 0) << "a denied caller must never raise the prompter / touch the card";
     // And no lease was granted -> a follow-up SignRaw is not-logged-in.
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -220,7 +229,7 @@ TEST(Pkcs11Security, PublicReadsNeverConsultAuthorizerOrLease)
     auto obj = h.make(counting);
     // No Login at all: a public read must still succeed...
     EXPECT_NO_THROW(static_cast<void>(callCertDer(obj, kReader, kCertId, appCaller())));
-    EXPECT_NO_THROW(static_cast<void>(callPublicKey(obj, kReader, kCertId, appCaller())));
+    EXPECT_NO_THROW(static_cast<void>(callPublicKey(obj, kReader, kKey, appCaller())));
     // ...without ever gating on the Authorizer...
     EXPECT_EQ(counting.calls, 0) << "public reads must not consult the Authorizer";
     // ...and without minting a lease (the lease is the private-op grant).
@@ -236,14 +245,14 @@ TEST(Pkcs11Security, IdleTimeoutInvalidatesLeaseThenReloginWorks)
     static_cast<void>(callLogin(obj, kReader, appCaller())); // grant at t=0
     h.clockNow += minutes(11);                               // past the 10-min idle bound, no touch
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn for an idle-expired lease";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
     }
     // A fresh Login re-establishes the lease; the next op succeeds.
     static_cast<void>(callLogin(obj, kReader, appCaller()));
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
     EXPECT_EQ(h.loginCalls, 2);
 }
 
@@ -255,17 +264,17 @@ TEST(Pkcs11Security, MaxLifetimeInvalidatesLeaseEvenWhenBusy)
     // Keep it busy every 5 min so idle never trips, but max-lifetime (8h) caps it.
     for (int i = 1; i <= 90; ++i) {
         h.clockNow += minutes(5);
-        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
     }
     h.clockNow = steady_clock::time_point{} + hours(8) + minutes(1);
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn past the max-lifetime cap";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
     }
     static_cast<void>(callLogin(obj, kReader, appCaller())); // re-login resets the origin
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
 }
 
 // --- no PIN / no plaintext in audit logs ----------------------------------
@@ -278,15 +287,15 @@ TEST(Pkcs11Security, AuditLogsCarryNoSecretOrPlaintextBytes)
     {
         ClogCapture cap;
         static_cast<void>(callLogin(obj, kReader, appCaller()));
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
-        static_cast<void>(callDecrypt(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
+        static_cast<void>(callDecrypt(obj, kReader, kKey, kInput, appCaller()));
         log = cap.text();
     }
-    // Sanity: the audit trail IS present (app label + a certId prefix).
+    // Sanity: the audit trail IS present (app label + a key identity prefix).
     EXPECT_NE(log.find("firefox"), std::string::npos) << "missing the per-call app attribution";
-    EXPECT_NE(log.find("deadbeef"), std::string::npos) << "missing the certId prefix";
-    // The FULL certId must NOT appear (only the 8-char prefix is loggable).
-    EXPECT_EQ(log.find("deadbeefcafef00d"), std::string::npos) << "full certId leaked into the log";
+    EXPECT_NE(log.find("deadbeef"), std::string::npos) << "missing the key identity prefix";
+    // The FULL key identity must NOT appear (only the 8-char prefix is loggable).
+    EXPECT_EQ(log.find("deadbeefcafef00d"), std::string::npos) << "full key identity leaked into the log";
     // No secret signature / plaintext byte material anywhere.
     EXPECT_FALSE(containsBytes(log, kSecretSig)) << "signature bytes leaked into the audit log";
     EXPECT_FALSE(containsBytes(log, kSecretPlain)) << "decrypt plaintext leaked into the audit log";
@@ -315,7 +324,7 @@ TEST(Pkcs11Security, ColdFirstOpFloodHitsRateLimitWhileLoginStaysUnthrottled)
     // All of them fit the per-caller window cap.
     for (std::size_t i = 0; i < RateLimiter::kMaxPerWindow; ++i) {
         static_cast<void>(callLogin(obj, kReader, appCaller()));
-        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()))) << "cycle " << i;
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()))) << "cycle " << i;
     }
     // The next Login is STILL accepted — Login is non-prompting and never
     // rate-limited (a login cap would reject legitimate multi-sign sessions).
@@ -326,7 +335,7 @@ TEST(Pkcs11Security, ColdFirstOpFloodHitsRateLimitWhileLoginStaysUnthrottled)
     // reached (in production the cold prompt is charged before the card session
     // is opened).
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected RateLimited for the over-cap cold first-op";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::RateLimited);
@@ -335,7 +344,7 @@ TEST(Pkcs11Security, ColdFirstOpFloodHitsRateLimitWhileLoginStaysUnthrottled)
     // Decrypt raises the same PIN prompt on a cold lease, so it shares the gate:
     // the same over-budget caller is denied there too, before the card.
     try {
-        static_cast<void>(callDecrypt(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callDecrypt(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected RateLimited for the cold-lease Decrypt of a throttled caller";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::RateLimited);
@@ -345,7 +354,7 @@ TEST(Pkcs11Security, ColdFirstOpFloodHitsRateLimitWhileLoginStaysUnthrottled)
     // different caller's legitimate single Login -> first-op is unaffected.
     const Pkcs11Broker::Caller other{.busName = CallerToken{":1.99"}, .label = "kleopatra"};
     EXPECT_NO_THROW(static_cast<void>(callLogin(obj, kReader, other)));
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, other)));
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, other)));
 }
 
 TEST(Pkcs11Security, WarmLeaseOpsAreNeverThrottledAndConsumeNoBudget)
@@ -355,24 +364,24 @@ TEST(Pkcs11Security, WarmLeaseOpsAreNeverThrottledAndConsumeNoBudget)
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     // Cold first op: prompts, consumes exactly ONE budget slot, warms the lease.
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
     // Warm-lease silent ops, far past the window cap: never throttled.
     for (std::size_t i = 0; i < 3 * RateLimiter::kMaxPerWindow; ++i) {
-        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()))) << "warm op " << i;
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()))) << "warm op " << i;
     }
-    EXPECT_NO_THROW(static_cast<void>(callDecrypt(obj, kReader, kCertId, kInput, appCaller())))
+    EXPECT_NO_THROW(static_cast<void>(callDecrypt(obj, kReader, kKey, kInput, appCaller())))
         << "Decrypt rides the same warm lease silently";
     // And they consumed ZERO budget: the remaining (cap - 1) COLD first-ops (each
     // behind a fresh re-Login that resets the verified flag) still fit...
     for (std::size_t i = 1; i < RateLimiter::kMaxPerWindow; ++i) {
         static_cast<void>(callLogin(obj, kReader, appCaller()));
-        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())))
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())))
             << "cold first-op " << i;
     }
     // ...and only the (cap + 1)th cold first-op is denied.
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected RateLimited once the cold-first-op budget is spent";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::RateLimited);
@@ -389,11 +398,11 @@ TEST(Pkcs11Security, ThrottledCallerRecoversAfterWindowAndBackoff)
     auto obj = h.make();
     for (std::size_t i = 0; i < RateLimiter::kMaxPerWindow; ++i) {
         static_cast<void>(callLogin(obj, kReader, appCaller()));
-        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
     }
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected RateLimited";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::RateLimited);
@@ -403,7 +412,7 @@ TEST(Pkcs11Security, ThrottledCallerRecoversAfterWindowAndBackoff)
     // limiter runs on the SAME injected clock as the lease, so this is
     // deterministic — no sleeps.
     h.clockNow += RateLimiter::kWindow + RateLimiter::kMaxBackoff + seconds(1);
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
 }
 
 TEST(Pkcs11Security, EveryPromptIsChargedNotOnlyALeasesFirst)
@@ -415,13 +424,13 @@ TEST(Pkcs11Security, EveryPromptIsChargedNotOnlyALeasesFirst)
     h.markVerifiedOnCryptoOk = true;
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()))); // warms the lease
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()))); // warms the lease
     h.promptEveryOp = true;
     for (std::size_t i = 1; i < RateLimiter::kMaxPerWindow; ++i) {
-        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()))) << "prompt " << i;
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()))) << "prompt " << i;
     }
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected RateLimited for a prompt past the cap under a warm lease";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::RateLimited);

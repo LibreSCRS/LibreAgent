@@ -4,6 +4,7 @@
 #include <LibreSCRS/Agent/cache/RetiredKeys.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h>
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
+#include <LibreSCRS/Agent/value/KeyRecord.h>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -61,9 +62,13 @@ public:
     // idle timer with the identity half. @p ders is the DER of the certificates
     // the same read returned, written in the same step so the two never belong
     // to different reads; it is looked up by certId, not by position.
+    // @p keys are the keys the same read listed, kept and scrubbed with the
+    // certificates.
     void putCertificates(const std::string& cardKey, std::vector<CertSnapshot> certs,
-                         std::vector<std::vector<std::uint8_t>> ders);
+                         std::vector<std::vector<std::uint8_t>> ders, std::vector<KeyRecord> keys = {});
     [[nodiscard]] std::optional<std::vector<CertSnapshot>> getCertificates(const std::string& cardKey) const;
+    // The certificates and the keys of the last read, as one listing.
+    [[nodiscard]] std::optional<CertificateListing> getCertificateListing(const std::string& cardKey) const;
     // The DER whose SHA-256 is @p certId among those the last read of this card
     // left (Operations::matchCertDer, the rule a read of the card answers by);
     // refreshes the shared idle timer on a hit. nullopt when absent.
@@ -89,6 +94,7 @@ private:
         std::optional<std::vector<CertSnapshot>> certs;
         // Belongs to the cert half: written, replaced and scrubbed with it.
         std::vector<std::vector<std::uint8_t>> certDers;
+        std::vector<KeyRecord> keys;
         std::chrono::steady_clock::time_point touchedAt;
     };
 

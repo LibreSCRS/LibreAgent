@@ -249,6 +249,11 @@ private:
     // the deferred reply when a backpressure rejection drops the closure).
     void exportCertDerOnWorker(const std::string& reader, const std::string& certId,
                                std::function<void(std::optional<std::vector<std::uint8_t>>)> done);
+    // The same, by key: the DER of a certificate the card offers @p key
+    // through -- from the certificate read when it kept one, else read on the
+    // reader's worker with the same reads as exportCertDerOnWorker.
+    void exportKeyCertDerOnWorker(const std::string& reader, const KeyIdentityBytes& key,
+                                  std::function<void(std::optional<std::vector<std::uint8_t>>)> done);
 
     // Enqueue a raw sign/decrypt on the resolved reader's worker. The worker
     // closure value-captures the single crypto-worker context (prompter + prompt
@@ -259,7 +264,7 @@ private:
     // flow's post-prompt gate + skips the completion where it can; where the wedge
     // is past the gate (a terminal op / nested CAN/MRZ prompt) it touches only the
     // co-owned context, never freed memory.
-    void runRawCryptoOnWorker(Mechanism mechanism, const std::string& reader, const std::string& certId,
+    void runRawCryptoOnWorker(Mechanism mechanism, const std::string& reader, const KeyIdentityBytes& key,
                               std::span<const std::uint8_t> bytes, const std::string& requester,
                               const Pkcs11Broker::LeasePinState& pinState,
                               std::function<void(Pkcs11Broker::CryptoResult)> done);

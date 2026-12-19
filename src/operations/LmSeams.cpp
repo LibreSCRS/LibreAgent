@@ -442,12 +442,50 @@ const LibreSCRS::Plugin::KeyData* keyOf(const LibreSCRS::Plugin::CertificateData
     return it == keys.end() ? nullptr : &*it;
 }
 
+// The wire's name for how a certificate pairs with a key.
+CertPairing toCertPairing(LibreSCRS::Plugin::Pairing pairing)
+{
+    using LibreSCRS::Plugin::Pairing;
+    switch (pairing) {
+    case Pairing::NoKey:
+        return CertPairing::NoKey;
+    case Pairing::Proven:
+        return CertPairing::Proven;
+    case Pairing::CardDeclared:
+        return CertPairing::CardDeclared;
+    case Pairing::KeyMismatch:
+        return CertPairing::KeyMismatch;
+    }
+    return CertPairing::NoKey;
+}
+
+// The wire's name for how a key is protected.
+KeyProtectionKind toKeyProtectionKind(LibreSCRS::Plugin::KeyProtection protection)
+{
+    using LibreSCRS::Plugin::KeyProtection;
+    switch (protection) {
+    case KeyProtection::Unknown:
+        return KeyProtectionKind::Unknown;
+    case KeyProtection::None:
+        return KeyProtectionKind::None;
+    case KeyProtection::Pin:
+        return KeyProtectionKind::Pin;
+    }
+    return KeyProtectionKind::Unknown;
+}
+
 CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd,
                             std::span<const LibreSCRS::Plugin::KeyData> keys)
 {
     const LibreSCRS::Plugin::KeyData* const cardKey = keyOf(cd, keys);
     CertSnapshot snap;
     snap.certId = sha256Hex(cd.derBytes);
+    // The key is named only when the pairing offers one and the one key it
+    // names was resolved (keyOf is null otherwise).
+    snap.pairing = toCertPairing(cd.pairing);
+    if (cardKey != nullptr) {
+        snap.keyIdentity = cardKey->id.bytes;
+    }
     // The card's rule for the key, not the certificate's: it holds even when
     // the DER below does not parse.
     snap.alwaysAuthenticate = cardKey != nullptr && cardKey->alwaysAuthenticate;
@@ -682,8 +720,12 @@ CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd,
 
 CertKeyClass classifyCertKey(const LibreSCRS::Certificate::ParsedCertificate& cert)
 {
+    return classifyPublicKey(cert.publicKey());
+}
+
+CertKeyClass classifyPublicKey(const LibreSCRS::Certificate::PublicKeyInfo& pk)
+{
     using LibreSCRS::Certificate::PublicKeyAlgorithm;
-    const auto pk = cert.publicKey();
     if (pk.algorithm == PublicKeyAlgorithm::RSA && pk.algorithmOid.dottedDecimal == "1.2.840.113549.1.1.1" &&
         pk.bitLength > 0) {
         return CertKeyClass{.type = KeyType::Rsa, .bits = static_cast<std::uint32_t>(pk.bitLength)};
@@ -1299,10 +1341,75 @@ std::shared_ptr<const CardView> LmCardViewSource::readForPinManagement(
 
 // --- LmCertificateReader ---------------------------------------------------
 
+std::vector<ListingKey> listingKeysOf(const CardView& view)
+{
+    std::vector<ListingKey> out;
+    out.reserve(view.keys().size());
+    for (const auto& key : view.keys()) {
+        out.push_back(ListingKey{
+            .record = key.record,
+            .offered = view.underSecureMessagingRules() ? key.plugin != nullptr : key.offered,
+            .pluginId = key.plugin ? key.plugin->pluginId() : std::string{},
+        });
+    }
+    return out;
+}
+
+std::vector<ListingKey> certificateListingKeysOf(const CardView& view)
+{
+    std::vector<ListingKey> out;
+    out.reserve(view.keys().size());
+    for (const auto& key : view.keys()) {
+        out.push_back(ListingKey{
+            .record = key.record,
+            .offered = key.offered,
+            .pluginId = key.plugin ? key.plugin->pluginId() : std::string{},
+        });
+    }
+    return out;
+}
+
+std::vector<KeyRecord> keyRecordsOf(std::span<const ListingKey> keys)
+{
+    std::vector<KeyRecord> out;
+    out.reserve(keys.size());
+    for (const auto& listed : keys) {
+        const auto& key = listed.record;
+        const CertKeyClass kind = classifyPublicKey(key.keyInfo);
+        KeyRecord record;
+        record.keyIdentity = key.id.bytes;
+        record.label = key.label;
+        record.keyType = kind.type;
+        record.keyBits = kind.bits;
+        record.canSign = key.canSign;
+        record.canDecipher = key.canDecipher;
+        record.canDerive = key.canDerive && kind.type == KeyType::Ec;
+        record.canSignPss = key.canSignPss && kind.type == KeyType::Rsa;
+        record.alwaysAuthenticate = key.alwaysAuthenticate;
+        record.protection = toKeyProtectionKind(key.protection);
+        if (record.protection == KeyProtectionKind::Pin) {
+            record.pinId = key.pin ? pinIdText(*key.pin) : std::nullopt;
+            if (!record.pinId) {
+                // A PIN the wire cannot name: described, never used.
+                record.protection = KeyProtectionKind::Unknown;
+            }
+        }
+        record.activationPending = key.activationPending;
+        record.activatable = activatableOnListing(key.activatable, std::span{&key.id, std::size_t{1}}, keys);
+        if (key.activationGuidance) {
+            record.activationGuidanceKey = key.activationGuidance->key;
+            record.activationGuidanceFallback = key.activationGuidance->defaultText;
+        }
+        record.cardId = key.cardId;
+        out.push_back(std::move(record));
+    }
+    return out;
+}
+
 CertReadOutcome LmCertificateReader::read(const CardView& view)
 {
     if (!view.readsKeys()) {
-        return CertReadOutcome{CertReadOutcome::Status::UnsupportedCard, {}, "no PKI-capable plugin", {}};
+        return CertReadOutcome{CertReadOutcome::Status::UnsupportedCard, {}, "no PKI-capable plugin", {}, {}};
     }
     // The list is the view's: the certificates of the first plugin that has
     // any, each with the key the view offers it with. No certificate at all is
@@ -1319,6 +1426,8 @@ CertReadOutcome LmCertificateReader::read(const CardView& view)
         out.certs.push_back(certSnapshotFromDer(listed.certificate, key));
         out.derBytes.push_back(listed.certificate.derBytes); // index-aligned with out.certs
     }
+    const auto keys = certificateListingKeysOf(view);
+    out.keys = keyRecordsOf(keys);
     return out;
 }
 
@@ -1370,14 +1479,7 @@ CredentialListing LmCredentialManager::list(const CardView& view)
     if (listing.entries.empty()) {
         return listing;
     }
-    listing.keys.reserve(view.keys().size());
-    for (const auto& key : view.keys()) {
-        listing.keys.push_back(key.record);
-        const bool usable = view.underSecureMessagingRules() ? key.plugin != nullptr : key.offered;
-        if (!usable) {
-            listing.keys.back().activatable = false;
-        }
-    }
+    listing.keys = listingKeysOf(view);
     return listing;
 }
 

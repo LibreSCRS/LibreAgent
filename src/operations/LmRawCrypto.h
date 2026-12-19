@@ -137,13 +137,15 @@ struct RawCryptoResult
 // NotSupported; nothing else is tried. Consent and PIN lifetime as described above.
 //
 // A signature leaves only after the agent checked it itself: the key record's
-// public key must have the identity the request named (the key its
-// certificate names), and the signature must verify under it with the same
+// public key must have the identity the request named (@p named, as the
+// client sent it -- never one re-derived from a certificate), and the
+// signature must verify under it with the same
 // mechanism and input the plugin was given (signatureVerifies). Anything
 // else -- or a plugin that reports the mismatch itself -- is KeyMismatch: the
 // signature is dropped, the PIN deposited for the operation is erased and an
 // error naming the start of the key's identity is logged.
-[[nodiscard]] RawCryptoResult signRaw(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
+[[nodiscard]] RawCryptoResult signRaw(const LibreSCRS::Plugin::KeyId& named, const ResolvedKey& key,
+                                      Mechanism mechanism, std::span<const std::uint8_t> input,
                                       const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
                                       LibreSCRS::CancelToken token);
 
@@ -175,8 +177,10 @@ struct RawCryptoResult
                                         LibreSCRS::SmartCard::CardSession& session, LibreSCRS::CancelToken token);
 
 // Binds this file's operations into @p deps, each in its own slot:
-// preflight, signRaw, decryptRaw and deriveRaw. The agent's PKCS#11 calls run
-// the raw-crypto flow with exactly these; nothing else in @p deps is touched.
+// preflight, signRaw, decryptRaw and deriveRaw. The sign slot checks the
+// signature against deps.key, the identity the request named. The agent's
+// PKCS#11 calls run the raw-crypto flow with exactly these; nothing else in
+// @p deps is touched.
 void bindLmRawCrypto(RawCryptoFlowDeps& deps);
 
 // Erases the value deposited for the PIN @p pin on @p session

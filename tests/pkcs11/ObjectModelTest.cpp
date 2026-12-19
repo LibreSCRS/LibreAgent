@@ -495,11 +495,28 @@ using LibreSCRS::Agent::KeyType;
 using LibreSCRS::Agent::Wire::PreReadAuth;
 using LibreSCRS::Pkcs11Agent::certEntryFrom;
 using LibreSCRS::Pkcs11Agent::NeutralCert;
+using LibreSCRS::Pkcs11Agent::NeutralKey;
+
+LibreSCRS::Agent::KeyIdentityBytes identityFilledWith(std::uint8_t b)
+{
+    LibreSCRS::Agent::KeyIdentityBytes id{};
+    id.fill(b);
+    return id;
+}
+
+// The record of a key the certificate offers: usable, no RSA-PSS.
+NeutralKey offeredKey(std::uint8_t b = 0x42)
+{
+    NeutralKey k;
+    k.identity = identityFilledWith(b);
+    return k;
+}
 
 NeutralCert rsaCert(std::uint32_t keyUsage)
 {
     NeutralCert c;
     c.certId = "abc";
+    c.key = offeredKey();
     c.keyType = KeyType::Rsa;
     c.keyBits = 2048;
     c.signingCapable = true;
@@ -539,6 +556,7 @@ TEST(CertEntryFrom, EcKeysDeriveSignAndNeverDecryptOrHashOnCard)
 {
     NeutralCert ec;
     ec.certId = "ec";
+    ec.key = offeredKey();
     ec.keyType = KeyType::Ec;
     ec.keyBits = 384;
     ec.canDerive = true;
@@ -653,7 +671,7 @@ TEST(ObjectModel, AKeyThatCannotSignACallersBlockNeverSignsRsaPss)
 TEST(CertEntryFrom, RsaPssNeedsTheAgentsWordAnRsaKeyAndACardThatDoesNotHash)
 {
     NeutralCert pss = rsaCert(0);
-    pss.canSignPss = true;
+    pss.key->canSignPss = true;
     const auto none = certEntryFrom(pss, PreReadAuth::None);
     ASSERT_TRUE(none);
     EXPECT_TRUE(none->canSignPss);
@@ -672,13 +690,89 @@ TEST(CertEntryFrom, RsaPssNeedsTheAgentsWordAnRsaKeyAndACardThatDoesNotHash)
 
     NeutralCert ec;
     ec.certId = "ec";
+    ec.key = offeredKey();
+    ec.key->canSignPss = true;
     ec.keyType = KeyType::Ec;
     ec.keyBits = 384;
     ec.signingCapable = true;
-    ec.canSignPss = true;
     const auto ecEntry = certEntryFrom(ec, PreReadAuth::None);
     ASSERT_TRUE(ecEntry);
     EXPECT_FALSE(ecEntry->canSignPss) << "an EC key never signs RSA-PSS";
+}
+
+// --- The key a certificate offers --------------------------------------------
+
+// A certificate that names no key -- no pairing that offers one, or no record
+// of the key in the listing -- has nothing a raw call could address: it is not
+// modelled as a pair, however it signs or derives. The control: the same
+// certificate with its key is an entry that carries the key's identity, and so
+// does every key object built from it.
+TEST(ObjectModel, CertificateWithoutKeyIdentityIsNotAPair)
+{
+    NeutralCert signing = rsaCert(0);
+    signing.key.reset();
+    EXPECT_FALSE(certEntryFrom(signing, PreReadAuth::None)) << "a signing certificate without a key";
+
+    NeutralCert deriving;
+    deriving.certId = "ec";
+    deriving.keyType = KeyType::Ec;
+    deriving.keyBits = 384;
+    deriving.canDerive = true;
+    EXPECT_FALSE(certEntryFrom(deriving, PreReadAuth::None)) << "an EC certificate without a key";
+
+    const auto paired = certEntryFrom(rsaCert(0), PreReadAuth::None);
+    ASSERT_TRUE(paired);
+    EXPECT_EQ(paired->keyIdentity, identityFilledWith(0x42));
+    const auto model = ObjectModel::build(cardWith({*paired}));
+    ASSERT_EQ(model.slots[0].objects.size(), 3u);
+    for (const auto& o : model.slots[0].objects) {
+        EXPECT_EQ(o.keyIdentity, identityFilledWith(0x42)) << "class " << o.cls;
+    }
+}
+
+// A key the card reports as not yet usable signs only when the agent can make
+// it usable: pending and not activatable is a key with no CKA_SIGN, while the
+// pair, its CKA_ID and the rest of what it may do stay as they were.
+TEST(ObjectModel, InactiveKeyWithoutProvenActivationCannotSign)
+{
+    constexpr std::uint32_t kKeyEncipherment = 1U << 2;
+    NeutralCert inactive = rsaCert(kKeyEncipherment);
+    inactive.keyId = {0x07};
+    inactive.key->activationPending = true;
+    inactive.key->activatable = false;
+    inactive.key->canSignPss = true;
+    const auto e = certEntryFrom(inactive, PreReadAuth::None);
+    ASSERT_TRUE(e) << "the pair is still modelled";
+    EXPECT_FALSE(e->canSign);
+    EXPECT_FALSE(e->canSignPss) << "RSA-PSS is a signature too";
+    EXPECT_TRUE(e->canDecrypt) << "only signing waits for the activation";
+    EXPECT_EQ(e->ckaId, (std::vector<std::uint8_t>{0x07}));
+
+    const auto model = ObjectModel::build(cardWith({*e}));
+    const Object* priv = privateKeyOf(model.slots[0], inactive.certId);
+    ASSERT_NE(priv, nullptr);
+    EXPECT_FALSE(priv->sign);
+    EXPECT_FALSE(priv->signPss);
+    EXPECT_EQ(model.slots[0].objects.size(), 3u);
+
+    NeutralCert activatable = inactive;
+    activatable.key->activatable = true;
+    EXPECT_TRUE(certEntryFrom(activatable, PreReadAuth::None)->canSign) << "the agent can activate it first";
+
+    NeutralCert active = inactive;
+    active.key->activationPending = false;
+    EXPECT_TRUE(certEntryFrom(active, PreReadAuth::None)->canSign) << "a key that is not pending";
+}
+
+// Whether the agent signs RSA-PSS with a key is a fact of the key, read from
+// its record in the listing.
+TEST(ObjectModel, CanSignPssComesFromTheKeyRecord)
+{
+    NeutralCert c = rsaCert(0);
+    c.key->canSignPss = true;
+    EXPECT_TRUE(certEntryFrom(c, PreReadAuth::None)->canSignPss);
+    c.key->canSignPss = false;
+    EXPECT_FALSE(certEntryFrom(c, PreReadAuth::None)->canSignPss);
 }
 
 // The parameter sets the module accepts for CKM_RSA_PKCS_PSS are exactly the

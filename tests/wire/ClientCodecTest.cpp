@@ -89,6 +89,13 @@ void expectRequestRoundTrip(std::uint64_t reqId, const T& body)
     EXPECT_EQ(std::get<T>(parsed->body), body);
 }
 
+LibreSCRS::Agent::KeyIdentityBytes sampleKeyIdentity(std::uint8_t fill = 0x11)
+{
+    LibreSCRS::Agent::KeyIdentityBytes id{};
+    id.fill(fill);
+    return id;
+}
+
 CertInfo makeSampleCertInfo()
 {
     CertInfo ci;
@@ -102,7 +109,30 @@ CertInfo makeSampleCertInfo()
     ci.keyId = {0x01};
     ci.keyType = LibreSCRS::Agent::KeyType::Rsa;
     ci.keyBits = 2048;
+    ci.pairing = LibreSCRS::Agent::CertPairing::Proven;
+    ci.keyIdentity = sampleKeyIdentity();
     return ci;
+}
+
+// One key the card describes, as the agent lists it.
+KeyInfo makeSampleKeyInfo()
+{
+    KeyInfo key;
+    key.keyIdentity = sampleKeyIdentity();
+    key.label = "Signing key";
+    key.keyType = LibreSCRS::Agent::KeyType::Rsa;
+    key.keyBits = 2048;
+    key.canSign = true;
+    key.canSignPss = true;
+    key.alwaysAuthenticate = true;
+    key.protection = LibreSCRS::Agent::KeyProtectionKind::Pin;
+    key.pinId = "0x92@app";
+    key.activationPending = true;
+    key.activatable = true;
+    key.activationGuidanceKey = "librescrs.pin.keyActivation.issuer";
+    key.activationGuidanceFallback = "The issuer activates the key.";
+    key.cardId = {0x45};
+    return key;
 }
 
 CredentialRecord makeFullCredentialRecord()
@@ -120,13 +150,11 @@ CredentialRecord makeFullCredentialRecord()
     rec.canChange = true;
     rec.unblockable = true;
     rec.activatable = true;
-    rec.keyActivationPending = true;
-    rec.keyActivatable = true;
     rec.recovery = "holderViaPuk";
+    rec.protects = {sampleKeyIdentity(), sampleKeyIdentity(0x22)};
+    rec.unblockedBy = "0x93";
     rec.blockedGuidanceKey = "guidance.blocked.key";
     rec.blockedGuidanceFallback = "Blocked; contact issuer";
-    rec.keyActivationGuidanceKey = "guidance.activate.key";
-    rec.keyActivationGuidanceFallback = "Activate your signing key";
     return rec;
 }
 
@@ -168,13 +196,14 @@ TEST(ClientCodec, EncodeRequestEveryTypeRoundTripsThroughServerParse)
     expectRequestRoundTrip(15, PkLogin{"reader/0"});
     expectRequestRoundTrip(16, PkLogout{"reader/0"});
     expectRequestRoundTrip(29, PkLoginState{"reader/0"});
-    expectRequestRoundTrip(17, PkPublicKey{"reader/0", "certid"});
-    expectRequestRoundTrip(18, PkSignRaw{"reader/0", "certid", "rsa-pkcs", {0xDE, 0xAD}});
-    expectRequestRoundTrip(32, PkSignRaw{"reader/0", "certid", "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)});
-    expectRequestRoundTrip(33, PkSignRaw{"reader/0", "certid", "rsa-pss-sha384", std::vector<std::uint8_t>(48, 0xAB)});
-    expectRequestRoundTrip(34, PkSignRaw{"reader/0", "certid", "rsa-pss-sha512", std::vector<std::uint8_t>(64, 0xAB)});
-    expectRequestRoundTrip(19, PkDecrypt{"reader/0", "certid", "rsa-pkcs", {0xBE, 0xEF}});
-    expectRequestRoundTrip(28, PkDerive{"reader/0", "certid", std::vector<std::uint8_t>(97, 0x04)});
+    const std::vector<std::uint8_t> key(32, 0x11);
+    expectRequestRoundTrip(17, PkPublicKey{"reader/0", key});
+    expectRequestRoundTrip(18, PkSignRaw{"reader/0", key, "rsa-pkcs", {0xDE, 0xAD}});
+    expectRequestRoundTrip(32, PkSignRaw{"reader/0", key, "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)});
+    expectRequestRoundTrip(33, PkSignRaw{"reader/0", key, "rsa-pss-sha384", std::vector<std::uint8_t>(48, 0xAB)});
+    expectRequestRoundTrip(34, PkSignRaw{"reader/0", key, "rsa-pss-sha512", std::vector<std::uint8_t>(64, 0xAB)});
+    expectRequestRoundTrip(19, PkDecrypt{"reader/0", key, "rsa-pkcs", {0xBE, 0xEF}});
+    expectRequestRoundTrip(28, PkDerive{"reader/0", key, std::vector<std::uint8_t>(97, 0x04)});
     expectRequestRoundTrip(
         25, SignBatch{"card/0",
                       "abc123",
@@ -182,9 +211,8 @@ TEST(ClientCodec, EncodeRequestEveryTypeRoundTripsThroughServerParse)
                       SignOpts{"pades", "b-b", "enveloped", std::nullopt, std::nullopt, std::nullopt, std::nullopt}});
     expectRequestRoundTrip(20, ListCredentials{"reader/0:card/0"});
     expectRequestRoundTrip(21, ManagePin{"reader/0:card/0", "sign:0x92", "change", std::nullopt});
-    expectRequestRoundTrip(22, ManagePin{"reader/0:card/0", "user:0x01", "activate_pin", std::optional<bool>{true}});
-    expectRequestRoundTrip(23, ManagePin{"reader/0:card/0", "user:0x01", "unblock", std::optional<bool>{false}});
-    expectRequestRoundTrip(24, ActivateSigningKey{"reader/0:card/0"});
+    expectRequestRoundTrip(22, ManagePin{"reader/0:card/0", "0x01", "activate_pin", key});
+    expectRequestRoundTrip(24, ActivateSigningKey{"reader/0:card/0", key});
     expectRequestRoundTrip(26, ImportCscaMasterList{0});
     expectRequestRoundTrip(27, ImportCscaMasterList{1});
 }
@@ -271,6 +299,8 @@ CborValue::Map fullCertInfoMap()
     cert.emplace("keyBits", CborValue::uint(384));
     cert.emplace("canDerive", CborValue(true));
     cert.emplace("canSignPss", CborValue(false));
+    cert.emplace("pairing", CborValue("proven"));
+    cert.emplace("keyIdentity", CborValue(std::vector<std::uint8_t>(32, 0x11)));
     return cert;
 }
 
@@ -282,6 +312,7 @@ std::optional<CertInfo> decodeOneCert(CborValue::Map cert)
     reply.emplace("t", CborValue("Reply"));
     reply.emplace("req", CborValue::uint(4));
     reply.emplace("certs", CborValue(std::move(certs)));
+    reply.emplace("keys", CborValue(CborValue::Array{}));
     const auto decoded = parseReply(CborValue(std::move(reply)).encode(), {});
     if (!decoded.has_value()) {
         return std::nullopt;
@@ -291,6 +322,95 @@ std::optional<CertInfo> decodeOneCert(CborValue::Map cert)
         return std::nullopt;
     }
     return list->certs.front();
+}
+
+// A complete key-info map as the agent encodes it.
+CborValue::Map fullKeyInfoMap()
+{
+    CborValue::Map key;
+    key.emplace("keyIdentity", CborValue(std::vector<std::uint8_t>(32, 0x11)));
+    key.emplace("label", CborValue("Signing key"));
+    key.emplace("keyType", CborValue("RSA"));
+    key.emplace("keyBits", CborValue::uint(2048));
+    key.emplace("canSign", CborValue(true));
+    key.emplace("canDecipher", CborValue(false));
+    key.emplace("canDerive", CborValue(false));
+    key.emplace("canSignPss", CborValue(false));
+    key.emplace("alwaysAuthenticate", CborValue(false));
+    key.emplace("protection", CborValue("pin"));
+    key.emplace("pinId", CborValue("0x92@app"));
+    key.emplace("activationPending", CborValue(false));
+    key.emplace("activatable", CborValue(false));
+    key.emplace("cardId", CborValue(std::vector<std::uint8_t>{0x45}));
+    return key;
+}
+
+std::optional<KeyInfo> decodeOneKey(CborValue::Map key)
+{
+    CborValue::Array keys;
+    keys.push_back(CborValue(std::move(key)));
+    CborValue::Map reply;
+    reply.emplace("t", CborValue("Reply"));
+    reply.emplace("req", CborValue::uint(4));
+    reply.emplace("certs", CborValue(CborValue::Array{}));
+    reply.emplace("keys", CborValue(std::move(keys)));
+    const auto decoded = parseReply(CborValue(std::move(reply)).encode(), {});
+    if (!decoded.has_value()) {
+        return std::nullopt;
+    }
+    const auto* list = std::get_if<CertListReply>(&decoded->reply);
+    if (list == nullptr || list->keys.size() != 1) {
+        return std::nullopt;
+    }
+    return list->keys.front();
+}
+
+// A complete cred-record map as the agent encodes it.
+CborValue::Map fullCredRecordMap()
+{
+    CborValue::Map rec;
+    rec.emplace("id", CborValue("0x92@app"));
+    rec.emplace("label", CborValue("Signing PIN"));
+    rec.emplace("kind", CborValue("sign"));
+    rec.emplace("state", CborValue("operational"));
+    rec.emplace("canChange", CborValue(true));
+    rec.emplace("unblockable", CborValue(false));
+    rec.emplace("activatable", CborValue(false));
+    rec.emplace("recovery", CborValue("none"));
+    CborValue::Array protects;
+    protects.push_back(CborValue(std::vector<std::uint8_t>(32, 0x11)));
+    rec.emplace("protects", CborValue(std::move(protects)));
+    return rec;
+}
+
+std::optional<CredentialRecord> decodeOneRecord(CborValue::Map rec)
+{
+    CborValue::Array records;
+    records.push_back(CborValue(std::move(rec)));
+    CborValue::Map result;
+    result.emplace("kind", CborValue("Credentials"));
+    CborValue::Map credResult;
+    credResult.emplace("outcome", CborValue("ok"));
+    credResult.emplace("blocked", CborValue(false));
+    result.emplace("result", CborValue(std::move(credResult)));
+    result.emplace("records", CborValue(std::move(records)));
+    CborValue::Map event;
+    event.emplace("t", CborValue("OpResultReady"));
+    event.emplace("op", CborValue::uint(7));
+    event.emplace("result", CborValue(std::move(result)));
+    const auto decoded = parseEvent(CborValue(std::move(event)).encode(), {});
+    if (!decoded.has_value()) {
+        return std::nullopt;
+    }
+    const auto* ready = std::get_if<OpResultReady>(&decoded->event);
+    if (ready == nullptr) {
+        return std::nullopt;
+    }
+    const auto* credentials = std::get_if<CredentialsResult>(&ready->result);
+    if (credentials == nullptr || credentials->records.size() != 1) {
+        return std::nullopt;
+    }
+    return credentials->records.front();
 }
 
 // Every cert-info key is required, this one included: an entry without it is
@@ -383,6 +503,196 @@ TEST(ClientCodec, AnUnknownKeyTypeDecodesAsOther)
     const auto ci = decodeOneCert(std::move(cert));
     ASSERT_TRUE(ci.has_value());
     EXPECT_EQ(ci->keyType, LibreSCRS::Agent::KeyType::Other);
+}
+
+// How a certificate is tied to a key is required: a decoder that read
+// "absent" as "noKey" would hide that the agent is older than this client.
+TEST(ClientCodec, CertInfoWithoutPairingIsRejected)
+{
+    ASSERT_TRUE(decodeOneCert(fullCertInfoMap()).has_value()) << "control: the complete map decodes";
+    auto cert = fullCertInfoMap();
+    cert.erase("pairing");
+    EXPECT_FALSE(decodeOneCert(std::move(cert)).has_value());
+    auto wrongType = fullCertInfoMap();
+    wrongType.insert_or_assign("pairing", CborValue(true));
+    EXPECT_FALSE(decodeOneCert(std::move(wrongType)).has_value()) << "a bool is not a pairing";
+}
+
+// The keys of the listing are required in both listing shapes, the reply and
+// the operation's result: without them a client cannot tell a card with no
+// key from an agent that never sends one.
+TEST(ClientCodec, CertListWithoutKeysIsRejected)
+{
+    CborValue::Map reply;
+    reply.emplace("t", CborValue("Reply"));
+    reply.emplace("req", CborValue::uint(4));
+    reply.emplace("certs", CborValue(CborValue::Array{}));
+    EXPECT_FALSE(parseReply(CborValue(reply).encode(), {}).has_value());
+    reply.emplace("keys", CborValue(CborValue::Array{}));
+    EXPECT_TRUE(parseReply(CborValue(std::move(reply)).encode(), {}).has_value()) << "control";
+
+    CborValue::Map result;
+    result.emplace("kind", CborValue("Certificates"));
+    result.emplace("certs", CborValue(CborValue::Array{}));
+    CborValue::Map event;
+    event.emplace("t", CborValue("OpResultReady"));
+    event.emplace("op", CborValue::uint(7));
+    event.emplace("result", CborValue(result));
+    EXPECT_FALSE(parseEvent(CborValue(event).encode(), {}).has_value());
+    result.emplace("keys", CborValue(CborValue::Array{}));
+    event.insert_or_assign("result", CborValue(std::move(result)));
+    EXPECT_TRUE(parseEvent(CborValue(std::move(event)).encode(), {}).has_value()) << "control";
+}
+
+// A pairing a newer agent appended reads as "noKey", and the key identity it
+// came with is dropped: never a key on offer this client cannot judge.
+TEST(ClientCodec, UnknownPairingTokenReadsAsNoKey)
+{
+    auto cert = fullCertInfoMap();
+    cert.insert_or_assign("pairing", CborValue("provenTwice"));
+    const auto decoded = decodeOneCert(std::move(cert));
+    ASSERT_TRUE(decoded.has_value()) << "an unknown token is no reason to fail the listing";
+    EXPECT_EQ(decoded->pairing, LibreSCRS::Agent::CertPairing::NoKey);
+    EXPECT_FALSE(decoded->keyIdentity.has_value()) << "no key is named for a certificate that offers none";
+
+    for (const char* token : {"noKey", "keyMismatch"}) {
+        auto named = fullCertInfoMap();
+        named.insert_or_assign("pairing", CborValue(token));
+        EXPECT_FALSE(decodeOneCert(std::move(named)).has_value())
+            << "an agent that says " << token << " and names a key contradicts itself";
+        auto bare = fullCertInfoMap();
+        bare.insert_or_assign("pairing", CborValue(token));
+        bare.erase("keyIdentity");
+        const auto ok = decodeOneCert(std::move(bare));
+        ASSERT_TRUE(ok.has_value()) << token;
+        EXPECT_EQ(LibreSCRS::Agent::certPairingToken(ok->pairing), token);
+    }
+    auto declaredWithout = fullCertInfoMap();
+    declaredWithout.insert_or_assign("pairing", CborValue("cardDeclared"));
+    declaredWithout.erase("keyIdentity");
+    const auto unresolved = decodeOneCert(std::move(declaredWithout));
+    ASSERT_TRUE(unresolved.has_value()) << "a pair the agent could not resolve to one key names none";
+    EXPECT_EQ(unresolved->pairing, LibreSCRS::Agent::CertPairing::CardDeclared);
+    EXPECT_FALSE(unresolved->keyIdentity.has_value());
+}
+
+// A protection a newer agent appended reads as "unknown" -- a key that is
+// described and never used -- and the PIN it named is dropped with it.
+TEST(ClientCodec, UnknownProtectionTokenReadsAsUnknown)
+{
+    ASSERT_TRUE(decodeOneKey(fullKeyInfoMap()).has_value()) << "control: the complete map decodes";
+    auto key = fullKeyInfoMap();
+    key.insert_or_assign("protection", CborValue("biometric"));
+    const auto decoded = decodeOneKey(std::move(key));
+    ASSERT_TRUE(decoded.has_value()) << "an unknown token is no reason to fail the listing";
+    EXPECT_EQ(decoded->protection, LibreSCRS::Agent::KeyProtectionKind::Unknown);
+    EXPECT_FALSE(decoded->pinId.has_value());
+
+    auto missing = fullKeyInfoMap();
+    missing.erase("protection");
+    EXPECT_FALSE(decodeOneKey(std::move(missing)).has_value()) << "the protection is required";
+}
+
+// A key identity is 32 bytes wherever it appears; any other length is a
+// malformed record, never a shorter key.
+TEST(ClientCodec, KeyIdentityOfWrongLengthIsRejected)
+{
+    for (const std::size_t length : {std::size_t{0}, std::size_t{31}, std::size_t{33}}) {
+        auto cert = fullCertInfoMap();
+        cert.insert_or_assign("keyIdentity", CborValue(std::vector<std::uint8_t>(length, 0x11)));
+        EXPECT_FALSE(decodeOneCert(std::move(cert)).has_value()) << "cert-info, length " << length;
+
+        auto key = fullKeyInfoMap();
+        key.insert_or_assign("keyIdentity", CborValue(std::vector<std::uint8_t>(length, 0x11)));
+        EXPECT_FALSE(decodeOneKey(std::move(key)).has_value()) << "key-info, length " << length;
+
+        auto rec = fullCredRecordMap();
+        CborValue::Array protects;
+        protects.push_back(CborValue(std::vector<std::uint8_t>(length, 0x11)));
+        rec.insert_or_assign("protects", CborValue(std::move(protects)));
+        EXPECT_FALSE(decodeOneRecord(std::move(rec)).has_value()) << "cred-record protects, length " << length;
+    }
+    ASSERT_TRUE(decodeOneRecord(fullCredRecordMap()).has_value()) << "control: the complete record decodes";
+    auto withoutProtects = fullCredRecordMap();
+    withoutProtects.erase("protects");
+    EXPECT_FALSE(decodeOneRecord(std::move(withoutProtects)).has_value()) << "protects is required";
+    auto keyWithout = fullKeyInfoMap();
+    keyWithout.erase("keyIdentity");
+    EXPECT_FALSE(decodeOneKey(std::move(keyWithout)).has_value()) << "a key record always names its key";
+}
+
+// A key names its PIN exactly when a PIN protects it.
+TEST(ClientCodec, PinIdPresentIffProtectionIsPin)
+{
+    const auto withPin = decodeOneKey(fullKeyInfoMap());
+    ASSERT_TRUE(withPin.has_value());
+    EXPECT_EQ(withPin->protection, LibreSCRS::Agent::KeyProtectionKind::Pin);
+    EXPECT_EQ(withPin->pinId, std::optional<std::string>{"0x92@app"});
+
+    auto pinWithoutId = fullKeyInfoMap();
+    pinWithoutId.erase("pinId");
+    EXPECT_FALSE(decodeOneKey(std::move(pinWithoutId)).has_value()) << "a PIN-protected key without its PIN";
+
+    for (const char* token : {"none", "unknown"}) {
+        auto named = fullKeyInfoMap();
+        named.insert_or_assign("protection", CborValue(token));
+        EXPECT_FALSE(decodeOneKey(std::move(named)).has_value()) << token << " with a PIN named";
+        auto bare = fullKeyInfoMap();
+        bare.insert_or_assign("protection", CborValue(token));
+        bare.erase("pinId");
+        EXPECT_TRUE(decodeOneKey(std::move(bare)).has_value()) << token << " without a PIN";
+    }
+}
+
+// Every key-info key survives the client decode, the optional guidance pair
+// included.
+TEST(ClientCodec, CertListReplyCarriesTheKeys)
+{
+    CertListReply certList;
+    certList.certs.push_back(makeSampleCertInfo());
+    KeyInfo described = makeSampleKeyInfo();
+    described.keyIdentity = sampleKeyIdentity(0x22);
+    described.protection = LibreSCRS::Agent::KeyProtectionKind::None;
+    described.pinId.reset();
+    described.activationGuidanceKey.reset();
+    described.activationGuidanceFallback.reset();
+    certList.keys = {makeSampleKeyInfo(), described};
+    expectReplyRoundTrip(4, certList, [](std::uint64_t r, const CertListReply& a) { return makeReply(r, a); });
+    CertListResult result;
+    result.certs = certList.certs;
+    result.keys = certList.keys;
+    expectEventRoundTrip(OpResultReady{22, result});
+}
+
+// A PIN's state once a mutation is over survives the client decode, and its
+// absence stays absent.
+TEST(ClientCodec, CredResultCarriesThePinStateAfter)
+{
+    CredentialsResult failed;
+    failed.result.outcome = CredentialOutcome::KeyActivationFailed;
+    failed.result.pinStateAfter = "operational";
+    expectEventRoundTrip(OpResultReady{27, failed});
+    failed.result.pinStateAfter.reset();
+    expectEventRoundTrip(OpResultReady{28, failed});
+}
+
+// unblockedBy names the PIN that unblocks this one exactly when it can be
+// unblocked.
+TEST(ClientCodec, UnblockedByPresentIffUnblockable)
+{
+    auto unblockable = fullCredRecordMap();
+    unblockable.insert_or_assign("unblockable", CborValue(true));
+    unblockable.insert_or_assign("unblockedBy", CborValue("0x93"));
+    const auto decoded = decodeOneRecord(std::move(unblockable));
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->unblockedBy, std::optional<std::string>{"0x93"});
+
+    auto withoutPuk = fullCredRecordMap();
+    withoutPuk.insert_or_assign("unblockable", CborValue(true));
+    EXPECT_FALSE(decodeOneRecord(std::move(withoutPuk)).has_value()) << "unblockable without the PIN that unblocks";
+    auto stray = fullCredRecordMap();
+    stray.insert_or_assign("unblockedBy", CborValue("0x93"));
+    EXPECT_FALSE(decodeOneRecord(std::move(stray)).has_value()) << "a PUK named for a PIN that is not unblockable";
 }
 
 // The EC arm of public-key is served now, at fixed width.

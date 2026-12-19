@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include <LibreSCRS/Agent/pkcs11/pkcs11.h>
@@ -49,6 +50,8 @@ struct CertEntry
     std::string holderName;          ///< The subject CN alone; empty when the cert has none.
     std::vector<std::uint8_t> ckaId; ///< CKA_ID shared by the cert + key pair: the agent's
                                      ///< keyId (the card's own PKCS#15 iD).
+    /// The identity of the key the certificate offers: what every raw call names.
+    LibreSCRS::Agent::KeyIdentityBytes keyIdentity{};
     bool signingCapable = false;     ///< Paired on-card key + signing-suitable keyUsage.
     bool canSign = false;            ///< Agent can drive an on-card signature with this key.
     bool canDecrypt = false;         ///< Agent can drive on-card RSA decryption with this key.
@@ -124,17 +127,29 @@ struct ReaderState
     return std::string{readerName};
 }
 
+/// @brief The key a certificate offers, as the listing's record of that key
+///        describes it.
+struct NeutralKey
+{
+    LibreSCRS::Agent::KeyIdentityBytes identity{};
+    bool activationPending = false; ///< The card reports the key is not yet usable.
+    bool activatable = false;       ///< The agent can make it usable, and it is on offer.
+    bool canSignPss = false;        ///< The agent signs RSA-PSS with the key (meaningful for RSA only).
+};
+
 /// @brief One certificate as a transport decodes it from its wire, before any
 ///        PKCS#11 decision is made about it.
 struct NeutralCert
 {
     std::string certId;
     std::vector<std::uint8_t> keyId; ///< The key's CKA_ID as the card (or the agent) names it.
+    /// The key the certificate offers. Empty when its pairing offers none, or
+    /// when the listing has no record of the key it names.
+    std::optional<NeutralKey> key;
     LibreSCRS::Agent::KeyType keyType = LibreSCRS::Agent::KeyType::Other;
     std::uint32_t keyBits = 0;
     bool signingCapable = false;    ///< Paired on-card key + signing-suitable keyUsage.
     bool canDerive = false;         ///< The agent derives with the key (meaningful for EC only).
-    bool canSignPss = false;        ///< The agent signs RSA-PSS with the key (meaningful for RSA only).
     std::uint32_t keyUsageBits = 0; ///< RFC 5280 KeyUsage, bit n = ordinal n.
     bool alwaysAuthenticate = false;
     std::string subjectCn; ///< Empty when the subject carries no CN.
@@ -148,16 +163,18 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
 ///        every transport applies, so a card offers the same mechanisms on
 ///        every platform.
 ///
-/// - Only a key that signs, or an EC key the agent derives with, enters the
-///   token at all (nullopt otherwise).
+/// - Only a certificate that offers a key enters the token, and only when that
+///   key signs or is an EC key the agent derives with (nullopt otherwise):
+///   a raw call names the key, so a certificate without one is no pair.
 /// - Signing is driveable for a card that needs no secret before reading or
-///   asks for its CAN (@p preAuth None or Can).
+///   asks for its CAN (@p preAuth None or Can), and for a key the card reports
+///   as not yet usable only when the agent can activate it.
 /// - Decryption: an RSA key, on a card needing no pre-read secret (the family
 ///   whose plugins decipher), whose KeyUsage permits key or data encipherment.
 /// - A card that asks for its CAN hashes on the card: its RSA key signs the
 ///   message, not a caller-built DigestInfo.
 /// - Derivation: an EC key the agent derives with.
-/// - RSA-PSS: an RSA key the agent reports the capability for, that signs here
+/// - RSA-PSS: an RSA key whose record reports the capability, that signs here
 ///   and whose card does not hash the message itself -- the agent pads a block
 ///   only for a card that signs a caller-built one.
 /// - The label is the subject CN, the certificate id when there is none.
@@ -167,10 +184,14 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
     using LibreSCRS::Agent::KeyType;
     using LibreSCRS::Agent::Wire::PreReadAuth;
     const bool derives = cert.canDerive && cert.keyType == KeyType::Ec;
-    if (!cert.signingCapable && !derives) {
+    if (!cert.key || (!cert.signingCapable && !derives)) {
         return std::nullopt;
     }
-    const bool canDriveSigning = preAuth == PreReadAuth::None || preAuth == PreReadAuth::Can;
+    const NeutralKey& key = *cert.key;
+    // A key that is not usable yet signs only if the agent can activate it
+    // first; otherwise C_SignInit refuses it before any PIN is asked for.
+    const bool usable = !key.activationPending || key.activatable;
+    const bool canDriveSigning = (preAuth == PreReadAuth::None || preAuth == PreReadAuth::Can) && usable;
     const bool canDriveDecrypt = preAuth == PreReadAuth::None;
     const bool isRsa = cert.keyType == KeyType::Rsa;
     const bool keyUsagePermitsDecrypt = (cert.keyUsageBits & (kKeyEnciphermentBit | kDataEnciphermentBit)) != 0;
@@ -179,6 +200,7 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
     entry.certId = cert.certId;
     entry.signingCapable = cert.signingCapable;
     entry.ckaId = cert.keyId;
+    entry.keyIdentity = key.identity;
     entry.keyType = cert.keyType;
     entry.keyBits = cert.keyBits;
     entry.holderName = cert.subjectCn;
@@ -190,7 +212,7 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
     // canSign also holds for a card that hashes the message itself, which
     // signs no caller-built block: without the last term such a key would
     // offer RSA-PSS on the agent's word alone.
-    entry.canSignPss = isRsa && cert.canSignPss && entry.canSign && !entry.signsHashOnCard;
+    entry.canSignPss = isRsa && key.canSignPss && entry.canSign && !entry.signsHashOnCard;
     entry.alwaysAuthenticate = cert.alwaysAuthenticate;
     return entry;
 }
@@ -263,7 +285,9 @@ struct Object
     CK_OBJECT_CLASS cls = CKO_DATA;
     std::vector<std::uint8_t> ckaId;
     std::string label;
-    std::string certId; ///< Owning cert id (for lazy CKA_VALUE / agent calls).
+    std::string certId; ///< Owning cert id (for the lazy CKA_VALUE).
+    /// The key of the pair: what the raw calls and the public key are asked by.
+    LibreSCRS::Agent::KeyIdentityBytes keyIdentity{};
     /// Key objects: RSA or EC.
     LibreSCRS::Agent::KeyType keyType = LibreSCRS::Agent::KeyType::Other;
     std::uint32_t keyBits = 0;       ///< Key objects: RSA modulus bits, or 256/384/521.

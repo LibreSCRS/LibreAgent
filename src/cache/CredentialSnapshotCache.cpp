@@ -37,8 +37,9 @@ void cleanseRecord(CredentialRecord& record) noexcept
     cleanse(record.recovery);
     cleanse(record.blockedGuidanceKey);
     cleanse(record.blockedGuidanceFallback);
-    cleanse(record.keyActivationGuidanceKey);
-    cleanse(record.keyActivationGuidanceFallback);
+    cleanse(record.unblockedBy);
+    cleanse(record.pinPluginId);
+    record.protects.clear();
 }
 
 } // namespace
@@ -59,6 +60,10 @@ void CredentialSnapshotCache::scrub(Entry& entry) noexcept
         cleanseRecord(record);
     }
     entry.snapshot.records.clear();
+    for (auto& key : entry.snapshot.keys) {
+        cleanse(key.pluginId);
+    }
+    entry.snapshot.keys.clear();
     entry.snapshot.version = 0;
 }
 

@@ -70,4 +70,23 @@ TEST(FailureCopy, ResolutionOrder)
     }
 }
 
+// Code 21 has one sentence every client shows as it is: general, because the
+// code covers more than one cause (a key not yet activated, a PIN still in its
+// transport state or one that must be changed, each a step this software does
+// not offer here). The cause is the notice's to name, never the code's.
+TEST(FailureCopy, KeyNotActiveHasItsGeneralSentence)
+{
+    const QString sentence = errorCodeSentence(ErrorCode::KeyNotActive);
+    EXPECT_EQ(sentence, QStringLiteral("The key cannot be used until a step that this software does not offer for "
+                                       "it has been completed."));
+    EXPECT_FALSE(sentence.contains(QStringLiteral("activat"), Qt::CaseInsensitive))
+        << "the sentence of the code must not name one of its causes";
+    // Not the default: a code without a sentence of its own answers none, so
+    // the client's catalog decides it.
+    EXPECT_TRUE(errorCodeSentence(ErrorCode::None).isEmpty());
+    EXPECT_TRUE(errorCodeSentence(ErrorCode::CommunicationError).isEmpty());
+    EXPECT_TRUE(errorCodeSentence(static_cast<ErrorCode>(200)).isEmpty());
+    EXPECT_TRUE(errorCodeSentence(ErrorCode::EntryExpired).isEmpty());
+}
+
 } // namespace

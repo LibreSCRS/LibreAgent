@@ -8,6 +8,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,25 @@ namespace {
 // model is required to answer differently -- so the bit is scripted, not
 // assumed.
 constexpr std::uint32_t kCapPki = 1U << 1;
+
+// The key a fake certificate offers, by identity: fixed per certId, so a
+// request that names it finds the certificate again.
+LibreSCRS::Agent::KeyIdentityBytes fakeKeyIdentity(const std::string& certId)
+{
+    LibreSCRS::Agent::KeyIdentityBytes id{};
+    for (std::size_t i = 0; i < id.size(); ++i) {
+        const auto c =
+            certId.empty() ? 0U : static_cast<unsigned>(static_cast<unsigned char>(certId[i % certId.size()]));
+        id[i] = static_cast<std::uint8_t>(c ^ i);
+    }
+    return id;
+}
+
+bool namesKeyOf(const std::vector<std::uint8_t>& key, const std::string& certId)
+{
+    const auto id = fakeKeyIdentity(certId);
+    return std::ranges::equal(key, id);
+}
 
 void sleepFor(std::chrono::milliseconds d)
 {
@@ -124,7 +144,53 @@ void FakeSocketAgent::setSignsRsaPss(const std::string& certId, bool on)
     for (auto& r : m_readers) {
         for (auto& c : r.certs) {
             if (c.certId == certId)
+                c.canSignPss = c.keySignsPss = on;
+        }
+    }
+}
+
+void FakeSocketAgent::setCertInfoSignsRsaPss(const std::string& certId, bool on)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
                 c.canSignPss = on;
+        }
+    }
+}
+
+void FakeSocketAgent::setKeyActivation(const std::string& certId, bool activationPending, bool activatable)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId) {
+                c.activationPending = activationPending;
+                c.activatable = activatable;
+            }
+        }
+    }
+}
+
+void FakeSocketAgent::setOffersNoKey(const std::string& certId)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.offersKey = false;
+        }
+    }
+}
+
+void FakeSocketAgent::setKeyRecordMissing(const std::string& certId)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.keyRecordListed = false;
         }
     }
 }
@@ -212,6 +278,34 @@ std::vector<std::uint8_t> FakeSocketAgent::lastSignInput() const
 {
     const std::lock_guard lock{m_mutex};
     return m_lastSignInput;
+}
+
+std::vector<std::uint8_t> FakeSocketAgent::lastKey(Call call) const
+{
+    const std::lock_guard lock{m_mutex};
+    const auto it = m_lastKeys.find(call);
+    return it == m_lastKeys.end() ? std::vector<std::uint8_t>{} : it->second;
+}
+
+void FakeSocketAgent::recordKey(Call call, const std::vector<std::uint8_t>& key)
+{
+    const std::lock_guard lock{m_mutex};
+    m_lastKeys[call] = key;
+}
+
+// Scans every reader's certificates and answers before any lease check,
+// which the real agent does not do: it resolves the key on the addressed
+// card, inside the caller's lease. Suites must not assert on that order.
+bool FakeSocketAgent::servesKey(const std::vector<std::uint8_t>& key) const
+{
+    const std::lock_guard lock{m_mutex};
+    for (const auto& r : m_readers) {
+        for (const auto& c : r.certs) {
+            if (c.offersKey && namesKeyOf(key, c.certId))
+                return true;
+        }
+    }
+    return false;
 }
 
 std::string FakeSocketAgent::lastSignMechanism() const
@@ -422,10 +516,16 @@ W::StateReply FakeSocketAgent::buildState() const
     return reply;
 }
 
-std::vector<W::CertInfo> FakeSocketAgent::buildCerts(const std::string& card) const
+std::vector<std::uint8_t> FakeSocketAgent::keyIdentityOf(const std::string& certId)
+{
+    const auto id = fakeKeyIdentity(certId);
+    return {id.begin(), id.end()};
+}
+
+W::CertListResult FakeSocketAgent::buildListing(const std::string& card) const
 {
     const std::lock_guard lock{m_mutex};
-    std::vector<W::CertInfo> out;
+    W::CertListResult out;
     for (const auto& r : m_readers) {
         if (r.card != card)
             continue;
@@ -441,13 +541,35 @@ std::vector<W::CertInfo> FakeSocketAgent::buildCerts(const std::string& card) co
             ci.keyBits = c.keyBits;
             ci.canDerive = c.canDerive;
             ci.canSignPss = c.canSignPss;
+            ci.pairing = c.offersKey ? LibreSCRS::Agent::CertPairing::Proven : LibreSCRS::Agent::CertPairing::NoKey;
+            if (c.offersKey)
+                ci.keyIdentity = fakeKeyIdentity(c.certId);
             // The subject CN is the label the module shows, and it rides the
             // grouped `fields` dict rather than a field of its own -- the same
             // shape the bus surface uses, so the two clients read one place.
             // An empty CN is a subject without one, and is left out.
             if (!c.subjectCn.empty())
                 ci.fields["subject"]["cn"] = W::CertField{"subject.cn", "Subject", c.subjectCn};
-            out.push_back(std::move(ci));
+            out.certs.push_back(std::move(ci));
+
+            // The card's key behind the certificate, listed whether or not the
+            // certificate offers it, as the agent lists every key it describes.
+            if (!c.keyRecordListed)
+                continue;
+            W::KeyInfo ki;
+            ki.keyIdentity = fakeKeyIdentity(c.certId);
+            ki.label = c.subjectCn;
+            ki.keyType = c.keyType;
+            ki.keyBits = c.keyBits;
+            ki.canSign = c.signingCapable;
+            ki.canDerive = c.canDerive;
+            ki.canSignPss = c.keySignsPss;
+            ki.alwaysAuthenticate = c.alwaysAuthenticate;
+            ki.protection = LibreSCRS::Agent::KeyProtectionKind::None;
+            ki.activationPending = c.activationPending;
+            ki.activatable = c.activatable;
+            ki.cardId = c.keyId;
+            out.keys.push_back(std::move(ki));
         }
     }
     return out;
@@ -529,7 +651,7 @@ bool FakeSocketAgent::answer(int fd, const W::RequestEnvelope& env)
             if (!send(W::toCbor(W::CardAdded{stray})))
                 return false;
         }
-        if (!send(W::toCbor(W::OpResultReady{op, W::CertListResult{buildCerts(rc->card)}})))
+        if (!send(W::toCbor(W::OpResultReady{op, buildListing(rc->card)})))
             return false;
         return send(W::toCbor(W::OpFinished{op, Operations::OperationStatus::Ok, ErrorCode::None, {}, {}}));
     }
@@ -553,15 +675,19 @@ bool FakeSocketAgent::answer(int fd, const W::RequestEnvelope& env)
 
     if (const auto* pk = std::get_if<W::PkPublicKey>(&env.body)) {
         applyScript(Call::PkPublicKey);
+        recordKey(Call::PkPublicKey, pk->key);
         if (const auto e = scriptedFailure(Call::PkPublicKey))
             return refuse(*e);
+        // A key no served certificate offers is not one this agent knows.
+        if (!servesKey(pk->key))
+            return refuse(W::SyncError::KeyNotFound);
         std::optional<W::PublicKeyReply> ec;
         bool ecWithoutPoint = false;
         {
             const std::lock_guard lock{m_mutex};
             for (const auto& r : m_readers) {
                 for (const auto& c : r.certs) {
-                    if (c.certId != pk->cert || c.keyType != KeyType::Ec)
+                    if (!namesKeyOf(pk->key, c.certId) || c.keyType != KeyType::Ec)
                         continue;
                     if (c.ecPointSeated)
                         ec = W::PublicKeyReply{W::EcPublicKey{c.crv, c.ecX, c.ecY}};
@@ -613,8 +739,11 @@ bool FakeSocketAgent::answer(int fd, const W::RequestEnvelope& env)
 
     if (const auto* sr = std::get_if<W::PkSignRaw>(&env.body)) {
         applyScript(Call::PkSignRaw);
+        recordKey(Call::PkSignRaw, sr->key);
         if (const auto e = scriptedFailure(Call::PkSignRaw))
             return refuse(*e);
+        if (!servesKey(sr->key))
+            return refuse(W::SyncError::KeyNotFound);
         // The canned signature is a constant, but what arrived is recorded:
         // a canned answer alone would pass even if the module had sent the
         // wrong bytes, so the suite asserts the INPUT, not only the output.
@@ -631,16 +760,21 @@ bool FakeSocketAgent::answer(int fd, const W::RequestEnvelope& env)
 
     if (const auto* dec = std::get_if<W::PkDecrypt>(&env.body)) {
         applyScript(Call::PkDecrypt);
+        recordKey(Call::PkDecrypt, dec->key);
         if (const auto e = scriptedFailure(Call::PkDecrypt))
             return refuse(*e);
-        (void)dec;
+        if (!servesKey(dec->key))
+            return refuse(W::SyncError::KeyNotFound);
         return send(W::makeReply(env.req, W::RawSignatureReply{kCannedPlain}));
     }
 
     if (const auto* dv = std::get_if<W::PkDerive>(&env.body)) {
         applyScript(Call::PkDerive);
+        recordKey(Call::PkDerive, dv->key);
         if (const auto e = scriptedFailure(Call::PkDerive))
             return refuse(*e);
+        if (!servesKey(dv->key))
+            return refuse(W::SyncError::KeyNotFound);
         std::function<std::vector<std::uint8_t>(const W::PkDerive&)> responder;
         {
             const std::lock_guard lock{m_mutex};

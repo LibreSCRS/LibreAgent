@@ -96,6 +96,11 @@ struct SocketContractTraits
     {
         return "certid-1";
     }
+    // The double offers each certificate's key under an identity fixed per certId.
+    static LibreSCRS::Agent::KeyIdentityBytes keyIdentity()
+    {
+        return LibreSCRS::Agent::keyIdentityFrom(T::FakeSocketAgent::keyIdentityOf(certId())).value();
+    }
     // The carded addReader() names every reader alike.
     static std::string readerName()
     {
@@ -242,6 +247,9 @@ private:
         }
         h->fake->start();
         h->impl = std::make_unique<P::SocketAgentClient>(h->fake->path(), kFastBudgets);
+        // A module lists the slots before it touches a key: the listing is
+        // where this client learns the identity each certificate's key has.
+        static_cast<void>(h->impl->snapshot());
         return h;
     }
 };

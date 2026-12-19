@@ -401,25 +401,29 @@ AgentOperation* AgentCard::managePin(const QString& pinId, PinVerb verb, const M
     request.pinId = pinId;
     request.verb = tokenString(detail::toToken(verb));
     // activateKey is legal on the wire only paired with ActivatePin (see
-    // ManagePinOptions's doc comment) -- every other verb sends no options at
-    // all, regardless of what the caller passed in. A caller that set
-    // activateKey=true for a verb it does not apply to gets no options sent
-    // (the mutation still proceeds) rather than a local CallError -- but it is
-    // a caller-argument-shape mistake, the same class startOperation() refuses
-    // loudly for signBatch's document count above, so it is at least traced.
+    // ManagePinOptions's doc comment), and only names something when it is
+    // set -- every other request sends no options at all, regardless of what
+    // the caller passed in. A caller that named a key for a verb it does not
+    // apply to gets no options sent (the mutation still proceeds) rather than
+    // a local CallError -- but it is a caller-argument-shape mistake, the same
+    // class startOperation() refuses loudly for signBatch's document count
+    // above, so it is at least traced.
     if (verb == PinVerb::ActivatePin) {
-        request.options.insert(QStringLiteral("activateKey"), options.activateKey);
-    } else if (options.activateKey) {
+        if (!options.activateKey.isEmpty()) {
+            request.options.insert(QStringLiteral("activateKey"), options.activateKey);
+        }
+    } else if (!options.activateKey.isEmpty()) {
         qCWarning(lcAgentCard) << "managePin: activateKey is only meaningful with PinVerb::ActivatePin for" << d->id
                                << "-- ignored, not sent, for this verb";
     }
     return startOperation(std::move(request));
 }
 
-AgentOperation* AgentCard::activateSigningKey()
+AgentOperation* AgentCard::activateSigningKey(const QByteArray& keyIdentity)
 {
     OperationRequest request;
     request.method = OperationRequest::Method::ActivateSigningKey;
+    request.keyIdentity = keyIdentity;
     return startOperation(std::move(request));
 }
 

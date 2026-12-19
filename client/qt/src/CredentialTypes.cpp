@@ -2,7 +2,12 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include <LibreSCRS/AgentClient/CredentialTypes.h>
 
+#include "KeyRecords.h"
+
+#include <QByteArray>
+#include <QList>
 #include <QSet>
+#include <QVariant>
 
 namespace LibreSCRS::AgentClient {
 namespace {
@@ -106,13 +111,11 @@ CredentialRecord CredentialRecord::fromVariantMap(const QVariantMap& m)
         QStringLiteral("can_change"),
         QStringLiteral("unblockable"),
         QStringLiteral("activatable"),
-        QStringLiteral("key_activation_pending"),
-        QStringLiteral("key_activatable"),
         QStringLiteral("recovery"),
+        QStringLiteral("protects"),
+        QStringLiteral("unblocked_by"),
         QStringLiteral("blocked_guidance_key"),
         QStringLiteral("blocked_guidance_fallback"),
-        QStringLiteral("key_activation_guidance_key"),
-        QStringLiteral("key_activation_guidance_fallback"),
     };
 
     CredentialRecord r;
@@ -128,13 +131,14 @@ CredentialRecord CredentialRecord::fromVariantMap(const QVariantMap& m)
     r.canChange = m.value(QStringLiteral("can_change")).toBool();
     r.unblockable = m.value(QStringLiteral("unblockable")).toBool();
     r.activatable = m.value(QStringLiteral("activatable")).toBool();
-    r.keyActivationPending = m.value(QStringLiteral("key_activation_pending")).toBool();
-    r.keyActivatable = m.value(QStringLiteral("key_activatable")).toBool();
     r.recovery = recoveryFrom(m.value(QStringLiteral("recovery")).toString());
+    // The shape is checked where a transport hands the record over
+    // (credentialRecordIsWellFormed, KeyRecords.h); a value of another shape
+    // reaching this public parser reads as protecting nothing.
+    r.protects = byteArrayList(m.value(QStringLiteral("protects"))).value_or(QList<QByteArray>{});
+    r.unblockedBy = optStr(m, "unblocked_by");
     r.blockedGuidanceKey = optStr(m, "blocked_guidance_key");
     r.blockedGuidanceFallback = optStr(m, "blocked_guidance_fallback");
-    r.keyActivationGuidanceKey = optStr(m, "key_activation_guidance_key");
-    r.keyActivationGuidanceFallback = optStr(m, "key_activation_guidance_fallback");
     r.extra = leftover(m, kConsumed);
     return r;
 }
@@ -145,12 +149,16 @@ PinResult PinResult::fromVariantMap(const QVariantMap& m)
         QStringLiteral("outcome"),
         QStringLiteral("retries_left"),
         QStringLiteral("blocked"),
+        QStringLiteral("pin_state_after"),
     };
 
     PinResult r;
     r.outcome = outcomeFrom(m.value(QStringLiteral("outcome")).toString());
     r.retriesLeft = optInt(m, "retries_left");
     r.blocked = m.value(QStringLiteral("blocked")).toBool();
+    if (const auto state = optStr(m, "pin_state_after")) {
+        r.pinStateAfter = stateFrom(*state);
+    }
     r.extra = leftover(m, kConsumed);
     return r;
 }

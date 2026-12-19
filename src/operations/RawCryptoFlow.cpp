@@ -265,7 +265,7 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         const auto view = m_deps.cardViews.read(session, candidates, m_provider, m_deps.token);
         // Every refusal of the resolution is "no such key" here: this reply
         // has no name for a key two plugins read differently.
-        auto key = view ? view->resolveByCert(m_deps.certId)
+        auto key = view ? view->resolveByKey(m_deps.key)
                         : std::expected<ResolvedKey, KeyRefusal>{std::unexpected(KeyRefusal::NotFound)};
         if (!key) {
             return {.status = RawCryptoStatus::KeyNotFound, .key = std::nullopt};

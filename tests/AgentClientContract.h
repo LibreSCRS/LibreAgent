@@ -26,9 +26,11 @@
 //       // An owning harness whose client() is live for the harness's lifetime.
 //       struct Harness { AgentClient& client(); };
 //
-//       // A reader/card the agent serves, and the id of a cert on it.
+//       // A reader/card the agent serves, the id of a cert on it and the
+//       // identity of the key that cert offers.
 //       static std::string reader();
 //       static std::string certId();
+//       static LibreSCRS::Agent::KeyIdentityBytes keyIdentity();
 //       // That reader's display name, the subject CN of that cert, and the
 //       // token serial the card's handle yields (tokenSerialFor() over the
 //       // handle the double mints).
@@ -223,16 +225,16 @@ TYPED_TEST_P(AgentClientContract, WithNoAgentEveryCallIsDeviceRemoved)
     AgentClient& c = harness->client();
     const std::string reader = TypeParam::reader();
     const std::string certId = TypeParam::certId();
+    const auto key = TypeParam::keyIdentity();
     const std::vector<std::uint8_t> payload{0x01, 0x02, 0x03};
 
     EXPECT_EQ(c.login(reader).status, Status::DeviceRemoved);
     EXPECT_EQ(c.logout(reader), Status::DeviceRemoved);
     EXPECT_EQ(c.certDer(reader, certId).status, Status::DeviceRemoved);
-    EXPECT_EQ(c.publicKey(reader, certId, LibreSCRS::Agent::KeyType::Rsa), std::unexpected(Status::DeviceRemoved));
-    EXPECT_EQ(c.signRaw(reader, certId, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, payload).status,
-              Status::DeviceRemoved);
-    EXPECT_EQ(c.decrypt(reader, certId, payload).status, Status::DeviceRemoved);
-    EXPECT_EQ(c.derive(reader, certId, payload).status, Status::DeviceRemoved);
+    EXPECT_EQ(c.publicKey(reader, key, LibreSCRS::Agent::KeyType::Rsa), std::unexpected(Status::DeviceRemoved));
+    EXPECT_EQ(c.signRaw(reader, key, LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, payload).status, Status::DeviceRemoved);
+    EXPECT_EQ(c.decrypt(reader, key, payload).status, Status::DeviceRemoved);
+    EXPECT_EQ(c.derive(reader, key, payload).status, Status::DeviceRemoved);
     EXPECT_EQ(c.loginActive(reader), std::nullopt) << "no agent, no answer -- not \"logged out\"";
     EXPECT_TRUE(c.snapshot().readers.empty());
 }
@@ -264,7 +266,8 @@ TYPED_TEST_P(AgentClientContract, AServingAgentAnswersALease)
 }
 
 // ...and it really is the agent being talked to, not an empty answer that
-// happens to satisfy the shapes above: the reader and its signing cert arrive.
+// happens to satisfy the shapes above: the reader and its signing cert arrive,
+// the cert with the identity of the key it offers.
 TYPED_TEST_P(AgentClientContract, AServingAgentEnumeratesItsCard)
 {
     auto harness = TypeParam::serving();
@@ -279,6 +282,7 @@ TYPED_TEST_P(AgentClientContract, AServingAgentEnumeratesItsCard)
     EXPECT_TRUE(reader->hasCard);
     ASSERT_FALSE(reader->certs.empty()) << "the served card carries no certificate";
     EXPECT_EQ(reader->certs.front().certId, TypeParam::certId());
+    EXPECT_EQ(reader->certs.front().keyIdentity, TypeParam::keyIdentity());
 }
 
 // A loader tells two seated cards apart by their token's label and serial, so
@@ -387,10 +391,11 @@ TYPED_TEST_P(AgentClientContract, ASignWithoutALeaseIsNotLoggedIn)
     auto harness = TypeParam::refusingSign(Refusal::UserNotLoggedIn);
     ASSERT_NE(harness, nullptr);
     const std::vector<std::uint8_t> payload{0x30, 0x31};
-    EXPECT_EQ(harness->client()
-                  .signRaw(TypeParam::reader(), TypeParam::certId(), LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, payload)
-                  .status,
-              Status::UserNotLoggedIn);
+    EXPECT_EQ(
+        harness->client()
+            .signRaw(TypeParam::reader(), TypeParam::keyIdentity(), LibreSCRS::Agent::Mechanism::RsaPkcs1Sign, payload)
+            .status,
+        Status::UserNotLoggedIn);
 }
 
 // The facts a module builds a key object from arrive the same way on both
@@ -516,8 +521,11 @@ TYPED_TEST_P(AgentClientContract, AnEcKeyServesItsPoint)
 {
     auto harness = TypeParam::servingEcCert();
     ASSERT_NE(harness, nullptr);
+    // A module lists the certificates before it asks for a key: the listing
+    // is where a client learns the identity of each certificate's key.
+    static_cast<void>(harness->client().snapshot());
     const PublicKeyResult pk =
-        harness->client().publicKey(TypeParam::reader(), TypeParam::certId(), LibreSCRS::Agent::KeyType::Ec);
+        harness->client().publicKey(TypeParam::reader(), TypeParam::keyIdentity(), LibreSCRS::Agent::KeyType::Ec);
     ASSERT_TRUE(pk.has_value()) << "status " << static_cast<int>(pk.error());
     const auto* ec = std::get_if<LibreSCRS::Agent::Operations::EcPublicKey>(&*pk);
     ASSERT_NE(ec, nullptr) << "an EC key was served as RSA";
@@ -533,10 +541,11 @@ TYPED_TEST_P(AgentClientContract, ASignTheAgentRefusesAsInvalidIsInvalidInput)
     auto harness = TypeParam::refusingSign(Refusal::InvalidRequest);
     ASSERT_NE(harness, nullptr);
     const std::vector<std::uint8_t> digest(20, 0x01);
-    EXPECT_EQ(harness->client()
-                  .signRaw(TypeParam::reader(), TypeParam::certId(), LibreSCRS::Agent::Mechanism::EcdsaSign, digest)
-                  .status,
-              Status::InvalidInput);
+    EXPECT_EQ(
+        harness->client()
+            .signRaw(TypeParam::reader(), TypeParam::keyIdentity(), LibreSCRS::Agent::Mechanism::EcdsaSign, digest)
+            .status,
+        Status::InvalidInput);
 }
 
 // ...and a decryption refused the same way is InvalidInput as well.
@@ -545,7 +554,7 @@ TYPED_TEST_P(AgentClientContract, ADecryptTheAgentRefusesAsInvalidIsInvalidInput
     auto harness = TypeParam::refusingDecrypt(Refusal::InvalidRequest);
     ASSERT_NE(harness, nullptr);
     const std::vector<std::uint8_t> ciphertext(255, 0x01);
-    EXPECT_EQ(harness->client().decrypt(TypeParam::reader(), TypeParam::certId(), ciphertext).status,
+    EXPECT_EQ(harness->client().decrypt(TypeParam::reader(), TypeParam::keyIdentity(), ciphertext).status,
               Status::InvalidInput);
 }
 
@@ -563,7 +572,7 @@ TYPED_TEST_P(AgentClientContract, OnlyASigningMechanismIsSentAsASignature)
     for (const Mechanism m : {Mechanism::RsaPkcs1Sign, Mechanism::EcdsaSign, Mechanism::RsaPkcs1Decrypt,
                               Mechanism::EcdhDerive, Mechanism::Sha256RsaPkcs1Sign}) {
         const bool signs = LibreSCRS::Agent::signMechanismFromToken(LibreSCRS::Agent::mechanismToken(m)) == m;
-        const Status got = harness->client().signRaw(TypeParam::reader(), TypeParam::certId(), m, payload).status;
+        const Status got = harness->client().signRaw(TypeParam::reader(), TypeParam::keyIdentity(), m, payload).status;
         EXPECT_EQ(got, signs ? Status::UserNotLoggedIn : Status::NotSupported)
             << "mechanism " << static_cast<int>(m)
             << (signs ? " is a signature and was not sent" : " is not a signature and reached the agent");
@@ -580,21 +589,21 @@ TYPED_TEST_P(AgentClientContract, ADeriveAnswersTheSecretOrItsRefusal)
     {
         auto harness = TypeParam::servingEcCert();
         ASSERT_NE(harness, nullptr);
-        const BytesResult z = harness->client().derive(TypeParam::reader(), TypeParam::certId(), point);
+        const BytesResult z = harness->client().derive(TypeParam::reader(), TypeParam::keyIdentity(), point);
         EXPECT_EQ(z.status, Status::Ok);
         EXPECT_EQ(z.bytes, TypeParam::cannedSecret());
     }
     {
         auto harness = TypeParam::refusingDerive(Refusal::InvalidRequest);
         ASSERT_NE(harness, nullptr);
-        EXPECT_EQ(harness->client().derive(TypeParam::reader(), TypeParam::certId(), point).status,
+        EXPECT_EQ(harness->client().derive(TypeParam::reader(), TypeParam::keyIdentity(), point).status,
                   Status::InvalidInput);
     }
     {
         // Lease-gated like a signature: without one it is not logged in.
         auto harness = TypeParam::refusingDerive(Refusal::UserNotLoggedIn);
         ASSERT_NE(harness, nullptr);
-        EXPECT_EQ(harness->client().derive(TypeParam::reader(), TypeParam::certId(), point).status,
+        EXPECT_EQ(harness->client().derive(TypeParam::reader(), TypeParam::keyIdentity(), point).status,
                   Status::UserNotLoggedIn);
     }
 }

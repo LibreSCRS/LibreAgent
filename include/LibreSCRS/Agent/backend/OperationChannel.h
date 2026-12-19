@@ -3,6 +3,7 @@
 #pragma once
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h> // CardReadSnapshot
 #include <LibreSCRS/Agent/value/CertSnapshot.h>     // CertSnapshot
+#include <LibreSCRS/Agent/value/KeyRecord.h>        // CertificateListing
 #include <LibreSCRS/Agent/value/CredentialRecord.h> // CredentialOpResult, CredentialRecord
 #include <LibreSCRS/Agent/value/ErrorTaxonomy.h>    // ErrorCode
 #include <LibreSCRS/Agent/OperationPhase.h>         // OperationStatus
@@ -89,12 +90,12 @@ struct CredentialResult
 // for the credential-management surface (ManagePin / ActivateSigningKey /
 // ListCredentials share the one CredentialResult arm); other crypto growth routes
 // through Pkcs11Broker + Reply, never here.
-using ResultPayload = std::variant<CardReadSnapshot,          // ReadIdentity     -> Identity1.Result
-                                   std::vector<CertSnapshot>, // ReadCertificates -> Certificates1.Result
-                                   PhotoResult,               // GetPhoto         -> Photo1.Result
-                                   SignedArtifact,            // Sign             -> Sign1.Result
-                                   BatchSignResult,           // SignBatch        -> SignBatch1.Result
-                                   CredentialResult>;         // Credentials1     -> Credentials1.Result
+using ResultPayload = std::variant<CardReadSnapshot,   // ReadIdentity     -> Identity1.Result
+                                   CertificateListing, // ReadCertificates -> Certificates1.Result
+                                   PhotoResult,        // GetPhoto         -> Photo1.Result
+                                   SignedArtifact,     // Sign             -> Sign1.Result
+                                   BatchSignResult,    // SignBatch        -> SignBatch1.Result
+                                   CredentialResult>;  // Credentials1     -> Credentials1.Result
 
 // Per-operation emit-only channel the lifecycle core drives. Cancel rides
 // OperationState, so this surface is emit-only. The concrete backend impl

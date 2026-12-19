@@ -15,6 +15,7 @@
 #include <LibreSCRS/Plugin/CardPlugin.h>    // CardCapabilities
 #include <LibreSCRS/Plugin/PluginTypes.h>   // PINResult
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -74,9 +75,17 @@ std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest&
     if (!isKnownVerb(r.verb)) {
         return std::unexpected(EntryError::UnknownVerb);
     }
-    // `activateKey` only carries meaning for the "activate_pin" verb.
+    // `activateKey` only carries meaning for the "activate_pin" verb, and a
+    // key identity is 32 bytes.
     if (r.activateKey && r.verb != kVerbActivatePin) {
         return std::unexpected(EntryError::InvalidCombination);
+    }
+    std::optional<KeyIdentityBytes> activateKey;
+    if (r.activateKey) {
+        activateKey = keyIdentityFrom(*r.activateKey);
+        if (!activateKey) {
+            return std::unexpected(EntryError::InvalidCombination);
+        }
     }
     // Mutations address a record by an id minted by a prior ListCredentials. A
     // client that never listed (null snapshot) or names an unknown id is
@@ -85,6 +94,10 @@ std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest&
     const CredentialRecord* record = findRecord(snapshot, r.pinId);
     if (record == nullptr) {
         return std::unexpected(EntryError::UnknownCredential);
+    }
+    // The key to activate is one the addressed PIN protects in that listing.
+    if (activateKey && std::ranges::find(record->protects, *activateKey) == record->protects.end()) {
+        return std::unexpected(EntryError::InvalidCombination);
     }
     // The card is addressed by the record's PinId, never by its label: two
     // PINs that share a label are two records under two ids, and each is

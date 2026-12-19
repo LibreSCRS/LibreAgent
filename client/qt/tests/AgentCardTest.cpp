@@ -60,11 +60,30 @@ FdHandle makeDocumentFd(const QByteArray& bytes)
 // Issue a ListCredentials and wait for it to COMPLETE. Completion — not the
 // method returning an operation path — is what makes ids resolvable: the agent
 // writes its snapshot at the end of the read (CredentialListFlow). Every
-// mutation below therefore lists THROUGH this helper.
-[[nodiscard]] bool listAndAwait(AgentCard* card)
+// mutation below therefore lists THROUGH this helper. Under
+// Config::holdOperations the listing completes when this releases it, with
+// every operation held before it.
+[[nodiscard]] bool listAndAwait(Harness& h, AgentCard* card)
 {
     AgentOperation* op = card->listCredentials();
-    return op != nullptr && waitFor([op]() { return op->isFinished(); });
+    if (op == nullptr) {
+        return false;
+    }
+    h.releaseOperations();
+    return waitFor([op]() { return op->isFinished(); }) && op->status() == OperationStatus::Ok;
+}
+
+// The request started: the agent took it -- no refusal at the call, of either
+// kind -- and its operation is open. Judged on what the call answered, not on
+// how soon the operation ends: under Config::holdOperations it stays open
+// until the test releases it, so an operation that ended early cannot pass
+// for one that was refused, nor the other way round.
+void expectStarted(const AgentOperation* op, const char* why = "")
+{
+    ASSERT_NE(op, nullptr);
+    EXPECT_EQ(op->callError(), CallError::None) << why;
+    EXPECT_FALSE(op->syncError().has_value()) << why;
+    EXPECT_FALSE(op->isFinished()) << why;
 }
 } // namespace
 
@@ -1083,6 +1102,7 @@ TEST(AgentCard, ListCredentialsMintsOperation)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     Harness h(cfg);
 
     auto client = makeClient(h);
@@ -1090,24 +1110,25 @@ TEST(AgentCard, ListCredentialsMintsOperation)
     ASSERT_NE(card, nullptr);
     AgentOperation* op = card->listCredentials();
     ASSERT_NE(op, nullptr);
-    EXPECT_FALSE(op->isFinished()) << "a successful entry mints a live operation, not an immediately-terminal one";
+    expectStarted(op, "a successful entry mints a live operation, not an immediately-terminal one");
 }
 
 // The only Credentials1 mint method that had no AgentCard-level mint test: a
-// wire-method-name typo would not ship silently. Id-less on the wire; gated on
-// the capability bit alone.
+// wire-method-name typo would not ship silently. Keyed by identity on the wire;
+// gated on the capability bit alone.
 TEST(AgentCard, ActivateSigningKeyMintsOperation)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     Harness h(cfg);
 
     auto client = makeClient(h);
     AgentCard* card = client->card(h.cardPath());
     ASSERT_NE(card, nullptr);
-    AgentOperation* op = card->activateSigningKey();
+    AgentOperation* op = card->activateSigningKey(QByteArray(32, '\x11'));
     ASSERT_NE(op, nullptr);
-    EXPECT_FALSE(op->isFinished());
+    expectStarted(op);
 }
 
 // DELTA (entry refusal never nullptr): the agent's Credentials1 capability
@@ -1134,7 +1155,7 @@ TEST(AgentCard, CredentialsMethodsRequirePinManagementCapability)
     };
     assertCapabilityMissing(card->listCredentials());
     assertCapabilityMissing(card->managePin(QStringLiteral("user:0x86"), PinVerb::Change));
-    assertCapabilityMissing(card->activateSigningKey());
+    assertCapabilityMissing(card->activateSigningKey(QByteArray(32, '\x11')));
 }
 
 // List-before-mutate is a REAL agent-side contract, not a client courtesy: an
@@ -1153,6 +1174,7 @@ TEST(AgentCard, ManagePinRequiresCurrentListingAndMutationDropsIt)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     // The listing must carry the mutated id — the fake also resolves pinIds
     // against the current listing snapshot.
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("user:0x86")},
@@ -1181,10 +1203,12 @@ TEST(AgentCard, ManagePinRequiresCurrentListingAndMutationDropsIt)
     EXPECT_EQ(tooEarly->callError(), CallError::InvalidArguments);
 
     // Once the read finishes, the same id mints a live operation.
+    h.releaseOperations();
     ASSERT_TRUE(waitFor([&]() { return listOp->isFinished(); }));
+    ASSERT_EQ(listOp->status(), OperationStatus::Ok);
     AgentOperation* mutateOp = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     ASSERT_NE(mutateOp, nullptr);
-    EXPECT_FALSE(mutateOp->isFinished());
+    expectStarted(mutateOp);
 
     // The mutation invalidated the listing cache: a stale-id reuse without the
     // mandatory re-list is refused until a fresh ListCredentials.
@@ -1193,10 +1217,10 @@ TEST(AgentCard, ManagePinRequiresCurrentListingAndMutationDropsIt)
     EXPECT_TRUE(refused2->isFinished());
     EXPECT_EQ(refused2->callError(), CallError::InvalidArguments);
 
-    ASSERT_TRUE(listAndAwait(card));
+    ASSERT_TRUE(listAndAwait(h, card));
     AgentOperation* recovered = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     ASSERT_NE(recovered, nullptr);
-    EXPECT_FALSE(recovered->isFinished()) << "a fresh COMPLETED list restores mutability";
+    expectStarted(recovered, "a fresh COMPLETED list restores mutability");
 }
 
 // An id absent from the CURRENT listing snapshot is refused (InvalidArguments —
@@ -1207,6 +1231,7 @@ TEST(AgentCard, ManagePinRefusesIdOutsideCurrentListing)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("user:0x86")},
                                    {QStringLiteral("kind"), QStringLiteral("user")},
                                    {QStringLiteral("state"), QStringLiteral("operational")}}};
@@ -1215,7 +1240,7 @@ TEST(AgentCard, ManagePinRefusesIdOutsideCurrentListing)
     auto client = makeClient(h);
     AgentCard* card = client->card(h.cardPath());
     ASSERT_NE(card, nullptr);
-    ASSERT_TRUE(listAndAwait(card));
+    ASSERT_TRUE(listAndAwait(h, card));
 
     AgentOperation* refused = card->managePin(QStringLiteral("user:0x99"), PinVerb::Change);
     ASSERT_NE(refused, nullptr) << "an id absent from the current listing cannot be mutated";
@@ -1225,7 +1250,7 @@ TEST(AgentCard, ManagePinRefusesIdOutsideCurrentListing)
     // The listed id still mints against the surviving listing.
     AgentOperation* ok = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     ASSERT_NE(ok, nullptr);
-    EXPECT_FALSE(ok->isFinished());
+    expectStarted(ok);
 }
 
 // DELTA (entry refusal never nullptr, no more lastCredentialError() string): a
@@ -1237,6 +1262,7 @@ TEST(AgentCard, ManagePinEntryErrorSurfacesMappedCallError)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     cfg.credEntryError = true;
     cfg.credEntryErrorName = QStringLiteral("org.librescrs.Agent.Error.UnknownCredential");
     Harness h(cfg);
@@ -1260,8 +1286,8 @@ TEST(AgentCard, ManagePinEntryErrorSurfacesMappedCallError)
 //
 // Two of those four are unconstructible against this API and so are prevented
 // at compile time instead: `ManagePinOptions` is a struct with a single
-// `bool`, leaving no unknown option key and no mistyped option value to send.
-// A third IS constructible — `ManagePinOptions{true}` paired with a verb it
+// byte-array member, leaving no unknown option key and no mistyped option
+// value to send. A third IS constructible — a named key paired with a verb it
 // does not apply to — but cannot reach the wire, because
 // `AgentCard::managePin()` forwards `activateKey` only alongside
 // `ActivatePin`; that is asserted from the client end by
@@ -1295,6 +1321,7 @@ TEST(AgentCard, ManagePinEnforcesVerbVocabularyAndKeepsListingOnRefusal)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("user:0x86")},
                                    {QStringLiteral("kind"), QStringLiteral("user")},
                                    {QStringLiteral("state"), QStringLiteral("transport")}}};
@@ -1314,16 +1341,16 @@ TEST(AgentCard, ManagePinEnforcesVerbVocabularyAndKeepsListingOnRefusal)
         {PinVerb::ActivatePin, QStringLiteral("activate_pin")},
     };
     for (const auto& [verb, token] : accepted) {
-        ASSERT_TRUE(listAndAwait(card));
+        ASSERT_TRUE(listAndAwait(h, card));
         AgentOperation* op = card->managePin(QStringLiteral("user:0x86"), verb);
         ASSERT_NE(op, nullptr);
-        EXPECT_FALSE(op->isFinished()) << "a verb inside the agent's closed set must start, not be refused";
+        expectStarted(op, "a verb inside the agent's closed set must start, not be refused");
         EXPECT_EQ(h.lastManagePinVerb(), token);
     }
 
     // A verb outside the three named values maps to the empty token and is
     // refused by the agent's request-side gate.
-    ASSERT_TRUE(listAndAwait(card));
+    ASSERT_TRUE(listAndAwait(h, card));
     AgentOperation* refused = card->managePin(QStringLiteral("user:0x86"), static_cast<PinVerb>(99));
     ASSERT_NE(refused, nullptr) << "a refused ManagePin mints a FAILED operation, never nullptr";
     EXPECT_TRUE(refused->isFinished());
@@ -1348,7 +1375,7 @@ TEST(AgentCard, ManagePinEnforcesVerbVocabularyAndKeepsListingOnRefusal)
     // mints WITHOUT an intervening re-list.
     AgentOperation* recovered = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     ASSERT_NE(recovered, nullptr);
-    EXPECT_FALSE(recovered->isFinished()) << "a vocabulary refusal must not drop the listing cache";
+    expectStarted(recovered, "a vocabulary refusal must not drop the listing cache");
 }
 
 // What IS newly reachable through this API — that `activateKey` is actually
@@ -1357,6 +1384,7 @@ TEST(AgentCard, ManagePinActivatePinAcceptsActivateKeyOption)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("sign:0x87")},
                                    {QStringLiteral("kind"), QStringLiteral("sign")},
                                    {QStringLiteral("state"), QStringLiteral("operational")}}};
@@ -1365,7 +1393,7 @@ TEST(AgentCard, ManagePinActivatePinAcceptsActivateKeyOption)
     auto client = makeClient(h);
     AgentCard* card = client->card(h.cardPath());
     ASSERT_NE(card, nullptr);
-    ASSERT_TRUE(listAndAwait(card));
+    ASSERT_TRUE(listAndAwait(h, card));
 
     // The fake enforces the SAME closed request-side vocabulary the real
     // agent does (CredentialsAdaptor::ManagePin): activateKey is a known,
@@ -1375,19 +1403,20 @@ TEST(AgentCard, ManagePinActivatePinAcceptsActivateKeyOption)
     // ALSO legal here) — the negative test below is what actually pins the
     // forwarding behavior down.
     AgentOperation* activated =
-        card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{true});
+        card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{QByteArray(32, '\x5a')});
     ASSERT_NE(activated, nullptr);
-    EXPECT_FALSE(activated->isFinished()) << "activateKey=true is a legal option paired with ActivatePin";
+    expectStarted(activated, "a named activateKey is a legal option paired with ActivatePin");
 }
 
 // The defaulted third argument keeps every pre-existing 2-argument call site
 // (this file and every sibling suite) source-compatible, and the DEFAULT
-// value itself (activateKey=false) must still be a legal ActivatePin call —
-// not just the explicit-true form above.
+// value itself (no key named) must still be a legal ActivatePin call — not
+// just the explicit form above.
 TEST(AgentCard, ManagePinActivatePinDefaultOptionIsStillLegal)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("sign:0x87")},
                                    {QStringLiteral("kind"), QStringLiteral("sign")},
                                    {QStringLiteral("state"), QStringLiteral("operational")}}};
@@ -1396,11 +1425,11 @@ TEST(AgentCard, ManagePinActivatePinDefaultOptionIsStillLegal)
     auto client = makeClient(h);
     AgentCard* card = client->card(h.cardPath());
     ASSERT_NE(card, nullptr);
-    ASSERT_TRUE(listAndAwait(card));
+    ASSERT_TRUE(listAndAwait(h, card));
 
     AgentOperation* activated = card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin);
     ASSERT_NE(activated, nullptr);
-    EXPECT_FALSE(activated->isFinished()) << "the default ManagePinOptions must still be a legal ActivatePin call";
+    expectStarted(activated, "the default ManagePinOptions must still be a legal ActivatePin call");
 }
 
 // Regression guard for the one-sentence implementation contract
@@ -1415,6 +1444,7 @@ TEST(AgentCard, ManagePinIgnoresActivateKeyOptionOutsideActivatePin)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
+    cfg.holdOperations = true;
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("user:0x86")},
                                    {QStringLiteral("kind"), QStringLiteral("user")},
                                    {QStringLiteral("state"), QStringLiteral("operational")}}};
@@ -1423,10 +1453,11 @@ TEST(AgentCard, ManagePinIgnoresActivateKeyOptionOutsideActivatePin)
     auto client = makeClient(h);
     AgentCard* card = client->card(h.cardPath());
     ASSERT_NE(card, nullptr);
-    ASSERT_TRUE(listAndAwait(card));
+    ASSERT_TRUE(listAndAwait(h, card));
 
-    AgentOperation* op = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change, ManagePinOptions{true});
+    AgentOperation* op =
+        card->managePin(QStringLiteral("user:0x86"), PinVerb::Change, ManagePinOptions{QByteArray(32, '\x5a')});
     ASSERT_NE(op, nullptr);
-    EXPECT_FALSE(op->isFinished())
-        << "activateKey is not applicable to Change; it must not be sent, so this mutation still starts normally";
+    expectStarted(
+        op, "activateKey is not applicable to Change; it must not be sent, so this mutation still starts normally");
 }

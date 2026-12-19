@@ -3,6 +3,7 @@
 #pragma once
 #include <LibreSCRS/Agent/wire/Cbor.h>
 
+#include <LibreSCRS/Agent/KeyIdentity.h>          // KeyIdentityBytes, CertPairing, KeyProtectionKind
 #include <LibreSCRS/Agent/KeyType.h>              // KeyType
 #include <LibreSCRS/Agent/OperationPhase.h>       // OperationPhase, OperationStatus
 #include <LibreSCRS/Agent/wire/CredentialWire.h>  // CredentialOpResult, CredentialRecord
@@ -154,7 +155,38 @@ struct CertInfo
     ///        plugin pads the block). Required on the wire, like every key
     ///        of this map.
     bool canSignPss{false};
+    /// @brief How the certificate is tied to a key of the card. Required on
+    ///        the wire; a token this client does not know reads as `NoKey`.
+    CertPairing pairing{CertPairing::NoKey};
+    /// @brief The key the certificate offers: present only when the pairing
+    ///        offers a key and exactly one agreeing key was found.
+    std::optional<KeyIdentityBytes> keyIdentity;
     bool operator==(const CertInfo&) const = default;
+};
+
+/// @brief A key the card describes, whether or not a certificate offers it.
+struct KeyInfo
+{
+    KeyIdentityBytes keyIdentity{};
+    std::string label;
+    KeyType keyType{KeyType::Other};
+    std::uint32_t keyBits{0};
+    bool canSign{false};
+    bool canDecipher{false};
+    bool canDerive{false};
+    bool canSignPss{false};
+    bool alwaysAuthenticate{false};
+    /// A token this client does not know reads as `Unknown`.
+    KeyProtectionKind protection{KeyProtectionKind::Unknown};
+    /// The PIN that protects the key; present iff @ref protection is `Pin`.
+    std::optional<std::string> pinId;
+    bool activationPending{false};
+    bool activatable{false};
+    std::optional<std::string> activationGuidanceKey;
+    std::optional<std::string> activationGuidanceFallback;
+    /// The card's own iD of the key: for display, never an identity.
+    std::vector<std::uint8_t> cardId;
+    bool operator==(const KeyInfo&) const = default;
 };
 
 struct SignMeta
@@ -295,16 +327,20 @@ struct PkLoginState
     std::string reader;
     bool operator==(const PkLoginState&) const = default;
 };
+// The raw operations name the key by its identity. The bytes are carried as
+// they came, of any length: the agent refuses a key that is not 32 bytes as
+// InvalidRequest before the card is read, which a frame it could not parse
+// would not let it do.
 struct PkPublicKey
 {
     std::string reader;
-    std::string cert;
+    std::vector<std::uint8_t> key;
     bool operator==(const PkPublicKey&) const = default;
 };
 struct PkSignRaw
 {
     std::string reader;
-    std::string cert;
+    std::vector<std::uint8_t> key;
     // A pk-sign-mech token; the frontend maps it and refuses an unknown one.
     std::string mech;
     std::vector<std::uint8_t> data;
@@ -313,7 +349,7 @@ struct PkSignRaw
 struct PkDecrypt
 {
     std::string reader;
-    std::string cert;
+    std::vector<std::uint8_t> key;
     // A pk-decrypt-mech token; the frontend maps it and refuses an unknown one.
     std::string mech;
     std::vector<std::uint8_t> data;
@@ -326,7 +362,7 @@ struct PkDecrypt
 struct PkDerive
 {
     std::string reader;
-    std::string cert;
+    std::vector<std::uint8_t> key;
     std::vector<std::uint8_t> data;
     bool operator==(const PkDerive&) const = default;
 };
@@ -341,14 +377,18 @@ struct ListCredentials
 struct ManagePin
 {
     std::string card;
-    std::string pinId;               // a record id from the most recent listing (NOT a PIN)
-    std::string verb;                // a cred-verb: "change" | "unblock" | "activate_pin"
-    std::optional<bool> activateKey; // legal only with verb "activate_pin"
+    std::string pinId; // a record id from the most recent listing (NOT a PIN)
+    std::string verb;  // a cred-verb: "change" | "unblock" | "activate_pin"
+    // The identity of the key to activate with the PIN; legal only with verb
+    // "activate_pin", and only for a key the PIN protects. Carried as it came:
+    // the agent refuses another length at entry.
+    std::optional<std::vector<std::uint8_t>> activateKey;
     bool operator==(const ManagePin&) const = default;
 };
 struct ActivateSigningKey
 {
     std::string card;
+    std::vector<std::uint8_t> key; // the identity of the key to activate
     bool operator==(const ActivateSigningKey&) const = default;
 };
 // Card-independent, synchronous visible-signature layout preview — no
@@ -414,6 +454,7 @@ struct StateReply
 struct CertListReply
 {
     std::vector<CertInfo> certs;
+    std::vector<KeyInfo> keys;
     bool operator==(const CertListReply&) const = default;
 };
 struct CertDerReply
@@ -546,6 +587,7 @@ struct PhotoResult
 struct CertListResult
 {
     std::vector<CertInfo> certs;
+    std::vector<KeyInfo> keys;
     bool operator==(const CertListResult&) const = default;
 };
 struct SignResult

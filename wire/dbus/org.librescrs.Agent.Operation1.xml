@@ -53,6 +53,7 @@
       18  EngineUnavailable    signing engine/security module could not load — deployment (Sign)
       19  InvalidDocument      document to sign is invalid/unreadable — client input (Sign)
       20  EntryExpired         the credential entry window closed before a secret was entered
+      21  KeyNotActive         the key needs a step this software does not offer first (Sign, SignBatch)
 
   Typed results ride on a per-operation sub-interface exported on the
   SAME object path. Strict ordering: the sub-interface Result signal

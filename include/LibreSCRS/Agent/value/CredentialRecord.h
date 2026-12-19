@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include <LibreSCRS/Agent/KeyIdentity.h> // KeyIdentityBytes
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include <LibreSCRS/LocalizedText.h>
 #include <LibreSCRS/Plugin/KeyData.h>
@@ -62,35 +63,59 @@ struct CredentialRecord
     std::optional<int> retriesLeft, retriesMax, usesLeft, usesMax, unblocksLeft;
     std::optional<int> minLength, maxLength; // CHECKED narrowing from LM's std::optional<std::size_t>
     bool canChange = false, unblockable = false;
-    bool activatable = false, keyActivationPending = false, keyActivatable = false;
+    // The PIN can be activated and at least one key it protects is on offer
+    // (activatableOnListing).
+    bool activatable = false;
     std::string recovery; // "unknown"|"holderViaPuk"|"issuerProcess"|"none"
+    // The keys of the listing this PIN protects, by identity, in the order
+    // the plugin names them.
+    std::vector<KeyIdentityBytes> protects;
+    // The id of the PIN that unblocks this one; engaged iff unblockable.
+    std::optional<std::string> unblockedBy;
     std::optional<std::string> blockedGuidanceKey, blockedGuidanceFallback;
-    std::optional<std::string> keyActivationGuidanceKey, keyActivationGuidanceFallback;
     // AGENT-INTERNAL, never on the wire. What the card plugin calls this PIN:
     // a mutation finds its record by `id` and hands `pin` back to the plugin
     // unchanged; nothing parses `id`.
     LibreSCRS::Plugin::PinId pin;
-    // AGENT-INTERNAL, never on the wire. The key the keyActivation* members
-    // describe: engaged exactly when this PIN protects ONE key the card
-    // describes. With none or several the members stay false/absent, and no
-    // key is picked for them.
-    std::optional<LibreSCRS::Plugin::KeyId> activationKey;
     // AGENT-INTERNAL, never on the wire. What the listing decided, for a
     // change made under the rules of secure messaging, which reads no list
-    // again: the plugin that decided for `pin` and the one that decided for
-    // `activationKey` (empty: none), and whether the listing itself ran under
-    // those rules.
+    // again: the plugin that decided for `pin` (empty: none), and whether the
+    // listing itself ran under those rules.
     std::string pinPluginId;
-    std::string keyPluginId;
     bool listedUnderSecureMessaging = false;
     [[nodiscard]] bool operator==(const CredentialRecord&) const = default;
+};
+
+// AGENT-INTERNAL, never on the wire. What a listing decided for one key the
+// card describes, for an activation of it, which under the rules of secure
+// messaging reads no list again.
+struct CredentialKey
+{
+    LibreSCRS::Plugin::KeyId id;
+    // The key can be activated and is on offer (activatableOnListing).
+    bool activatable = false;
+    // The plugin that decided for the key; empty: none.
+    std::string pluginId;
+    [[nodiscard]] bool operator==(const CredentialKey&) const = default;
 };
 
 // Snapshot the list flow produces and mutation validation consumes.
 struct CredentialSnapshot
 {
     std::vector<CredentialRecord> records;
+    // The keys the same listing described, in the card's order.
+    std::vector<CredentialKey> keys;
     std::uint64_t version = 0; // monotonic; bumped by the credential cache
+};
+
+// One key a listing describes: the key record, whether a certificate of the
+// listing offers it, and the plugin that decided for it (empty: none).
+struct ListingKey
+{
+    LibreSCRS::Plugin::KeyData record;
+    bool offered = false;
+    std::string pluginId;
+    [[nodiscard]] bool operator==(const ListingKey&) const = default;
 };
 
 // Closed entry-validation error vocabulary: entry gating produces these and
@@ -107,6 +132,8 @@ struct CredentialOpResult
     CredentialOutcome outcome = CredentialOutcome::Unspecified;
     std::optional<int> retriesLeft;
     bool blocked = false;
+    // The PIN's cred-state token once the operation is over, when known.
+    std::optional<std::string> pinStateAfter;
 };
 
 // The mappings below are exhaustive switches with NO default case, so that
@@ -228,18 +255,35 @@ splitGuidance(const std::optional<LocalizedText>& guidance)
 
 #pragma GCC diagnostic pop
 
-// Build a record from one PIN the plugin lists and the keys the SAME plugin
-// describes (CardPlugin::readKeys of the plugin whose getPINList gave @p e).
+// Whether a listing offers an activation: the plugin says it can run it
+// (@p lmActivatable) and at least one of @p keysConcerned is a key of the
+// listing on offer. The ONE rule for a PIN record (its protected keys), a key
+// record (the key itself) and a snapshot's CredentialKey.
+[[nodiscard]] inline bool activatableOnListing(bool lmActivatable,
+                                               std::span<const LibreSCRS::Plugin::KeyId> keysConcerned,
+                                               std::span<const ListingKey> keys)
+{
+    if (!lmActivatable) {
+        return false;
+    }
+    return std::ranges::any_of(keysConcerned, [&](const LibreSCRS::Plugin::KeyId& wanted) {
+        return std::ranges::any_of(keys, [&](const ListingKey& key) { return key.offered && key.record.id == wanted; });
+    });
+}
+
+// Build a record from one PIN the plugin lists and the keys of the same
+// listing.
 //
 // The id is pinIdText(e.id). A PIN whose PinId has no text is not a record:
 // std::nullopt, and the caller leaves it out of the listing.
 //
-// keyActivation* describe the key this PIN protects, and only when that is
-// ONE key: of the keys @p e names in `protects`, exactly one is in @p keys.
-// With none or several they stay false/absent — no key is picked.
+// protects: the keys @p e names that are keys of @p keys. activatable follows
+// activatableOnListing over them. unblockedBy names the PIN that unblocks
+// this one; a PIN the plugin calls unblockable without one the wire can name
+// is not offered for an unblock.
 // @throws std::overflow_error on a length bound beyond int range.
-[[nodiscard]] inline std::optional<CredentialRecord>
-toCredentialRecord(const LibreSCRS::Plugin::PinStatusEntry& e, std::span<const LibreSCRS::Plugin::KeyData> keys)
+[[nodiscard]] inline std::optional<CredentialRecord> toCredentialRecord(const LibreSCRS::Plugin::PinStatusEntry& e,
+                                                                        std::span<const ListingKey> keys)
 {
     auto id = pinIdText(e.id);
     if (!id) {
@@ -259,29 +303,22 @@ toCredentialRecord(const LibreSCRS::Plugin::PinStatusEntry& e, std::span<const L
     record.minLength = detail::narrowLengthToInt(e.minLength);
     record.maxLength = detail::narrowLengthToInt(e.maxLength);
     record.canChange = e.canChange;
-    record.unblockable = e.unblockable;
-    record.activatable = e.activatable;
+    if (e.unblockable && e.unblockedBy) {
+        record.unblockedBy = pinIdText(*e.unblockedBy);
+    }
+    record.unblockable = record.unblockedBy.has_value();
     record.recovery = detail::recoveryToken(e.recovery);
     auto [blockedKey, blockedFallback] = detail::splitGuidance(e.blockedGuidance);
     record.blockedGuidanceKey = std::move(blockedKey);
     record.blockedGuidanceFallback = std::move(blockedFallback);
-
-    const LibreSCRS::Plugin::KeyData* protectedKey = nullptr;
-    std::size_t protectedKeys = 0;
-    for (const auto& key : keys) {
-        if (std::ranges::find(e.protects, key.id) != e.protects.end()) {
-            protectedKey = &key;
-            ++protectedKeys;
+    for (const auto& protectedKey : e.protects) {
+        const bool listed =
+            std::ranges::any_of(keys, [&](const ListingKey& key) { return key.record.id == protectedKey; });
+        if (listed && std::ranges::find(record.protects, protectedKey.bytes) == record.protects.end()) {
+            record.protects.push_back(protectedKey.bytes);
         }
     }
-    if (protectedKeys == 1) {
-        record.activationKey = protectedKey->id;
-        record.keyActivationPending = protectedKey->activationPending;
-        record.keyActivatable = protectedKey->activatable;
-        auto [activationKey, activationFallback] = detail::splitGuidance(protectedKey->activationGuidance);
-        record.keyActivationGuidanceKey = std::move(activationKey);
-        record.keyActivationGuidanceFallback = std::move(activationFallback);
-    }
+    record.activatable = activatableOnListing(e.activatable, e.protects, keys);
     return record;
 }
 
@@ -290,12 +327,11 @@ toCredentialRecord(const LibreSCRS::Plugin::PinStatusEntry& e, std::span<const L
 // A PIN without a name is left out (toCredentialRecord). Two entries with the
 // same PinId are a fault of the listing: a mutation addressed to that id
 // could not tell them apart, so NEITHER is offered for one — canChange,
-// unblockable, activatable and keyActivatable are false on every member of
-// the group. They are still listed, under the one id they share.
+// unblockable and activatable are false and unblockedBy absent on every
+// member of the group. They are still listed, under the one id they share.
 // @throws std::overflow_error on a length bound beyond int range.
 [[nodiscard]] inline std::vector<CredentialRecord>
-toCredentialRecords(std::span<const LibreSCRS::Plugin::PinStatusEntry> entries,
-                    std::span<const LibreSCRS::Plugin::KeyData> keys)
+toCredentialRecords(std::span<const LibreSCRS::Plugin::PinStatusEntry> entries, std::span<const ListingKey> keys)
 {
     std::vector<CredentialRecord> records;
     records.reserve(entries.size());
@@ -310,11 +346,28 @@ toCredentialRecords(std::span<const LibreSCRS::Plugin::PinStatusEntry> entries,
         if (sameName > 1) {
             record.canChange = false;
             record.unblockable = false;
+            record.unblockedBy.reset();
             record.activatable = false;
-            record.keyActivatable = false;
         }
     }
     return records;
+}
+
+// What a listing decided for each of its keys, in the card's order: the
+// key's activatable follows activatableOnListing over the key itself.
+[[nodiscard]] inline std::vector<CredentialKey> toCredentialKeys(std::span<const ListingKey> keys)
+{
+    std::vector<CredentialKey> out;
+    out.reserve(keys.size());
+    for (const auto& key : keys) {
+        out.push_back(CredentialKey{
+            .id = key.record.id,
+            .activatable =
+                activatableOnListing(key.record.activatable, std::span{&key.record.id, std::size_t{1}}, keys),
+            .pluginId = key.pluginId,
+        });
+    }
+    return out;
 }
 
 } // namespace LibreSCRS::Agent

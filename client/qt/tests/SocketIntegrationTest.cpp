@@ -274,9 +274,9 @@ public:
         runOnThread(m_context, [this, &out]() { out = m_agent->lastCertDerCertId(); });
         return out;
     }
-    [[nodiscard]] std::optional<bool> lastManagePinActivateKey()
+    [[nodiscard]] std::optional<QByteArray> lastManagePinActivateKey()
     {
-        std::optional<bool> out;
+        std::optional<QByteArray> out;
         runOnThread(m_context, [this, &out]() { out = m_agent->lastManagePinActivateKey(); });
         return out;
     }
@@ -1571,19 +1571,20 @@ TEST(SocketIntegration, ManagePinActivatePinForwardsActivateKeyOverTheSocketWire
     AgentCard* card = client->card(QLatin1String(kCardId));
     ASSERT_NE(card, nullptr);
 
-    // 1) list, then activate with activateKey=true.
+    // 1) list, then activate naming the key by its identity.
     AgentOperation* listOp = card->listCredentials();
     ASSERT_NE(listOp, nullptr);
     ASSERT_TRUE(waitFor([&]() { return listOp->isFinished(); }));
 
+    const QByteArray key(32, '\x5a');
     AgentOperation* activateOp =
-        card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{true});
+        card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{key});
     ASSERT_NE(activateOp, nullptr);
     ASSERT_TRUE(waitFor([&]() { return activateOp->isFinished(); }));
     EXPECT_EQ(activateOp->status(), OperationStatus::Ok);
-    const std::optional<bool> afterActivate = h.lastManagePinActivateKey();
+    const std::optional<QByteArray> afterActivate = h.lastManagePinActivateKey();
     ASSERT_TRUE(afterActivate.has_value()) << "activateKey must reach the socket wire for ActivatePin";
-    EXPECT_TRUE(*afterActivate);
+    EXPECT_EQ(*afterActivate, key);
 
     // 2) re-list (the mutation above dropped the listing cache), then Change
     // on the SAME id: activateKey must NOT be present on the wire at all for

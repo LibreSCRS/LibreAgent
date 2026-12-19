@@ -353,6 +353,8 @@ std::shared_ptr<CardSessionHolder> makeDetachedHolder()
 }
 
 const std::vector<std::uint8_t> kWedgeInput{0x01, 0x02, 0x03, 0x04};
+// The key the broker requests name, by identity.
+const std::vector<std::uint8_t> kWedgeKey(32, 0x2C);
 const ObjectId kWedgeCard{7};
 
 // Drive the REAL Pkcs11Broker crypto path to a worker wedged in the terminal op.
@@ -385,7 +387,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
     // The injected seam captures the REAL pinState (which co-owns the lease share)
     // and spawns the worker exactly as AgentCore::runRawCryptoOnWorker does: the
     // closure value-captures pinState + the cache/serializer/prompter/holder shares.
-    auto seam = [&](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+    auto seam = [&](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                     std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState& pinState,
                     std::function<void(Pkcs11Broker::CryptoResult)>) {
         worker = std::thread([pinState, credentials, serializer, prompter, holder, wedgeStatus, &latch,
@@ -413,7 +415,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
                 .phaseSink = phaseSink,
                 .cardKey = "card-A",
                 .requester = "test-client",
-                .certId = SigningCard::certId(),
+                .key = SigningCard::card().key,
                 .preflight = [](const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
                                 LibreSCRS::SmartCard::CardSession&) { return RawCryptoStatus::Ok; },
                 .signOp = terminalOp,
@@ -439,7 +441,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
         .certDer = [](const std::string&, const std::string&,
                       std::function<void(std::optional<std::vector<std::uint8_t>>)> done) { done(std::nullopt); },
         .publicKey =
-            [](const std::string&, const std::string&,
+            [](const std::string&, const KeyIdentityBytes&,
                std::function<void(std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>)> done) {
                 done(std::unexpected(Pkcs11Broker::CryptoOutcome::KeyNotFound));
             },
@@ -448,7 +450,6 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
         .signRaw = seam,
         .decrypt = seam,
         .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{kWedgeCard}; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = {},
     });
 
@@ -456,7 +457,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
     // its lease SHARE, and hands it to the seam (spawning the worker). done is left
     // unfired (the shutdown-cancel skip analogue), so the broker continuation never
     // runs on the zombie.
-    broker->signRaw("FakeReader", "abc123", Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, kWedgeInput,
+    broker->signRaw("FakeReader", kWedgeKey, Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, kWedgeInput,
                     Pkcs11Broker::Caller{.busName = CallerToken{":1.99"}, .label = "test-client"},
                     Reply<Pkcs11Broker::CryptoOutcome, std::vector<std::uint8_t>>{
                         [](const std::vector<std::uint8_t>&) {}, [](Pkcs11Broker::CryptoOutcome) {},
@@ -639,19 +640,18 @@ void driveLoginWedge(bool cancelBeforeRelease, Latch& latch, std::atomic<bool>& 
         .certDer = [](const std::string&, const std::string&,
                       std::function<void(std::optional<std::vector<std::uint8_t>>)> done) { done(std::nullopt); },
         .publicKey =
-            [](const std::string&, const std::string&,
+            [](const std::string&, const KeyIdentityBytes&,
                std::function<void(std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>)> done) {
                 done(std::unexpected(Pkcs11Broker::CryptoOutcome::KeyNotFound));
             },
         .login = loginSeam,
-        .signRaw = [](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+        .signRaw = [](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                       std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                       std::function<void(Pkcs11Broker::CryptoResult)>) {},
-        .decrypt = [](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+        .decrypt = [](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                       std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                       std::function<void(Pkcs11Broker::CryptoResult)>) {},
         .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{kWedgeCard}; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = {},
     });
 
@@ -751,7 +751,7 @@ TEST(PrompterKeepAliveDrain, CompletionWedgeSkipsBrokerDerefOnShutdownCancel)
     lease->grant(key, std::chrono::steady_clock::now());
 
     std::thread worker;
-    auto seam = [&](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+    auto seam = [&](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                     std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                     std::function<void(Pkcs11Broker::CryptoResult)> done) {
         worker = std::thread([done = std::move(done), &latch, &entered, &completed] {
@@ -771,24 +771,23 @@ TEST(PrompterKeepAliveDrain, CompletionWedgeSkipsBrokerDerefOnShutdownCancel)
         .certDer = [](const std::string&, const std::string&,
                       std::function<void(std::optional<std::vector<std::uint8_t>>)> done) { done(std::nullopt); },
         .publicKey =
-            [](const std::string&, const std::string&,
+            [](const std::string&, const KeyIdentityBytes&,
                std::function<void(std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>)> done) {
                 done(std::unexpected(Pkcs11Broker::CryptoOutcome::KeyNotFound));
             },
         .login = [](const std::string&,
                     std::function<void(Pkcs11Broker::LoginOutcome)> done) { done(Pkcs11Broker::LoginOutcome::Ok); },
         .signRaw = seam,
-        .decrypt = [](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+        .decrypt = [](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                       std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                       std::function<void(Pkcs11Broker::CryptoResult)>) {},
         .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{kWedgeCard}; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .shutdown = shutdownSource.token(),
         .now = {},
     });
 
     broker->signRaw(
-        "FakeReader", "abc123", Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, kWedgeInput,
+        "FakeReader", kWedgeKey, Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, kWedgeInput,
         Pkcs11Broker::Caller{.busName = CallerToken{":1.99"}, .label = "test-client"},
         Reply<Pkcs11Broker::CryptoOutcome, std::vector<std::uint8_t>>{
             [&okReplies](const std::vector<std::uint8_t>&) { okReplies.fetch_add(1, std::memory_order_acq_rel); },

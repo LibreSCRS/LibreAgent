@@ -17,6 +17,8 @@
 #include <QTimer>
 #include <QVariant>
 
+#include <algorithm>
+
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -394,7 +396,22 @@ void FakeSocketAgent::sendCbor(Connection* connection, const Wire::CborValue& va
     if (!isLive(connection)) {
         return;
     }
-    const std::vector<std::uint8_t> body = value.encode();
+    std::vector<std::uint8_t> body = value.encode();
+    // A 32-byte bstr is `58 20` + its bytes; cut to `58 1F` + the first 31.
+    // The frame stays canonical CBOR, and every container count is unchanged.
+    for (const LibreSCRS::Agent::KeyIdentityBytes& id : m_config.truncateOnWire) {
+        std::vector<std::uint8_t> whole{0x58, 0x20};
+        whole.insert(whole.end(), id.begin(), id.end());
+        auto from = body.begin();
+        for (;;) {
+            const auto hit = std::search(from, body.end(), whole.begin(), whole.end());
+            if (hit == body.end()) {
+                break;
+            }
+            *(hit + 1) = 0x1F;
+            from = body.erase(hit + static_cast<std::ptrdiff_t>(whole.size()) - 1);
+        }
+    }
     if (m_burst != nullptr && passFds.empty()) {
         const std::vector<std::uint8_t> framed = Wire::encodeFrame(body);
         m_burst->insert(m_burst->end(), framed.begin(), framed.end());
@@ -565,6 +582,8 @@ std::vector<Wire::CertInfo> FakeSocketAgent::buildCertList() const
         cert.keyId = {0x01}; // never empty on the wire
         cert.keyType = LibreSCRS::Agent::KeyType::Rsa;
         cert.keyBits = 2048;
+        cert.pairing = scripted.pairing;
+        cert.keyIdentity = scripted.keyIdentity;
         for (const QString& token : scripted.securityStatus) {
             cert.fields["security"][token.toStdString()] =
                 Wire::CertField{"cert.security." + token.toStdString(), token.toStdString(), token.toStdString()};
@@ -580,6 +599,7 @@ Wire::CredentialsResult FakeSocketAgent::buildCredentialsResult(bool withRecords
     result.result.outcome = m_config.credOutcome;
     result.result.blocked = m_config.credBlocked;
     result.result.retriesLeft = m_config.credRetriesLeft;
+    result.result.pinStateAfter = m_config.credPinStateAfter;
     if (withRecords) {
         for (const FakeSocketCredRecord& scripted : m_config.credRecords) {
             Wire::CredentialRecord record;
@@ -589,7 +609,12 @@ Wire::CredentialsResult FakeSocketAgent::buildCredentialsResult(bool withRecords
             record.state = scripted.state.toStdString();
             record.retriesLeft = scripted.retriesLeft;
             record.canChange = scripted.canChange;
+            record.unblockable = scripted.unblockable;
             record.recovery = "unknown";
+            record.protects = scripted.protects;
+            if (scripted.unblockedBy) {
+                record.unblockedBy = scripted.unblockedBy->toStdString();
+            }
             result.records.push_back(std::move(record));
         }
     }
@@ -724,9 +749,14 @@ QString FakeSocketAgent::lastCertDerCertId() const
     return m_lastCertDerCertId;
 }
 
-std::optional<bool> FakeSocketAgent::lastManagePinActivateKey() const
+std::optional<QByteArray> FakeSocketAgent::lastManagePinActivateKey() const
 {
     return m_lastManagePinActivateKey;
+}
+
+QByteArray FakeSocketAgent::lastActivateSigningKey() const
+{
+    return m_lastActivateSigningKey;
 }
 
 QVariantMap FakeSocketAgent::lastManagePinOptions() const
@@ -866,7 +896,7 @@ void FakeSocketAgent::fireOperation(quint64 opId)
             break;
         }
         case OpKind::Certificates: {
-            ready.result = Wire::CertListResult{buildCertList()};
+            ready.result = Wire::CertListResult{buildCertList(), m_config.keys};
             sendCbor(op->connection, Wire::toCbor(ready));
             break;
         }
@@ -1227,7 +1257,12 @@ void FakeSocketAgent::handleRequest(Connection* connection, Wire::RequestEnvelop
         // so this reflects exactly what crossed the wire in THIS request --
         // including nullopt when the client sent no activateKey field at all
         // (Change/Unblock) -- not just what a legal, accepted request carried.
-        m_lastManagePinActivateKey = manage->activateKey;
+        // The identity of the key the client named to activate, as bytes.
+        m_lastManagePinActivateKey =
+            manage->activateKey
+                ? std::optional<QByteArray>{QByteArray(reinterpret_cast<const char*>(manage->activateKey->data()),
+                                                       static_cast<qsizetype>(manage->activateKey->size()))}
+                : std::nullopt;
         if (lacksPinManagement) {
             sendEntryError(connection, req, Wire::SyncError::UnsupportedOnThisCard);
             return;
@@ -1255,9 +1290,17 @@ void FakeSocketAgent::handleRequest(Connection* connection, Wire::RequestEnvelop
         mintOperation(connection, req, OpKind::Credentials, false);
         return;
     }
-    if (std::get_if<Wire::ActivateSigningKey>(&body) != nullptr) {
+    if (const auto* activate = std::get_if<Wire::ActivateSigningKey>(&body)) {
+        m_lastActivateSigningKey = QByteArray(reinterpret_cast<const char*>(activate->key.data()),
+                                              static_cast<qsizetype>(activate->key.size()));
         if (lacksPinManagement) {
             sendEntryError(connection, req, Wire::SyncError::UnsupportedOnThisCard);
+            return;
+        }
+        if (activate->key.size() != LibreSCRS::Agent::kKeyIdentitySize) {
+            // The agent's entry check: an identity is 32 bytes, refused
+            // before any operation exists. Twin of FakeAgent's.
+            sendEntryError(connection, req, Wire::SyncError::InvalidRequest);
             return;
         }
         if (m_config.credEntryError) {

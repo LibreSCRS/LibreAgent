@@ -5,6 +5,7 @@
 
 #include "../CertFieldsExtra.h"
 #include "../FieldExtraKeys.h"
+#include "../KeyRecords.h"
 
 #include <QDBusMetaType>
 #include <QDBusObjectPath>
@@ -48,7 +49,7 @@ const QDBusArgument& operator>>(const QDBusArgument& arg, CertFieldWire& f)
     return arg;
 }
 
-// Certificates1 cert struct `(s b a{sa{s(ssv)}} u as as u b ay s u b)`. The nested
+// Certificates1 cert struct `(s b a{sa{s(ssv)}} u as as u b ay s u b s ay)`. The nested
 // field-group maps are the registered CertFieldGroupsWire type, so Qt derives
 // the exact `a{sa{s(ssv)}}` signature in both directions (a fake agent reuses
 // the `<<` to emit a faithful payload; the client uses `>>`). Both must exist
@@ -96,6 +97,7 @@ QDBusArgument& operator<<(QDBusArgument& arg, const CertInfoWire& c)
     arg << static_cast<uint>(c.trustStatus);  // trustStatus
     arg << c.alwaysAuthenticate;              // alwaysAuthenticate
     arg << c.keyId << c.keyType << static_cast<uint>(c.keyBits) << c.canDerive;
+    arg << c.pairing << c.keyIdentity;
     arg.endStructure();
     return arg;
 }
@@ -108,14 +110,14 @@ const QDBusArgument& operator>>(const QDBusArgument& arg, CertInfoWire& c)
 
     // Trailing members: u keyUsageBits, as EKU OIDs, as chainSubjectCns,
     // u trustStatus, b alwaysAuthenticate, ay keyId, s keyType, u keyBits,
-    // b canDerive. keyUsageBits/trustStatus are `u`;
+    // b canDerive, s pairing, ay keyIdentity. keyUsageBits/trustStatus are `u`;
     // the client localizes the KeyUsage bitmask and renders the trust verdict
     // (Unknown until evaluated).
     uint keyUsageBits = 0;
     uint trustStatus = 0;
     uint keyBits = 0;
     arg >> keyUsageBits >> c.extendedKeyUsageOids >> c.chainSubjectCns >> trustStatus >> c.alwaysAuthenticate >>
-        c.keyId >> c.keyType >> keyBits >> c.canDerive;
+        c.keyId >> c.keyType >> keyBits >> c.canDerive >> c.pairing >> c.keyIdentity;
     c.keyBits = keyBits;
     c.keyUsageBits = keyUsageBits;
     c.trustStatus = trustStatus;
@@ -207,6 +209,12 @@ void ensureDBusMetatypes()
         qDBusRegisterMetaType<CertListWire>();
         qDBusRegisterMetaType<PhotoMapWire>();
         qDBusRegisterMetaType<CredentialRecordsWire>();
+        // The same type as CredentialRecordsWire, registered above; this adds
+        // only its name, which QtDBus looks a reference out-parameter up by.
+        qRegisterMetaType<KeyRecordsWire>("LibreSCRS::AgentClient::KeyRecordsWire");
+        // `aay`: a PIN record's "protects". QtDBus marshals QByteArray and
+        // QStringList natively, but a list of byte arrays only once registered.
+        qDBusRegisterMetaType<QList<QByteArray>>();
         qDBusRegisterMetaType<BatchDocumentWire>();
         qDBusRegisterMetaType<BatchDocumentsWire>();
         qDBusRegisterMetaType<SignBatchRowWire>();
@@ -284,7 +292,7 @@ QList<FieldGroup> toFieldGroups(const IdentityFieldsWire& fields)
     return groups;
 }
 
-QList<CertificateInfo> toCertificateInfos(const CertListWire& certs)
+std::optional<QList<CertificateInfo>> toCertificateInfos(const CertListWire& certs)
 {
     QList<CertificateInfo> out;
     out.reserve(certs.size());
@@ -331,6 +339,16 @@ QList<CertificateInfo> toCertificateInfos(const CertListWire& certs)
         info.keyUsageBits = wire.keyUsageBits;
         info.extendedKeyUsageOids = wire.extendedKeyUsageOids;
         info.chainSubjectCns = wire.chainSubjectCns;
+        // The pairing and the key on offer, by the rule both transports share
+        // (KeyRecords.h): a token this build does not know offers nothing; a
+        // malformed entry refuses the whole result, as the socket codec
+        // refuses the frame.
+        const std::optional<CertificateKey> key = certificateKeyOf(wire.pairing, wire.keyIdentity);
+        if (!key) {
+            return std::nullopt;
+        }
+        info.pairing = key->pairing;
+        info.keyIdentity = key->keyIdentity;
         // The grouped fields dict, whole. The typed members above are the four
         // cells a caller needs without knowing the group vocabulary; a viewer
         // needs the rest -- serial, version, DN components, public-key detail,
@@ -379,11 +397,41 @@ std::vector<BatchSignRow> toBatchSignRows(const SignBatchRowsWire& rows)
     return out;
 }
 
-CredentialList toCredentialList(const CredentialRecordsWire& records)
+std::optional<QList<KeyInfo>> toKeyInfos(const KeyRecordsWire& keys)
+{
+    QList<KeyInfo> out;
+    out.reserve(keys.size());
+    for (const QVariantMap& record : keys) {
+        std::optional<KeyInfo> key = keyInfoFromRecord(record);
+        if (!key) {
+            return std::nullopt;
+        }
+        out.append(std::move(*key));
+    }
+    return out;
+}
+
+std::optional<CredentialList> toCredentialList(const CredentialRecordsWire& records)
 {
     CredentialList out;
     out.reserve(records.size());
-    for (const QVariantMap& record : records) {
+    for (QVariantMap record : records) {
+        // `protects` is an `aay` inside the record's `a{sv}`: it arrives as a
+        // QDBusArgument, which the public parser does not read. Demarshalled
+        // here into the byte-array list the socket transport hands over too.
+        const auto protects = record.constFind(QStringLiteral("protects"));
+        if (protects != record.constEnd() && protects->metaType() == QMetaType::fromType<QDBusArgument>()) {
+            const auto arg = protects->value<QDBusArgument>();
+            if (arg.currentSignature() != QLatin1String("aay")) {
+                return std::nullopt;
+            }
+            QList<QByteArray> keys;
+            arg >> keys;
+            record.insert(QStringLiteral("protects"), QVariant::fromValue(keys));
+        }
+        if (!credentialRecordIsWellFormed(record)) {
+            return std::nullopt;
+        }
         out.append(CredentialRecord::fromVariantMap(record));
     }
     return out;

@@ -11,7 +11,6 @@
 #include <LibreSCRS/Agent/backend/Authorizer.h>
 #include "Pkcs11BrokerTestSupport.h"
 #include <LibreSCRS/Agent/AgentCore.h>
-#include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/pkcs11/Pkcs11Broker.h>
 #include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
 #include "fakes/FakeAuthorizer.h"
@@ -39,12 +38,12 @@ namespace {
 
 constexpr const char* kReader = "/org/librescrs/Agent/reader/0";
 constexpr const char* kCertId = "abc123";
+// The key the raw operations name.
+const std::vector<std::uint8_t> kKey(32, 0x11);
 const std::vector<std::uint8_t> kDer{0xde, 0xad, 0xbe, 0xef};
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03};
 // A PIN of the card, as the lease knows it.
 const std::string kPinId = "0x81";
-// The key the read cache files the card's certificates under.
-constexpr const char* kCacheKey = "card-A";
 
 Pkcs11Broker::Caller appCaller()
 {
@@ -59,7 +58,7 @@ Pkcs11Broker::CryptoOutcome signRawMechanismOutcome(Pkcs11Broker& obj, Mechanism
 {
     using CO = Pkcs11Broker::CryptoOutcome;
     auto cap = std::make_shared<std::optional<CO>>();
-    obj.signRaw(kReader, kCertId, m, MechParamsEmpty{}, kInput, caller,
+    obj.signRaw(kReader, kKey, m, MechParamsEmpty{}, kInput, caller,
                 Reply<CO, std::vector<std::uint8_t>>{[cap](const std::vector<std::uint8_t>&) { *cap = CO::Ok; },
                                                      [cap](CO oc) { *cap = oc; }, CO::CardError});
     if (!cap->has_value()) {
@@ -72,7 +71,7 @@ Pkcs11Broker::CryptoOutcome decryptMechanismOutcome(Pkcs11Broker& obj, Mechanism
 {
     using CO = Pkcs11Broker::CryptoOutcome;
     auto cap = std::make_shared<std::optional<CO>>();
-    obj.decrypt(kReader, kCertId, m, MechParamsEmpty{}, kInput, caller,
+    obj.decrypt(kReader, kKey, m, MechParamsEmpty{}, kInput, caller,
                 Reply<CO, std::vector<std::uint8_t>>{[cap](const std::vector<std::uint8_t>&) { *cap = CO::Ok; },
                                                      [cap](CO oc) { *cap = oc; }, CO::CardError});
     if (!cap->has_value()) {
@@ -85,7 +84,7 @@ Pkcs11Broker::CryptoOutcome deriveOutcome(Pkcs11Broker& obj, const MechanismPara
 {
     using CO = Pkcs11Broker::CryptoOutcome;
     auto cap = std::make_shared<std::optional<CO>>();
-    obj.derive(kReader, kCertId, params, appCaller(),
+    obj.derive(kReader, kKey, params, appCaller(),
                Reply<CO, std::vector<std::uint8_t>>{[cap](const std::vector<std::uint8_t>&) { *cap = CO::Ok; },
                                                     [cap](CO oc) { *cap = oc; }, CO::CardError});
     if (!cap->has_value()) {
@@ -118,16 +117,13 @@ struct Harness
     std::vector<std::uint8_t> capturedDerivePoint;
 
     int loginCalls{0};
+    int publicKeyCalls{0};
     int signCalls{0};
     int decryptCalls{0};
     // The requester (caller display label) the crypto seam last received, so a
     // test can assert it reaches the PIN-as-consent prompt (never blank).
     std::string capturedSignRequester;
     std::string capturedDecryptRequester;
-    // The certificates of the card in the reader, as a completed read leaves
-    // them: the real cache, looked up as the agent looks it up.
-    CardReadCache readCache;
-    int cachedLookups{0};
 
     // Wired into Deps::shutdown (defaults to never-cancellable); a test binds a
     // CancelSource token to drive the completion-wrapper re-check.
@@ -142,12 +138,15 @@ struct Harness
             .lease = lease,
             .authorizer = authz,
             .certDer = certDerSeam([this](const std::string&, const std::string&) { return certDerResult; }),
-            .publicKey = publicKeySeam([this](const std::string&, const std::string&) { return publicKeyResult; }),
+            .publicKey = publicKeySeam([this](const std::string&, const KeyIdentityBytes&) {
+                ++publicKeyCalls;
+                return publicKeyResult;
+            }),
             .login = loginSeam([this](const std::string&) {
                 ++loginCalls;
                 return loginOutcome;
             }),
-            .signRaw = cryptoSeam([this](const std::string&, const std::string&, std::span<const std::uint8_t>,
+            .signRaw = cryptoSeam([this](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                          const std::string& requester, const Pkcs11Broker::LeasePinState&) {
                 ++signCalls;
                 capturedSignRequester = requester;
@@ -156,14 +155,14 @@ struct Harness
                 }
                 return signResult;
             }),
-            .decrypt = cryptoSeam([this](const std::string&, const std::string&, std::span<const std::uint8_t>,
+            .decrypt = cryptoSeam([this](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                          const std::string& requester, const Pkcs11Broker::LeasePinState&) {
                 ++decryptCalls;
                 capturedDecryptRequester = requester;
                 return decryptResult;
             }),
             .derive = !wireDerive ? Pkcs11Broker::CryptoSeam{}
-                                  : cryptoSeam([this](const std::string&, const std::string&,
+                                  : cryptoSeam([this](const std::string&, const KeyIdentityBytes&,
                                                       std::span<const std::uint8_t> bytes, const std::string&,
                                                       const Pkcs11Broker::LeasePinState&) {
                                         ++deriveCalls;
@@ -171,11 +170,6 @@ struct Harness
                                         return deriveResult;
                                     }),
             .resolveCardKey = [this](const std::string&) { return cardKey; },
-            .cachedCertificates =
-                [this](const std::string&) {
-                    ++cachedLookups;
-                    return readCache.getCertificates(kCacheKey);
-                },
             .shutdown = shutdown,
             .now = [this]() { return clockNow; },
         }};
@@ -219,83 +213,6 @@ TEST(Pkcs11Broker, CertDerThrowsUnknownCardWhenNoCard)
     }
 }
 
-// --- PssCertificates: which keys sign RSA-PSS, from the last completed read ---
-
-namespace {
-
-CertSnapshot cachedCert(std::string certId, bool canSignPss)
-{
-    CertSnapshot c;
-    c.certId = std::move(certId);
-    c.signingCapable = true;
-    c.keyType = KeyType::Rsa;
-    c.keyBits = 2048;
-    c.canSignPss = canSignPss;
-    return c;
-}
-
-} // namespace
-
-// The answer is exactly the certificates whose key signs RSA-PSS. Public data:
-// no login, no lease, no PIN prompt, no card.
-TEST(Pkcs11Broker, PssCertificatesNamesExactlyTheKeysThatSignRsaPss)
-{
-    Harness h;
-    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true), cachedCert("pkcs1-only", false)}, {});
-    auto obj = h.make();
-    const auto ids = obj.pssCertificates(kReader, appCaller());
-    ASSERT_TRUE(ids.has_value());
-    EXPECT_EQ(*ids, std::vector<std::string>{"signs-pss"});
-    EXPECT_EQ(h.loginCalls + h.signCalls + h.decryptCalls, 0);
-    EXPECT_FALSE(h.lease->isActive(Pkcs11::LeaseKey{.caller = CallerToken{":1.42"}, .card = *h.cardKey}, h.clockNow))
-        << "asking grants nothing";
-}
-
-// A card that was read and has no such key is a verdict: an empty answer, not
-// an error.
-TEST(Pkcs11Broker, PssCertificatesOfACardWithNoSuchKeyIsAnEmptyAnswer)
-{
-    Harness h;
-    h.readCache.putCertificates(kCacheKey, {cachedCert("pkcs1-only", false)}, {});
-    auto obj = h.make();
-    auto ids = obj.pssCertificates(kReader, appCaller());
-    ASSERT_TRUE(ids.has_value());
-    EXPECT_TRUE(ids->empty());
-
-    h.readCache.putCertificates(kCacheKey, {}, {});
-    ids = obj.pssCertificates(kReader, appCaller());
-    ASSERT_TRUE(ids.has_value()) << "a read that found no certificate is a completed read";
-    EXPECT_TRUE(ids->empty());
-}
-
-// With no completed read the agent does not know, and says so: an error the
-// caller asks again after, never an empty answer it would take for a verdict
-// and never the answer for a certificate that does not exist.
-TEST(Pkcs11Broker, PssCertificatesWithoutACompletedReadIsACardError)
-{
-    Harness h;
-    auto obj = h.make();
-    const auto ids = obj.pssCertificates(kReader, appCaller());
-    ASSERT_FALSE(ids.has_value()) << "no read yet is not 'no such key'";
-    EXPECT_EQ(ids.error(), Pkcs11Broker::CryptoOutcome::CardError);
-    EXPECT_NE(ids.error(), Pkcs11Broker::CryptoOutcome::KeyNotFound);
-    EXPECT_EQ(h.cachedLookups, 1);
-}
-
-// A reader with no card is UnknownCard, as for CertDer, and the cache is not
-// even asked.
-TEST(Pkcs11Broker, PssCertificatesWithNoCardIsUnknownCardAndNeverAsksTheCache)
-{
-    Harness h;
-    h.readCache.putCertificates(kCacheKey, {cachedCert("signs-pss", true)}, {});
-    h.cardKey = std::nullopt;
-    auto obj = h.make();
-    const auto ids = obj.pssCertificates(kReader, appCaller());
-    ASSERT_FALSE(ids.has_value());
-    EXPECT_EQ(ids.error(), Pkcs11Broker::CryptoOutcome::UnknownCard);
-    EXPECT_EQ(h.cachedLookups, 0);
-}
-
 // PublicKey is public data (no consent/lease) returning, for an RSA key, the
 // modulus + exponent the crypto-free module serves as CKA_MODULUS /
 // CKA_PUBLIC_EXPONENT.
@@ -303,7 +220,7 @@ TEST(Pkcs11Broker, PublicKeyReturnsModulusAndExponent)
 {
     Harness h;
     auto obj = h.make();
-    const auto pk = callPublicKey(obj, kReader, kCertId, appCaller());
+    const auto pk = callPublicKey(obj, kReader, kKey, appCaller());
     const auto& rsa = std::get<Operations::RsaPublicKey>(pk);
     EXPECT_EQ(rsa.modulus, (std::vector<std::uint8_t>{0xAB, 0xCD}));
     EXPECT_EQ(rsa.exponent, (std::vector<std::uint8_t>{0x01, 0x00, 0x01}));
@@ -316,7 +233,7 @@ TEST(Pkcs11Broker, PublicKeyServesAnEcPoint)
     h.publicKeyResult = Pkcs11Broker::PublicKey{Operations::EcPublicKey{
         .crv = "P-384", .x = std::vector<std::uint8_t>(48, 0x11), .y = std::vector<std::uint8_t>(48, 0x22)}};
     auto obj = h.make();
-    const auto pk = callPublicKey(obj, kReader, kCertId, appCaller());
+    const auto pk = callPublicKey(obj, kReader, kKey, appCaller());
     const auto* ec = std::get_if<Operations::EcPublicKey>(&pk);
     ASSERT_NE(ec, nullptr);
     EXPECT_EQ(ec->crv, "P-384");
@@ -329,7 +246,7 @@ TEST(Pkcs11Broker, PublicKeyThrowsKeyNotFoundOnMiss)
     h.publicKeyResult = std::unexpected(Pkcs11Broker::CryptoOutcome::KeyNotFound);
     auto obj = h.make();
     try {
-        static_cast<void>(callPublicKey(obj, kReader, kCertId, appCaller()));
+        static_cast<void>(callPublicKey(obj, kReader, kKey, appCaller()));
         FAIL() << "expected KeyNotFound";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::KeyNotFound);
@@ -344,7 +261,7 @@ TEST(Pkcs11Broker, PublicKeyRefusesAKeyOfAnotherKind)
     h.publicKeyResult = std::unexpected(Pkcs11Broker::CryptoOutcome::NotSupported);
     auto obj = h.make();
     try {
-        static_cast<void>(callPublicKey(obj, kReader, kCertId, appCaller()));
+        static_cast<void>(callPublicKey(obj, kReader, kKey, appCaller()));
         FAIL() << "expected NotSupported";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::NotSupported);
@@ -357,7 +274,7 @@ TEST(Pkcs11Broker, PublicKeyThrowsUnknownCardWhenNoCard)
     h.cardKey = std::nullopt;
     auto obj = h.make();
     try {
-        static_cast<void>(callPublicKey(obj, kReader, kCertId, appCaller()));
+        static_cast<void>(callPublicKey(obj, kReader, kKey, appCaller()));
         FAIL() << "expected UnknownCard";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UnknownCard);
@@ -372,7 +289,7 @@ TEST(Pkcs11Broker, LoginGrantsLeaseAndReturnsIdleTimeout)
     EXPECT_EQ(idle, 600u); // 10 min idle timeout
     EXPECT_EQ(h.loginCalls, 1);
     // The lease is now active for (caller, card): a SignRaw rides it.
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())));
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
 }
 
 TEST(Pkcs11Broker, LoginRejectedWhenAuthorizerDenies)
@@ -390,14 +307,13 @@ TEST(Pkcs11Broker, LoginRejectedWhenAuthorizerDenies)
         .lease = h.lease,
         .authorizer = deny,
         .certDer = certDerSeam([&](const std::string&, const std::string&) { return h.certDerResult; }),
-        .publicKey = publicKeySeam([&](const std::string&, const std::string&) { return h.publicKeyResult; }),
+        .publicKey = publicKeySeam([&](const std::string&, const KeyIdentityBytes&) { return h.publicKeyResult; }),
         .login = loginSeam([&](const std::string&) { return h.loginOutcome; }),
-        .signRaw = cryptoSeam([&](const std::string&, const std::string&, std::span<const std::uint8_t>,
+        .signRaw = cryptoSeam([&](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                   const std::string&, const Pkcs11Broker::LeasePinState&) { return h.signResult; }),
-        .decrypt = cryptoSeam([&](const std::string&, const std::string&, std::span<const std::uint8_t>,
+        .decrypt = cryptoSeam([&](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                   const std::string&, const Pkcs11Broker::LeasePinState&) { return h.decryptResult; }),
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; },
     }};
     try {
@@ -433,17 +349,16 @@ TEST(Pkcs11Broker, LoginDoesNotWaitForTheAuthority)
         .lease = h.lease,
         .authorizer = slow,
         .certDer = certDerSeam([&](const std::string&, const std::string&) { return h.certDerResult; }),
-        .publicKey = publicKeySeam([&](const std::string&, const std::string&) { return h.publicKeyResult; }),
+        .publicKey = publicKeySeam([&](const std::string&, const KeyIdentityBytes&) { return h.publicKeyResult; }),
         .login = loginSeam([&](const std::string&) {
             ++h.loginCalls;
             return h.loginOutcome;
         }),
-        .signRaw = cryptoSeam([&](const std::string&, const std::string&, std::span<const std::uint8_t>,
+        .signRaw = cryptoSeam([&](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                   const std::string&, const Pkcs11Broker::LeasePinState&) { return h.signResult; }),
-        .decrypt = cryptoSeam([&](const std::string&, const std::string&, std::span<const std::uint8_t>,
+        .decrypt = cryptoSeam([&](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                   const std::string&, const Pkcs11Broker::LeasePinState&) { return h.decryptResult; }),
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; },
     }};
 
@@ -491,7 +406,7 @@ TEST(Pkcs11Broker, LogoutRevokesLease)
     obj.logout(kReader, appCaller());
     // SignRaw now fails not-logged-in.
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn after logout";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -523,7 +438,7 @@ TEST(Pkcs11Broker, ALoginStateQueryDoesNotExtendTheLease)
     h.clockNow += minutes(2);                           // t=11: 10 idle minutes since the login
     EXPECT_FALSE(obj.loginActive(kReader, appCaller()));
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "the query at t=9 must not have kept the lease alive";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -570,7 +485,7 @@ TEST(Pkcs11Broker, SignRawWithoutLoginThrowsUserNotLoggedIn)
     Harness h;
     auto obj = h.make();
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -578,12 +493,61 @@ TEST(Pkcs11Broker, SignRawWithoutLoginThrowsUserNotLoggedIn)
     EXPECT_EQ(h.signCalls, 0) << "no card op without a lease";
 }
 
+// A key identity is 32 bytes. A raw request that names one of another length
+// is an invalid request: refused before the card is resolved or the lease
+// touched, and nothing reaches a seam -- no card is asked anything.
+TEST(Pkcs11Broker, PkRawOperationKeyOfWrongLengthIsRejected)
+{
+    using CO = Pkcs11Broker::CryptoOutcome;
+    for (const std::size_t length : {std::size_t{0}, std::size_t{31}, std::size_t{33}}) {
+        Harness h;
+        auto obj = h.make();
+        static_cast<void>(callLogin(obj, kReader, appCaller()));
+        const std::vector<std::uint8_t> key(length, 0x11);
+        const auto outcome = [](auto run) {
+            auto cap = std::make_shared<std::optional<CO>>();
+            run(Reply<CO, std::vector<std::uint8_t>>{[cap](const std::vector<std::uint8_t>&) { *cap = CO::Ok; },
+                                                     [cap](CO oc) { *cap = oc; }, CO::CardError});
+            return cap->value_or(CO::Ok);
+        };
+        EXPECT_EQ(outcome([&](auto reply) {
+                      obj.signRaw(kReader, key, Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, kInput, appCaller(),
+                                  std::move(reply));
+                  }),
+                  CO::InvalidInput)
+            << "sign, length " << length;
+        EXPECT_EQ(outcome([&](auto reply) {
+                      obj.decrypt(kReader, key, Mechanism::RsaPkcs1Decrypt, MechParamsEmpty{}, kInput, appCaller(),
+                                  std::move(reply));
+                  }),
+                  CO::InvalidInput)
+            << "decrypt, length " << length;
+        EXPECT_EQ(outcome([&](auto reply) {
+                      obj.derive(kReader, key,
+                                 MechParamsEcdh{.peerPublicPoint = std::vector<std::uint8_t>(65, 0x04),
+                                                .kdf = kEcdhKdfNull,
+                                                .sharedData = {}},
+                                 appCaller(), std::move(reply));
+                  }),
+                  CO::InvalidInput)
+            << "derive, length " << length;
+        try {
+            static_cast<void>(callPublicKey(obj, kReader, key, appCaller()));
+            ADD_FAILURE() << "public key, length " << length << ": answered";
+        } catch (CO oc) {
+            EXPECT_EQ(oc, CO::InvalidInput) << "public key, length " << length;
+        }
+        EXPECT_EQ(h.signCalls + h.decryptCalls + h.deriveCalls + h.publicKeyCalls, 0)
+            << "length " << length << ": nothing reached the card";
+    }
+}
+
 TEST(Pkcs11Broker, SignRawWithinLeaseReturnsBytes)
 {
     Harness h;
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
-    const auto sig = callSignRaw(obj, kReader, kCertId, kInput, appCaller());
+    const auto sig = callSignRaw(obj, kReader, kKey, kInput, appCaller());
     EXPECT_EQ(sig, (std::vector<std::uint8_t>{'S', 'I', 'G'}));
     EXPECT_EQ(h.signCalls, 1);
 }
@@ -596,9 +560,9 @@ TEST(Pkcs11Broker, CryptoSeamReceivesTheCallerLabelAsRequester)
     Harness h;
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
-    static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+    static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
     EXPECT_EQ(h.capturedSignRequester, "firefox") << "SignRaw threads the caller label to the prompt";
-    static_cast<void>(callDecrypt(obj, kReader, kCertId, kInput, appCaller()));
+    static_cast<void>(callDecrypt(obj, kReader, kKey, kInput, appCaller()));
     EXPECT_EQ(h.capturedDecryptRequester, "firefox") << "Decrypt threads the caller label to the prompt";
 }
 
@@ -608,9 +572,9 @@ TEST(Pkcs11Broker, SignRawTouchExtendsIdleClock)
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller())); // grant at t=0
     h.clockNow += minutes(9);
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()))); // touch at t=9
-    h.clockNow += minutes(9);                                                                    // t=18, < 9+10
-    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller())))
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()))); // touch at t=9
+    h.clockNow += minutes(9);                                                                 // t=18, < 9+10
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())))
         << "the touch at t=9 kept the lease alive past the original 10-min idle";
 }
 
@@ -621,7 +585,7 @@ TEST(Pkcs11Broker, SignRawExpiredLeaseThrowsUserNotLoggedIn)
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     h.clockNow += minutes(11); // past idle timeout, no intervening touch
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn for an expired lease";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -635,7 +599,7 @@ TEST(Pkcs11Broker, SignRawAuthFailedRevokesLease)
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected AuthFailed";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::AuthFailed);
@@ -643,7 +607,7 @@ TEST(Pkcs11Broker, SignRawAuthFailedRevokesLease)
     // Lease was revoked -> next op is not-logged-in (forces a re-prompt).
     h.signResult = Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::Ok, {'S'}};
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected UserNotLoggedIn after an auth-failure-revoked lease";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -697,7 +661,7 @@ TEST(Pkcs11Broker, DecryptWithinLeaseReturnsPlaintext)
     Harness h;
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
-    const auto pt = callDecrypt(obj, kReader, kCertId, kInput, appCaller());
+    const auto pt = callDecrypt(obj, kReader, kKey, kInput, appCaller());
     EXPECT_EQ(pt, (std::vector<std::uint8_t>{'P', 'T'}));
     EXPECT_EQ(h.decryptCalls, 1);
 }
@@ -712,7 +676,7 @@ TEST(Pkcs11Broker, NamSignNotSupportedSurfacesNotSupported)
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected NotSupported";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::NotSupported);
@@ -726,7 +690,7 @@ TEST(Pkcs11Broker, NamDecryptNotSupportedSurfacesNotSupported)
     auto obj = h.make();
     static_cast<void>(callLogin(obj, kReader, appCaller()));
     try {
-        static_cast<void>(callDecrypt(obj, kReader, kCertId, kInput, appCaller()));
+        static_cast<void>(callDecrypt(obj, kReader, kKey, kInput, appCaller()));
         FAIL() << "expected NotSupported";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::NotSupported);
@@ -741,7 +705,7 @@ TEST(Pkcs11Broker, LeaseScopedToCaller)
     // A different caller has no lease for the same card.
     Pkcs11Broker::Caller other{.busName = CallerToken{":1.99"}, .label = "evil"};
     try {
-        static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, other));
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, other));
         FAIL() << "a different caller must not ride :1.42's lease";
     } catch (Pkcs11Broker::CryptoOutcome oc) {
         EXPECT_EQ(oc, Pkcs11Broker::CryptoOutcome::UserNotLoggedIn);
@@ -763,10 +727,10 @@ TEST(Pkcs11Broker, ForwardsRsaPkcs1MechanismToSeam)
         .lease = h.lease,
         .authorizer = h.authz,
         .certDer = certDerSeam([&](const std::string&, const std::string&) { return h.certDerResult; }),
-        .publicKey = publicKeySeam([&](const std::string&, const std::string&) { return h.publicKeyResult; }),
+        .publicKey = publicKeySeam([&](const std::string&, const KeyIdentityBytes&) { return h.publicKeyResult; }),
         .login = loginSeam([&](const std::string&) { return h.loginOutcome; }),
         .signRaw =
-            [&](const std::string&, const std::string&, Mechanism m, const MechanismParams& p,
+            [&](const std::string&, const KeyIdentityBytes&, Mechanism m, const MechanismParams& p,
                 std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                 std::function<void(Pkcs11Broker::CryptoResult)> done) {
                 sawSign = m;
@@ -774,7 +738,7 @@ TEST(Pkcs11Broker, ForwardsRsaPkcs1MechanismToSeam)
                 done(h.signResult);
             },
         .decrypt =
-            [&](const std::string&, const std::string&, Mechanism m, const MechanismParams& p,
+            [&](const std::string&, const KeyIdentityBytes&, Mechanism m, const MechanismParams& p,
                 std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                 std::function<void(Pkcs11Broker::CryptoResult)> done) {
                 sawDecrypt = m;
@@ -782,11 +746,10 @@ TEST(Pkcs11Broker, ForwardsRsaPkcs1MechanismToSeam)
                 done(h.decryptResult);
             },
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; }}};
     static_cast<void>(callLogin(obj, kReader, appCaller()));
-    static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
-    static_cast<void>(callDecrypt(obj, kReader, kCertId, kInput, appCaller()));
+    static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
+    static_cast<void>(callDecrypt(obj, kReader, kKey, kInput, appCaller()));
     EXPECT_EQ(sawSign, Mechanism::RsaPkcs1Sign);
     EXPECT_EQ(sawDecrypt, Mechanism::RsaPkcs1Decrypt);
     EXPECT_TRUE(signEmpty);
@@ -826,21 +789,20 @@ TEST(Pkcs11Broker, SignRawAcceptsEcdsaMechanismEndToEnd)
         .lease = h.lease,
         .authorizer = h.authz,
         .certDer = certDerSeam([&](const std::string&, const std::string&) { return h.certDerResult; }),
-        .publicKey = publicKeySeam([&](const std::string&, const std::string&) { return h.publicKeyResult; }),
+        .publicKey = publicKeySeam([&](const std::string&, const KeyIdentityBytes&) { return h.publicKeyResult; }),
         .login = loginSeam([&](const std::string&) { return h.loginOutcome; }),
         .signRaw =
-            [&](const std::string&, const std::string&, Mechanism m, const MechanismParams&,
+            [&](const std::string&, const KeyIdentityBytes&, Mechanism m, const MechanismParams&,
                 std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                 std::function<void(Pkcs11Broker::CryptoResult)> done) {
                 ++h.signCalls;
                 sawSign = m;
                 done(h.signResult); // Ok / {'S','I','G'}
             },
-        .decrypt = [&](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+        .decrypt = [&](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                        std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                        std::function<void(Pkcs11Broker::CryptoResult)> done) { done(h.decryptResult); },
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; }}};
     static_cast<void>(callLogin(obj, kReader, appCaller()));
 
@@ -871,21 +833,20 @@ TEST(Pkcs11Broker, SignRawForwardsEachRsaPssMechanismAsItself)
         .lease = h.lease,
         .authorizer = h.authz,
         .certDer = certDerSeam([&](const std::string&, const std::string&) { return h.certDerResult; }),
-        .publicKey = publicKeySeam([&](const std::string&, const std::string&) { return h.publicKeyResult; }),
+        .publicKey = publicKeySeam([&](const std::string&, const KeyIdentityBytes&) { return h.publicKeyResult; }),
         .login = loginSeam([&](const std::string&) { return h.loginOutcome; }),
         .signRaw =
-            [&](const std::string&, const std::string&, Mechanism m, const MechanismParams& p,
+            [&](const std::string&, const KeyIdentityBytes&, Mechanism m, const MechanismParams& p,
                 std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                 std::function<void(Pkcs11Broker::CryptoResult)> done) {
                 saw.push_back(m);
                 allEmpty = allEmpty && std::holds_alternative<MechParamsEmpty>(p);
                 done(h.signResult);
             },
-        .decrypt = [&](const std::string&, const std::string&, Mechanism, const MechanismParams&,
+        .decrypt = [&](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
                        std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
                        std::function<void(Pkcs11Broker::CryptoResult)> done) { done(h.decryptResult); },
         .resolveCardKey = [&](const std::string&) { return h.cardKey; },
-        .cachedCertificates = [](const std::string&) { return std::nullopt; },
         .now = [&]() { return h.clockNow; }}};
     const std::vector<Mechanism> pss{Mechanism::RsaPssSha256Sign, Mechanism::RsaPssSha384Sign,
                                      Mechanism::RsaPssSha512Sign};

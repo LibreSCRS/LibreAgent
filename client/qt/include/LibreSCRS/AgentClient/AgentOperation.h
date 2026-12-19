@@ -181,6 +181,11 @@ public:
     [[nodiscard]] QList<FieldGroup> identityResult() const;
     /// @brief Certificate payload of a `readCertificates()` operation.
     [[nodiscard]] QList<CertificateInfo> certificatesResult() const;
+    /// @brief The keys the card describes, from the same `readCertificates()`
+    ///        operation as `certificatesResult()`: every key, whether or not a
+    ///        certificate offers it (`CertificateInfo::keyIdentity` names the
+    ///        ones that are offered).
+    [[nodiscard]] QList<KeyInfo> keysResult() const;
     /// @brief Photo payload of a `getPhoto()` operation — move-only sealed-fd
     ///        items the caller must read and close promptly (the agent retains
     ///        no copy). First call takes ownership; later calls return empty.

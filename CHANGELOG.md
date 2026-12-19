@@ -7,6 +7,54 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **Keys are addressed by their identity on both transports.** A key's
+  identity is the SHA-256 of its canonical SubjectPublicKeyInfo, 32 bytes,
+  and it is the one name a key has on every transport.
+  - Every certificate carries a required `pairing` (`noKey`, `proven`,
+    `cardDeclared`, `keyMismatch`) and, when the pairing offers a key, that
+    key's `keyIdentity`. A pairing token a client does not know reads as
+    `noKey`: it never offers a key. On D-Bus the certificate structure gains
+    `s pairing` and `ay keyIdentity` at its end
+    (`a(sba{sa{s(ssv)}}uasasubaysubsay)`), an empty `ay` naming no key.
+  - The certificate listing gains a required second part, `keys`: one record
+    per key of the card, with its label, type and size, what it can do
+    (`canSign`, `canDecipher`, `canDerive`, `canSignPss`), whether the card
+    asks for the PIN before every use, its `protection` (`unknown`, `none`,
+    `pin`) with the `pinId` of the PIN that protects it (present exactly when
+    the protection is `pin`), whether it waits for activation and can be
+    activated here, and the card it is on. On D-Bus `Certificates1.Result`
+    and `GetResult` carry it as a second argument, `keys aa{sv}`, with
+    snake_case keys. A protection token a client does not know reads as
+    `unknown`, and the PIN it names is dropped.
+  - The raw operations name the key by its identity instead of a certificate:
+    socket `Pkcs11.PublicKey`, `Pkcs11.SignRaw`, `Pkcs11.Decrypt` and
+    `Pkcs11.Derive` take `key`; D-Bus `Pkcs11_1.PublicKey`, `EcPublicKey`,
+    `SignRaw`, `Decrypt` and `Derive` take `ay keyIdentity`. `CertDer` keeps
+    its `certId`. Any other length than 32 bytes is `InvalidRequest`, before
+    the card is read.
+  - Key activation names its key: `ActivateSigningKey` takes the key identity
+    (`key` on the socket, `ay keyIdentity` on D-Bus), and the `activateKey`
+    option of `ManagePin` is a key identity (`ay` on D-Bus) that must be one
+    of the keys the addressed PIN protects. The former boolean is refused.
+  - A PIN record says which keys it protects (`protects`) and, when it can be
+    unblocked, by which PIN (`unblockedBy`); the key-activation keys move from
+    the PIN record to the key record. A PIN operation's result can carry the
+    state the PIN is left in (`pinStateAfter`).
+  - New error code `KeyNotActive` (21): the key cannot be used until a step
+    this software does not offer for it is completed. It is the outcome of an
+    asynchronous signature, decided before any prompt.
+  - New feature token `key-identity`: a client that does not see it knows,
+    before its first call, that the agent was not built from its release.
+  - The PKCS#11 module asks the agent by key identity, and a key that waits
+    for an activation it cannot be given is not offered for signing: the
+    module refuses before any PIN is asked for.
+  - `Pkcs11Agent::AgentClient`'s `publicKey`, `signRaw`, `decrypt` and
+    `derive` take a `KeyIdentityBytes` instead of a certificate id, and the
+    login lease remembers each verified PIN by its `pinId`
+    (`LeaseManager::isPinVerified`, `markPinVerified` and `clearPinVerified`
+    take one; `anyPinVerified` is new): a PIN verified in a lease never stands
+    for another PIN of the card.
+
 - **A signature with a qualified key says so in the PIN prompt.** When a
   PKCS#11 or Keychain signature uses a key whose certificate is qualified for
   electronic signatures (`ParsedCertificate::isQualifiedESignature()`), the
@@ -171,12 +219,10 @@ Notable user-visible changes per release. Format follows
   (`InvalidRequest`) for a key that is not RSA, for a key it does not sign
   RSA-PSS with, for an input of any other length and for a modulus too short
   for the hash. Which keys it signs RSA-PSS with is reported per certificate:
-  the new required `cert-info` key `canSignPss` on the socket, and on D-Bus
-  the new method `Pkcs11_1.PssCertificates(reader) -> certIds`, answered from
-  the last completed read of the card (an empty list is a verdict;
-  `CommunicationError` means no read has completed yet and is not one). The
-  D-Bus certificate structure is unchanged. An RSA key on a card that hashes
-  the message itself (a card that asks for its CAN) does not sign RSA-PSS.
+  the new required `cert-info` key `canSignPss` on the socket, and `canSignPss`
+  (`can_sign_pss` on D-Bus) of the key's record. An RSA key on a card that
+  hashes the message itself (a card that asks for its CAN) does not
+  sign RSA-PSS.
 
 - **The PKCS#11 module offers `CKM_RSA_PKCS_PSS`** on a token one of whose
   RSA keys the agent signs RSA-PSS with, next to `CKM_RSA_PKCS`. The input is
@@ -380,6 +426,30 @@ Three targets ship, each independently usable:
   having happened.
 
 ### Changed
+
+- **A certificate whose key on the card does not match it is no longer
+  offered for signing.** It is still listed, with `pairing` `keyMismatch` as
+  the reason, and it is not `signingCapable`: a signature made with the card's
+  key would not verify against that certificate. Earlier releases offered such
+  a certificate for signing.
+
+- **The Qt client addresses keys by their identity.**
+  - `AgentCard::activateSigningKey(const QByteArray& keyIdentity)` replaces
+    the form without an argument.
+  - `ManagePinOptions::activateKey` is a `QByteArray` (the key identity)
+    instead of a `bool`; it is sent only with `ActivatePin`, and only when it
+    is not empty.
+  - `CredentialRecord` loses `keyActivationPending`, `keyActivatable` and the
+    key-activation guidance; that state is now on the key record. It gains
+    `protects` and `unblockedBy`, and `PinResult` gains `pinStateAfter`.
+  - New: `KeyInfo` (one key record, from `AgentOperation::keysResult()`,
+    with `KeyAlgorithm` and `KeyProtection`),
+    `CertificatePairing` with `CertificateInfo::pairing` and
+    `CertificateInfo::keyIdentity`, `ErrorCode::KeyNotActive`, and
+    `errorCodeSentence()` in `FailureCopy.h`, the general sentence a client
+    shows for a code that has one.
+  - Both transports read a result the same way: what one refuses as
+    malformed, the other refuses whole too.
 
 - **`Pkcs11Agent::AgentClient` has a new pure virtual,
   `closeInheritedTransport()`.** The PKCS#11 module calls it in a forked child

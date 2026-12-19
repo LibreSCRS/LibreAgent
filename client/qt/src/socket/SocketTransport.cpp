@@ -11,6 +11,7 @@
 #include "../ConfigKeyHelpers.h"
 #include "../CscaAnchorMapping.h"
 #include "../FieldExtraKeys.h"
+#include "../KeyRecords.h"
 #include "../dbus/AgentDBus.h"    // shared object/interface name spellings (constants only, no QtDBus)
 #include "../dbus/ErrorNameMap.h" // the short-name half doubles as the socket sync-error map
 
@@ -42,6 +43,8 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <span>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -59,7 +62,18 @@ QString fromStd(const std::string& s)
     return QString::fromStdString(s);
 }
 
+QString fromStd(std::string_view s)
+{
+    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
+}
+
 QByteArray toByteArray(const std::vector<std::uint8_t>& bytes)
+{
+    return QByteArray(reinterpret_cast<const char*>(bytes.data()), static_cast<qsizetype>(bytes.size()));
+}
+
+/// Any contiguous run of bytes -- a key identity or a card id -- as a QByteArray.
+QByteArray toBytes(std::span<const std::uint8_t> bytes)
 {
     return QByteArray(reinterpret_cast<const char*>(bytes.data()), static_cast<qsizetype>(bytes.size()));
 }
@@ -432,6 +446,16 @@ QList<CertificateInfo> toCertificateInfos(const std::vector<Wire::CertInfo>& cer
         info.keyUsageBits = cert.keyUsageBits;
         info.extendedKeyUsageOids = toStringList(cert.ekus);
         info.chainSubjectCns = toStringList(cert.chainSubjectCns);
+        // The pairing and the key on offer, through the rule Marshal.cpp
+        // applies to the bus tokens (KeyRecords.h). The codec has already
+        // refused, with the whole frame, every entry that rule calls
+        // malformed, so it always answers here.
+        if (const std::optional<CertificateKey> key =
+                certificateKeyOf(fromStd(LibreSCRS::Agent::certPairingToken(cert.pairing)),
+                                 cert.keyIdentity ? toBytes(*cert.keyIdentity) : QByteArray())) {
+            info.pairing = key->pairing;
+            info.keyIdentity = key->keyIdentity;
+        }
         // The grouped fields dict, whole -- the same surface Marshal.cpp
         // produces from the D-Bus container, through the same builder, because
         // the consumer renders one shape and does not know which wire it came
@@ -446,6 +470,50 @@ QList<CertificateInfo> toCertificateInfos(const std::vector<Wire::CertInfo>& cer
         }
         fieldsExtra.installInto(info.extra);
         out.append(std::move(info));
+    }
+    return out;
+}
+
+/// One typed key-info, respelled into the snake_case record the bus carries,
+/// so both transports read a key record through keyInfoFromRecord().
+QVariantMap keyInfoToMap(const Wire::KeyInfo& key)
+{
+    QVariantMap map;
+    map.insert(QStringLiteral("key_identity"), toBytes(key.keyIdentity));
+    map.insert(QStringLiteral("label"), fromStd(key.label));
+    map.insert(QStringLiteral("key_type"), fromStd(LibreSCRS::Agent::keyTypeToken(key.keyType)));
+    map.insert(QStringLiteral("key_bits"), key.keyBits);
+    map.insert(QStringLiteral("can_sign"), key.canSign);
+    map.insert(QStringLiteral("can_decipher"), key.canDecipher);
+    map.insert(QStringLiteral("can_derive"), key.canDerive);
+    map.insert(QStringLiteral("can_sign_pss"), key.canSignPss);
+    map.insert(QStringLiteral("always_authenticate"), key.alwaysAuthenticate);
+    map.insert(QStringLiteral("protection"), fromStd(LibreSCRS::Agent::keyProtectionToken(key.protection)));
+    if (key.pinId) {
+        map.insert(QStringLiteral("pin_id"), fromStd(*key.pinId));
+    }
+    map.insert(QStringLiteral("activation_pending"), key.activationPending);
+    map.insert(QStringLiteral("activatable"), key.activatable);
+    if (key.activationGuidanceKey) {
+        map.insert(QStringLiteral("activation_guidance_key"), fromStd(*key.activationGuidanceKey));
+    }
+    if (key.activationGuidanceFallback) {
+        map.insert(QStringLiteral("activation_guidance_fallback"), fromStd(*key.activationGuidanceFallback));
+    }
+    map.insert(QStringLiteral("card_id"), toBytes(key.cardId));
+    return map;
+}
+
+QList<KeyInfo> toKeyInfos(const std::vector<Wire::KeyInfo>& keys)
+{
+    QList<KeyInfo> out;
+    out.reserve(static_cast<qsizetype>(keys.size()));
+    for (const Wire::KeyInfo& key : keys) {
+        // Always a record: the codec refused, with the frame, every key-info
+        // the shared reader would call malformed.
+        if (auto info = keyInfoFromRecord(keyInfoToMap(key))) {
+            out.append(std::move(*info));
+        }
     }
     return out;
 }
@@ -490,6 +558,9 @@ QVariantMap credResultToMap(const Wire::CredentialOpResult& result)
         map.insert(QStringLiteral("retries_left"), *result.retriesLeft);
     }
     map.insert(QStringLiteral("blocked"), result.blocked);
+    if (result.pinStateAfter) {
+        map.insert(QStringLiteral("pin_state_after"), fromStd(*result.pinStateAfter));
+    }
     return map;
 }
 
@@ -515,18 +586,21 @@ QVariantMap credRecordToMap(const Wire::CredentialRecord& record)
     map.insert(QStringLiteral("can_change"), record.canChange);
     map.insert(QStringLiteral("unblockable"), record.unblockable);
     map.insert(QStringLiteral("activatable"), record.activatable);
-    map.insert(QStringLiteral("key_activation_pending"), record.keyActivationPending);
-    map.insert(QStringLiteral("key_activatable"), record.keyActivatable);
     map.insert(QStringLiteral("recovery"), fromStd(record.recovery));
+    QList<QByteArray> protects;
+    protects.reserve(static_cast<qsizetype>(record.protects.size()));
+    for (const auto& key : record.protects) {
+        protects.append(toBytes(key));
+    }
+    map.insert(QStringLiteral("protects"), QVariant::fromValue(protects));
     const auto optStr = [&map](const char* key, const std::optional<std::string>& value) {
         if (value) {
             map.insert(QLatin1String(key), fromStd(*value));
         }
     };
+    optStr("unblocked_by", record.unblockedBy);
     optStr("blocked_guidance_key", record.blockedGuidanceKey);
     optStr("blocked_guidance_fallback", record.blockedGuidanceFallback);
-    optStr("key_activation_guidance_key", record.keyActivationGuidanceKey);
-    optStr("key_activation_guidance_fallback", record.keyActivationGuidanceFallback);
     return map;
 }
 
@@ -551,6 +625,7 @@ OperationPayload toPayload(Wire::OpResult&& result, const std::vector<Wire::Uniq
     } else if (auto* certs = std::get_if<Wire::CertListResult>(&result)) {
         payload.kind = OperationKind::Certificates;
         payload.certificates = toCertificateInfos(certs->certs);
+        payload.keys = toKeyInfos(certs->keys);
     } else if (auto* sign = std::get_if<Wire::SignResult>(&result)) {
         payload.kind = OperationKind::Sign;
         payload.signedArtifact = dupFd(fds[static_cast<std::size_t>(sign->artifact)].get());
@@ -1099,14 +1174,18 @@ StartOutcome SocketTransport::startOperation(const QString& cardId, OperationReq
         manage.pinId = request.pinId.toStdString();
         manage.verb = request.verb.toStdString();
         const auto activateKey = request.options.constFind(QStringLiteral("activateKey"));
-        if (activateKey != request.options.cend()) {
-            manage.activateKey = activateKey->toBool();
+        // The key to activate, by its identity; a value that is not bytes
+        // names no key and is not sent.
+        if (activateKey != request.options.cend() && activateKey->typeId() == QMetaType::QByteArray) {
+            const QByteArray key = activateKey->toByteArray();
+            manage.activateKey = std::vector<std::uint8_t>(key.cbegin(), key.cend());
         }
         wire = std::move(manage);
         break;
     }
     case OperationRequest::Method::ActivateSigningKey:
-        wire = Wire::ActivateSigningKey{card};
+        wire = Wire::ActivateSigningKey{
+            card, std::vector<std::uint8_t>(request.keyIdentity.cbegin(), request.keyIdentity.cend())};
         break;
     }
 

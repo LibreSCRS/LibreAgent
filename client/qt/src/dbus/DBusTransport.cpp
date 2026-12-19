@@ -235,11 +235,20 @@ void DBusOperationWatch::onIdentityGroup(QString groupKey, IdentityFieldGroupWir
     listener->onGroupReady(toFieldGroup(groupKey, fields));
 }
 
-void DBusOperationWatch::onCertificatesResult(CertListWire certificates)
+void DBusOperationWatch::onCertificatesResult(CertListWire certificates, KeyRecordsWire keys)
 {
+    auto certs = toCertificateInfos(certificates);
+    auto keyInfos = toKeyInfos(keys);
+    if (!certs || !keyInfos) {
+        // Refused whole, as the socket transport refuses the frame: the
+        // operation's terminal finds no usable result and says so.
+        qCWarning(lcTransport) << "malformed certificate result from the agent; refused";
+        return;
+    }
     OperationPayload payload;
     payload.kind = OperationKind::Certificates;
-    payload.certificates = toCertificateInfos(certificates);
+    payload.certificates = std::move(*certs);
+    payload.keys = std::move(*keyInfos);
     listener->onResult(std::move(payload));
 }
 
@@ -255,8 +264,13 @@ void DBusOperationWatch::onCredentialsResult(QVariantMap result, CredentialRecor
 {
     OperationPayload payload;
     payload.kind = OperationKind::Credentials;
+    auto credentials = toCredentialList(records);
+    if (!credentials) {
+        qCWarning(lcTransport) << "malformed credential records from the agent; refused";
+        return;
+    }
     payload.pinResult = PinResult::fromVariantMap(result);
-    payload.credentials = toCredentialList(records);
+    payload.credentials = std::move(*credentials);
     listener->onResult(std::move(payload));
 }
 
@@ -719,6 +733,7 @@ StartOutcome DBusTransport::startOperation(const QString& cardId, OperationReque
     case OperationRequest::Method::ActivateSigningKey:
         iface = kCredentialsIface;
         method = QStringLiteral("ActivateSigningKey");
+        args << request.keyIdentity;
         break;
     }
 
@@ -790,9 +805,14 @@ void DBusTransport::subscribeOperation(const QString& operationId, OperationKind
                              SLOT(onIdentityGroup(QString, LibreSCRS::AgentClient::IdentityFieldGroupWire)));
         break;
     case OperationKind::Certificates:
-        // a(sba{sa{s(ssv)}}uasasubaysub) demarshaled into the registered CertListWire.
-        m_connection.connect(m_service, operationId, QLatin1String(kCertificatesIface), QStringLiteral("Result"), watch,
-                             SLOT(onCertificatesResult(LibreSCRS::AgentClient::CertListWire)));
+        // (a(sba{sa{s(ssv)}}uasasubaysubsay) certificates, aa{sv} keys) demarshaled
+        // into the registered CertListWire and KeyRecordsWire. A signal without
+        // the key records is from an agent older than this client and matches
+        // no slot: the operation falls through to GetResult, which refuses it
+        // too, rather than reading it as a card with no key.
+        m_connection.connect(
+            m_service, operationId, QLatin1String(kCertificatesIface), QStringLiteral("Result"), watch,
+            SLOT(onCertificatesResult(LibreSCRS::AgentClient::CertListWire, LibreSCRS::AgentClient::KeyRecordsWire)));
         break;
     case OperationKind::Photo:
         // a{sh} (sealed-memfd photo map) demarshaled into the registered PhotoMapWire.
@@ -892,7 +912,11 @@ std::optional<OperationPayload> DBusTransport::fetchOperationResult(const QStrin
         if (recordsArg.metaType().id() == qMetaTypeId<QDBusArgument>()) {
             recordsArg.value<QDBusArgument>() >> records;
         }
-        payload.credentials = toCredentialList(records);
+        auto credentials = toCredentialList(records);
+        if (!credentials) {
+            return std::nullopt; // refused whole, as on the Result signal
+        }
+        payload.credentials = std::move(*credentials);
         return payload;
     }
     case OperationKind::Identity: {
@@ -908,7 +932,9 @@ std::optional<OperationPayload> DBusTransport::fetchOperationResult(const QStrin
         return payload;
     }
     case OperationKind::Certificates: {
-        if (args.isEmpty()) {
+        // (certificates, keys): both out-args are required, for the reason the
+        // Result connect above gives.
+        if (args.size() < 2) {
             return std::nullopt;
         }
         CertListWire certs;
@@ -916,7 +942,18 @@ std::optional<OperationPayload> DBusTransport::fetchOperationResult(const QStrin
         if (arg.metaType().id() == qMetaTypeId<QDBusArgument>()) {
             arg.value<QDBusArgument>() >> certs;
         }
-        payload.certificates = toCertificateInfos(certs);
+        KeyRecordsWire keys;
+        const QVariant& keysArg = args.at(1);
+        if (keysArg.metaType().id() == qMetaTypeId<QDBusArgument>()) {
+            keysArg.value<QDBusArgument>() >> keys;
+        }
+        auto certInfos = toCertificateInfos(certs);
+        auto keyInfos = toKeyInfos(keys);
+        if (!certInfos || !keyInfos) {
+            return std::nullopt; // refused whole, as on the Result signal
+        }
+        payload.certificates = std::move(*certInfos);
+        payload.keys = std::move(*keyInfos);
         return payload;
     }
     case OperationKind::Photo: {

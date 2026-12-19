@@ -47,6 +47,12 @@ void CardReadCache::cleanseCerts(Entry& entry) noexcept
         secureZero(der);
     }
     entry.certDers.clear();
+    for (auto& key : entry.keys) {
+        secureZero(key.keyIdentity);
+        cleanse(key.label);
+        secureZero(key.cardId);
+    }
+    entry.keys.clear();
     if (!entry.certs) {
         return;
     }
@@ -114,13 +120,14 @@ std::optional<CardReadSnapshot> CardReadCache::get(const std::string& cardKey) c
 }
 
 void CardReadCache::putCertificates(const std::string& cardKey, std::vector<CertSnapshot> certs,
-                                    std::vector<std::vector<std::uint8_t>> ders)
+                                    std::vector<std::vector<std::uint8_t>> ders, std::vector<KeyRecord> keys)
 {
     std::lock_guard lock(m_mutex);
     if (m_retired.contains(cardKey)) {
         Entry dropped;
         dropped.certs = std::move(certs);
         dropped.certDers = std::move(ders);
+        dropped.keys = std::move(keys);
         cleanseCerts(dropped);
         return;
     }
@@ -128,7 +135,19 @@ void CardReadCache::putCertificates(const std::string& cardKey, std::vector<Cert
     cleanseCerts(entry); // zeroize the cert half we are overwriting; identity survives
     entry.certs = std::move(certs);
     entry.certDers = std::move(ders);
+    entry.keys = std::move(keys);
     entry.touchedAt = m_clock();
+}
+
+std::optional<CertificateListing> CardReadCache::getCertificateListing(const std::string& cardKey) const
+{
+    std::lock_guard lock(m_mutex);
+    Entry* entry = liveEntry(cardKey);
+    if (entry == nullptr || !entry->certs) {
+        return std::nullopt;
+    }
+    entry->touchedAt = m_clock(); // sliding window: shared with the identity half
+    return CertificateListing{.certs = *entry->certs, .keys = entry->keys};
 }
 
 std::optional<std::vector<CertSnapshot>> CardReadCache::getCertificates(const std::string& cardKey) const

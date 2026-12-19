@@ -40,7 +40,17 @@ void expectStable(const RequestEnvelope& env)
     EXPECT_EQ(toCbor(*parsed).encode(), toCbor(env).encode());
 }
 
-// A credential record with EVERY optional present (exercises all 23 wire keys).
+// A key identity as the wire carries it: 32 bytes.
+const std::vector<std::uint8_t> kKey(32, 0x11);
+
+LibreSCRS::Agent::KeyIdentityBytes keyIdentity(std::uint8_t fill)
+{
+    LibreSCRS::Agent::KeyIdentityBytes id{};
+    id.fill(fill);
+    return id;
+}
+
+// A credential record with EVERY optional present (exercises all 17 wire keys).
 CredentialRecord makeFullCredentialRecord()
 {
     CredentialRecord rec;
@@ -56,17 +66,15 @@ CredentialRecord makeFullCredentialRecord()
     rec.canChange = true;
     rec.unblockable = true;
     rec.activatable = true;
-    rec.keyActivationPending = true;
-    rec.keyActivatable = true;
     rec.recovery = "holderViaPuk";
+    rec.protects = {keyIdentity(0x11), keyIdentity(0x22)};
+    rec.unblockedBy = "0x93";
     rec.blockedGuidanceKey = "guidance.blocked.key";
     rec.blockedGuidanceFallback = "Blocked; contact issuer";
-    rec.keyActivationGuidanceKey = "guidance.activate.key";
-    rec.keyActivationGuidanceFallback = "Activate your signing key";
     return rec;
 }
 
-// A credential record with EVERY optional absent (only the 10 required keys).
+// A credential record with EVERY optional absent (only the 9 required keys).
 CredentialRecord makeBareCredentialRecord()
 {
     CredentialRecord rec;
@@ -111,10 +119,10 @@ TEST(MessagesRoundTrip, EveryRequestType)
     expectStable({15, PkLogin{"reader/0"}});
     expectStable({16, PkLogout{"reader/0"}});
     expectStable({24, PkLoginState{"reader/0"}});
-    expectStable({17, PkPublicKey{"reader/0", "certid"}});
-    expectStable({18, PkSignRaw{"reader/0", "certid", "rsa-pkcs", {0xDE, 0xAD}}});
-    expectStable({19, PkDecrypt{"reader/0", "certid", "rsa-pkcs", {0xBE, 0xEF}}});
-    expectStable({23, PkDerive{"reader/0", "certid", std::vector<std::uint8_t>(97, 0x04)}});
+    expectStable({17, PkPublicKey{"reader/0", kKey}});
+    expectStable({18, PkSignRaw{"reader/0", kKey, "rsa-pkcs", {0xDE, 0xAD}}});
+    expectStable({19, PkDecrypt{"reader/0", kKey, "rsa-pkcs", {0xBE, 0xEF}}});
+    expectStable({23, PkDerive{"reader/0", kKey, std::vector<std::uint8_t>(97, 0x04)}});
 }
 
 TEST(MessagesRoundTrip, HelloWantsEventsRoundTripsAndDefaultsTrue)
@@ -150,11 +158,9 @@ TEST(MessagesRoundTrip, CredentialManagementRequestsRoundTrip)
     expectStable({30, ListCredentials{"reader/0:card/0"}});
     // ManagePin with activateKey ABSENT (verb "change").
     expectStable({31, ManagePin{"reader/0:card/0", "sign:0x92", "change", std::nullopt}});
-    // ManagePin with activateKey PRESENT=true (verb "activate_pin").
-    expectStable({32, ManagePin{"reader/0:card/0", "user:0x01", "activate_pin", std::optional<bool>{true}}});
-    // ManagePin with activateKey PRESENT=false (round-trip keeps the explicit false).
-    expectStable({33, ManagePin{"reader/0:card/0", "user:0x01", "unblock", std::optional<bool>{false}}});
-    expectStable({34, ActivateSigningKey{"reader/0:card/0"}});
+    // ManagePin with activateKey PRESENT (verb "activate_pin").
+    expectStable({32, ManagePin{"reader/0:card/0", "0x01", "activate_pin", kKey}});
+    expectStable({34, ActivateSigningKey{"reader/0:card/0", kKey}});
 }
 
 // Card-independent visual-signature layout preview requests.
@@ -212,8 +218,8 @@ TEST(MessagesRoundTrip, SyncErrorNamesForCredentialErrors)
     EXPECT_EQ(err->find("code"), nullptr); // named error, never numeric
 }
 
-// An Ok listing result: two records, one with every optional present (23 keys)
-// and one with every optional absent (only the 10 required keys). The agent only
+// An Ok listing result: two records, one with every optional present (17 keys)
+// and one with every optional absent (only the 9 required keys). The agent only
 // ENCODES results, so this inspects the built frame (no decode side).
 TEST(MessagesRoundTrip, CredentialsResultOkListingEncodesEveryRecordKey)
 {
@@ -244,7 +250,7 @@ TEST(MessagesRoundTrip, CredentialsResultOkListingEncodesEveryRecordKey)
     // Record 0: every key present.
     const auto& full = (*records->asArray())[0];
     ASSERT_NE(full.asMap(), nullptr);
-    EXPECT_EQ(full.asMap()->size(), 19u);
+    EXPECT_EQ(full.asMap()->size(), 17u);
     EXPECT_EQ(*full.find("id")->asText(), "sign:0x92");
     EXPECT_EQ(*full.find("kind")->asText(), "sign");
     EXPECT_EQ(*full.find("state")->asText(), "operational");
@@ -252,15 +258,14 @@ TEST(MessagesRoundTrip, CredentialsResultOkListingEncodesEveryRecordKey)
     EXPECT_EQ(full.find("canChange")->asBool(), true);
     EXPECT_EQ(*full.find("recovery")->asText(), "holderViaPuk");
     EXPECT_EQ(*full.find("blockedGuidanceKey")->asText(), "guidance.blocked.key");
-    EXPECT_EQ(*full.find("keyActivationGuidanceFallback")->asText(), "Activate your signing key");
+    EXPECT_EQ(*full.find("unblockedBy")->asText(), "0x93");
 
-    // Record 1: only the 10 required keys; every optional omitted.
+    // Record 1: only the 9 required keys; every optional omitted.
     const auto& bare = (*records->asArray())[1];
     ASSERT_NE(bare.asMap(), nullptr);
-    EXPECT_EQ(bare.asMap()->size(), 10u);
-    for (const char* omitted :
-         {"retriesLeft", "retriesMax", "usesLeft", "usesMax", "unblocksLeft", "blockedGuidanceKey",
-          "blockedGuidanceFallback", "keyActivationGuidanceKey", "keyActivationGuidanceFallback"}) {
+    EXPECT_EQ(bare.asMap()->size(), 9u);
+    for (const char* omitted : {"retriesLeft", "retriesMax", "usesLeft", "usesMax", "unblocksLeft", "unblockedBy",
+                                "blockedGuidanceKey", "blockedGuidanceFallback"}) {
         EXPECT_EQ(bare.find(omitted), nullptr) << "expected optional key '" << omitted << "' to be omitted";
     }
     // Required keys present even when default-valued.
@@ -324,11 +329,140 @@ TEST(MessagesRoundTrip, RejectsMissingRequiredField)
 // The mechanism travels with the bytes, as the caller named it.
 TEST(MessagesRoundTrip, PkSignRawCarriesItsMechanism)
 {
-    expectStable({30, PkSignRaw{"reader/0", "certid", "ecdsa", std::vector<std::uint8_t>(48, 0xAB)}});
-    expectStable({31, PkSignRaw{"reader/0", "certid", "sha256-rsa-pkcs", {0x01}}});
-    expectStable({32, PkSignRaw{"reader/0", "certid", "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)}});
-    expectStable({33, PkSignRaw{"reader/0", "certid", "rsa-pss-sha384", std::vector<std::uint8_t>(48, 0xAB)}});
-    expectStable({34, PkSignRaw{"reader/0", "certid", "rsa-pss-sha512", std::vector<std::uint8_t>(64, 0xAB)}});
+    expectStable({30, PkSignRaw{"reader/0", kKey, "ecdsa", std::vector<std::uint8_t>(48, 0xAB)}});
+    expectStable({31, PkSignRaw{"reader/0", kKey, "sha256-rsa-pkcs", {0x01}}});
+    expectStable({32, PkSignRaw{"reader/0", kKey, "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)}});
+    expectStable({33, PkSignRaw{"reader/0", kKey, "rsa-pss-sha384", std::vector<std::uint8_t>(48, 0xAB)}});
+    expectStable({34, PkSignRaw{"reader/0", kKey, "rsa-pss-sha512", std::vector<std::uint8_t>(64, 0xAB)}});
+}
+
+// The raw operations name their key by its identity under `key`; a request
+// that still names a certificate under `cert` is missing its key and is not
+// run as anything. A key of another length is carried as it came: the agent
+// refuses it as InvalidRequest before the card is read, which a frame it could
+// not parse would not allow.
+TEST(MessagesRoundTrip, PkSignRawCarriesKeyNotCert)
+{
+    const CborValue encoded = toCbor(RequestEnvelope{1, PkSignRaw{"r", kKey, "rsa-pkcs", {0x01}}});
+    ASSERT_NE(encoded.find("key"), nullptr);
+    ASSERT_NE(encoded.find("key")->asBytes(), nullptr) << "the identity is a byte string";
+    EXPECT_EQ(*encoded.find("key")->asBytes(), kKey);
+    EXPECT_EQ(encoded.find("cert"), nullptr) << "no certificate names the key";
+
+    for (const char* tag : {"Pkcs11.PublicKey", "Pkcs11.SignRaw", "Pkcs11.Decrypt", "Pkcs11.Derive"}) {
+        CborValue::Map m;
+        m.emplace("t", CborValue(tag));
+        m.emplace("req", CborValue::uint(1));
+        m.emplace("reader", CborValue("r"));
+        m.emplace("cert", CborValue(std::string(64, 'a')));
+        m.emplace("mech", CborValue("rsa-pkcs"));
+        m.emplace("data", CborValue(std::vector<std::uint8_t>{0x01}));
+        const auto old = parseRequest(CborValue(m).encode());
+        ASSERT_FALSE(old.has_value()) << tag << ": an older client's request";
+        EXPECT_EQ(old.error(), WireError::MissingField) << tag;
+
+        m.emplace("key", CborValue(std::string(64, 'a')));
+        const auto text = parseRequest(CborValue(m).encode());
+        ASSERT_FALSE(text.has_value()) << tag << ": a key named in text";
+        EXPECT_EQ(text.error(), WireError::WrongType) << tag;
+    }
+    const std::vector<std::uint8_t> shorter(31, 0x11);
+    expectStable({2, PkSignRaw{"r", shorter, "rsa-pkcs", {0x01}}});
+    expectStable({3, PkPublicKey{"r", {}}});
+}
+
+// activateKey names a key by its identity, as a byte string.
+TEST(MessagesRoundTrip, ManagePinActivateKeyIsThirtyTwoBytes)
+{
+    const CborValue encoded = toCbor(RequestEnvelope{1, ManagePin{"c", "0x01", "activate_pin", kKey}});
+    ASSERT_NE(encoded.find("activateKey"), nullptr);
+    ASSERT_NE(encoded.find("activateKey")->asBytes(), nullptr);
+    EXPECT_EQ(encoded.find("activateKey")->asBytes()->size(), 32u);
+    expectStable({1, ManagePin{"c", "0x01", "activate_pin", kKey}});
+    expectStable({2, ManagePin{"c", "0x01", "change", std::nullopt}});
+    // Another length parses: the entry check refuses it as InvalidRequest.
+    expectStable({3, ManagePin{"c", "0x01", "activate_pin", std::vector<std::uint8_t>(31, 0x11)}});
+}
+
+// The old type of activateKey -- a bool -- is a malformed frame: the
+// connection is closed without a reply, never read as "no key".
+TEST(MessagesRoundTrip, ManagePinActivateKeyBoolIsWrongType)
+{
+    for (const bool value : {true, false}) {
+        CborValue::Map m;
+        m.emplace("t", CborValue("ManagePin"));
+        m.emplace("req", CborValue::uint(1));
+        m.emplace("card", CborValue("c"));
+        m.emplace("pinId", CborValue("0x01"));
+        m.emplace("verb", CborValue("activate_pin"));
+        m.emplace("activateKey", CborValue(value));
+        const auto r = parseRequest(CborValue(std::move(m)).encode());
+        ASSERT_FALSE(r.has_value()) << value;
+        EXPECT_EQ(r.error(), WireError::WrongType) << value;
+    }
+}
+
+// ActivateSigningKey names its key; a request without one is malformed.
+TEST(MessagesRoundTrip, ActivateSigningKeyRequiresKey)
+{
+    CborValue::Map m;
+    m.emplace("t", CborValue("ActivateSigningKey"));
+    m.emplace("req", CborValue::uint(1));
+    m.emplace("card", CborValue("c"));
+    const auto without = parseRequest(CborValue(m).encode());
+    ASSERT_FALSE(without.has_value());
+    EXPECT_EQ(without.error(), WireError::MissingField);
+    m.emplace("key", CborValue(true));
+    const auto wrongType = parseRequest(CborValue(m).encode());
+    ASSERT_FALSE(wrongType.has_value());
+    EXPECT_EQ(wrongType.error(), WireError::WrongType);
+    expectStable({2, ActivateSigningKey{"c", kKey}});
+}
+
+// The PIN's state once the attempt is over rides the result when the agent
+// knows it, as a cred-state token, and is absent otherwise.
+TEST(MessagesRoundTrip, CredResultPinStateAfterRoundTrips)
+{
+    CredentialsResult result;
+    result.result.outcome = CredentialOutcome::KeyActivationFailed;
+    result.result.pinStateAfter = "operational";
+    const CborValue known = toCbor(OpResultReady{1, result});
+    const auto* cr = known.find("result")->find("result");
+    ASSERT_NE(cr, nullptr);
+    ASSERT_NE(cr->find("pinStateAfter"), nullptr);
+    EXPECT_EQ(*cr->find("pinStateAfter")->asText(), "operational");
+
+    result.result.pinStateAfter.reset();
+    const CborValue unknown = toCbor(OpResultReady{2, result});
+    EXPECT_EQ(unknown.find("result")->find("result")->find("pinStateAfter"), nullptr);
+}
+
+// A PIN record lists the keys it protects by identity and names the PIN that
+// unblocks it; nothing about one key's activation rides it any more.
+TEST(MessagesRoundTrip, CredRecordHasProtectsAndNoKeyActivation)
+{
+    CredentialsResult listing;
+    listing.result.outcome = CredentialOutcome::Ok;
+    listing.records = {makeFullCredentialRecord(), makeBareCredentialRecord()};
+    const CborValue c = toCbor(OpResultReady{3, listing});
+    const auto& records = *c.find("result")->find("records")->asArray();
+    for (const auto& record : records) {
+        for (const auto& entry : *record.asMap()) {
+            EXPECT_FALSE(entry.first.starts_with("keyActivation")) << entry.first;
+        }
+        ASSERT_NE(record.find("protects"), nullptr) << "protects is always written";
+        ASSERT_NE(record.find("protects")->asArray(), nullptr);
+    }
+    const auto& protects = *records[0].find("protects")->asArray();
+    ASSERT_EQ(protects.size(), 2u);
+    for (const auto& key : protects) {
+        ASSERT_NE(key.asBytes(), nullptr);
+        EXPECT_EQ(key.asBytes()->size(), 32u);
+    }
+    EXPECT_EQ(*protects[1].asBytes(), std::vector<std::uint8_t>(32, 0x22));
+    EXPECT_TRUE(records[1].find("protects")->asArray()->empty());
+    EXPECT_EQ(*records[0].find("unblockedBy")->asText(), "0x93");
+    EXPECT_EQ(records[1].find("unblockedBy"), nullptr);
 }
 
 // mech is required: a tolerant decoder skips keys it does not know, so a
@@ -340,7 +474,7 @@ TEST(MessagesRoundTrip, PkSignRawWithoutAMechanismIsMissingField)
         m.emplace("t", CborValue(tag));
         m.emplace("req", CborValue::uint(1));
         m.emplace("reader", CborValue("r"));
-        m.emplace("cert", CborValue("c"));
+        m.emplace("key", CborValue(kKey));
         m.emplace("data", CborValue(std::vector<std::uint8_t>{0x01}));
         const auto r = parseRequest(CborValue(std::move(m)).encode());
         ASSERT_FALSE(r.has_value()) << tag;
@@ -357,7 +491,7 @@ TEST(MessagesRoundTrip, AMechanismOfTheWrongTypeIsWrongType)
         m.emplace("t", CborValue(tag));
         m.emplace("req", CborValue::uint(1));
         m.emplace("reader", CborValue("r"));
-        m.emplace("cert", CborValue("c"));
+        m.emplace("key", CborValue(kKey));
         m.emplace("mech", CborValue::uint(1));
         m.emplace("data", CborValue(std::vector<std::uint8_t>{0x01}));
         const auto r = parseRequest(CborValue(std::move(m)).encode());
@@ -539,7 +673,25 @@ CertInfo makeSampleCertInfo()
     ci.keyType = LibreSCRS::Agent::KeyType::Ec;
     ci.keyBits = 384;
     ci.canDerive = true;
+    ci.pairing = LibreSCRS::Agent::CertPairing::Proven;
+    ci.keyIdentity = keyIdentity(0x11);
     return ci;
+}
+
+// One key the card describes, under a PIN.
+KeyInfo makeSampleKeyInfo()
+{
+    KeyInfo key;
+    key.keyIdentity = keyIdentity(0x11);
+    key.label = "Signing key";
+    key.keyType = LibreSCRS::Agent::KeyType::Ec;
+    key.keyBits = 384;
+    key.canSign = true;
+    key.canDerive = true;
+    key.protection = LibreSCRS::Agent::KeyProtectionKind::Pin;
+    key.pinId = "0x92@app";
+    key.cardId = {0xF7, 0x13};
+    return key;
 }
 
 // The agent's cert-info carries whether it signs RSA-PSS with the key, as a
@@ -603,6 +755,7 @@ int dumpFixtures(const std::filesystem::path& dir)
     {
         CertListReply certList;
         certList.certs.push_back(makeSampleCertInfo());
+        certList.keys.push_back(makeSampleKeyInfo());
         writeFixture(dir, "CertList", makeReply(4, certList));
     }
     writeFixture(dir, "CertDer", makeReply(5, CertDerReply{{0xDE, 0xAD, 0xBE, 0xEF}}));
@@ -635,13 +788,13 @@ int dumpFixtures(const std::filesystem::path& dir)
                                                           std::vector<std::uint8_t>(32, 0x22)}}));
     writeFixture(
         dir, "PkSignRaw",
-        toCbor(RequestEnvelope{1, PkSignRaw{"r", "c", "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)}}));
-    writeFixture(dir, "PkDecrypt", toCbor(RequestEnvelope{1, PkDecrypt{"r", "c", "rsa-pkcs", {0x01, 0x02}}}));
+        toCbor(RequestEnvelope{1, PkSignRaw{"r", kKey, "rsa-pss-sha256", std::vector<std::uint8_t>(32, 0xAB)}}));
+    writeFixture(dir, "PkDecrypt", toCbor(RequestEnvelope{1, PkDecrypt{"r", kKey, "rsa-pkcs", {0x01, 0x02}}}));
     writeFixture(dir, "DerivedSecret", makeReply(16, DerivedSecretReply{std::vector<std::uint8_t>(32, 0x5A)}));
     {
         std::vector<std::uint8_t> point(65, 0x33);
         point[0] = 0x04;
-        writeFixture(dir, "PkDerive", toCbor(RequestEnvelope{1, PkDerive{"r", "c", point}}));
+        writeFixture(dir, "PkDerive", toCbor(RequestEnvelope{1, PkDerive{"r", kKey, point}}));
     }
 
     // ---- requests (client -> agent; the Swift client mirrors encode(req: 1)) ----
@@ -660,7 +813,7 @@ int dumpFixtures(const std::filesystem::path& dir)
     writeFixture(dir, "ListCredentials", toCbor(RequestEnvelope{1, ListCredentials{"reader/0:card/0"}}));
     writeFixture(dir, "ManagePin",
                  toCbor(RequestEnvelope{1, ManagePin{"reader/0:card/0", "sign:0x92", "change", std::nullopt}}));
-    writeFixture(dir, "ActivateSigningKey", toCbor(RequestEnvelope{1, ActivateSigningKey{"reader/0:card/0"}}));
+    writeFixture(dir, "ActivateSigningKey", toCbor(RequestEnvelope{1, ActivateSigningKey{"reader/0:card/0", kKey}}));
 
     // ---- events ----
     writeFixture(dir, "ReaderAdded", toCbor(ReaderAdded{ReaderState{"r1", "Reader One", false, std::nullopt}}));
@@ -702,6 +855,7 @@ int dumpFixtures(const std::filesystem::path& dir)
     {
         CertListResult certListResult;
         certListResult.certs.push_back(makeSampleCertInfo());
+        certListResult.keys.push_back(makeSampleKeyInfo());
         writeFixture(dir, "OpResultReadyCertificates", toCbor(OpResultReady{22, certListResult}));
     }
     // fd index (never inline bytes) for the signed artifact.
@@ -718,7 +872,7 @@ int dumpFixtures(const std::filesystem::path& dir)
         writeFixture(dir, "OpResultReadySignBatch", toCbor(OpResultReady{27, batch}));
     }
     {
-        // Ok listing: one fully-populated record (exercises all 23 cred-record keys).
+        // Ok listing: one fully-populated record (exercises all 17 cred-record keys).
         CredentialsResult listing;
         listing.result.outcome = CredentialOutcome::Ok;
         listing.result.blocked = false;

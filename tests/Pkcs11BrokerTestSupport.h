@@ -56,12 +56,12 @@ inline std::vector<std::uint8_t> callCertDer(Pkcs11Broker& obj, const std::strin
     return *cap->value;
 }
 
-inline Pkcs11Broker::PublicKey callPublicKey(Pkcs11Broker& obj, const std::string& reader, const std::string& certId,
-                                             const Pkcs11Broker::Caller& caller)
+inline Pkcs11Broker::PublicKey callPublicKey(Pkcs11Broker& obj, const std::string& reader,
+                                             std::span<const std::uint8_t> key, const Pkcs11Broker::Caller& caller)
 {
     using CO = Pkcs11Broker::CryptoOutcome;
     auto cap = std::make_shared<Captured<CO, Pkcs11Broker::PublicKey>>();
-    obj.publicKey(reader, certId, caller,
+    obj.publicKey(reader, key, caller,
                   Reply<CO, Pkcs11Broker::PublicKey>{[cap](const Pkcs11Broker::PublicKey& k) { cap->value = k; },
                                                      [cap](CO oc) { cap->outcome = oc; }, CO::CardError});
     if (cap->outcome) {
@@ -89,12 +89,13 @@ inline std::uint32_t callLogin(Pkcs11Broker& obj, const std::string& reader, con
     return *cap->value;
 }
 
-inline std::vector<std::uint8_t> callSignRaw(Pkcs11Broker& obj, const std::string& reader, const std::string& certId,
-                                             std::span<const std::uint8_t> input, const Pkcs11Broker::Caller& caller)
+inline std::vector<std::uint8_t> callSignRaw(Pkcs11Broker& obj, const std::string& reader,
+                                             std::span<const std::uint8_t> key, std::span<const std::uint8_t> input,
+                                             const Pkcs11Broker::Caller& caller)
 {
     using CO = Pkcs11Broker::CryptoOutcome;
     auto cap = std::make_shared<Captured<CO, std::vector<std::uint8_t>>>();
-    obj.signRaw(reader, certId, Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, input, caller,
+    obj.signRaw(reader, key, Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, input, caller,
                 Reply<CO, std::vector<std::uint8_t>>{[cap](const std::vector<std::uint8_t>& v) { cap->value = v; },
                                                      [cap](CO oc) { cap->outcome = oc; }, CO::CardError});
     if (cap->outcome) {
@@ -106,13 +107,14 @@ inline std::vector<std::uint8_t> callSignRaw(Pkcs11Broker& obj, const std::strin
     return *cap->value;
 }
 
-inline std::vector<std::uint8_t> callDecrypt(Pkcs11Broker& obj, const std::string& reader, const std::string& certId,
+inline std::vector<std::uint8_t> callDecrypt(Pkcs11Broker& obj, const std::string& reader,
+                                             std::span<const std::uint8_t> key,
                                              std::span<const std::uint8_t> ciphertext,
                                              const Pkcs11Broker::Caller& caller)
 {
     using CO = Pkcs11Broker::CryptoOutcome;
     auto cap = std::make_shared<Captured<CO, std::vector<std::uint8_t>>>();
-    obj.decrypt(reader, certId, Mechanism::RsaPkcs1Decrypt, MechParamsEmpty{}, ciphertext, caller,
+    obj.decrypt(reader, key, Mechanism::RsaPkcs1Decrypt, MechParamsEmpty{}, ciphertext, caller,
                 Reply<CO, std::vector<std::uint8_t>>{[cap](const std::vector<std::uint8_t>& v) { cap->value = v; },
                                                      [cap](CO oc) { cap->outcome = oc; }, CO::CardError});
     if (cap->outcome) {
@@ -137,15 +139,15 @@ certDerSeam(std::function<std::optional<std::vector<std::uint8_t>>(const std::st
     };
 }
 
-inline Pkcs11Broker::PublicKeySeam
-publicKeySeam(std::function<std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>(const std::string&,
-                                                                                                const std::string&)>
-                  fn)
+inline Pkcs11Broker::PublicKeySeam publicKeySeam(
+    std::function<std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>(const std::string&,
+                                                                                      const KeyIdentityBytes&)>
+        fn)
 {
     return [fn = std::move(fn)](
-               const std::string& reader, const std::string& certId,
+               const std::string& reader, const KeyIdentityBytes& key,
                std::function<void(std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>)> done) {
-        done(fn(reader, certId));
+        done(fn(reader, key));
     };
 }
 
@@ -157,15 +159,15 @@ inline Pkcs11Broker::LoginSeam loginSeam(std::function<Pkcs11Broker::LoginOutcom
 }
 
 inline Pkcs11Broker::CryptoSeam cryptoSeam(
-    std::function<Pkcs11Broker::CryptoResult(const std::string&, const std::string&, std::span<const std::uint8_t>,
+    std::function<Pkcs11Broker::CryptoResult(const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                              const std::string&, const Pkcs11Broker::LeasePinState&)>
         fn)
 {
-    return [fn = std::move(fn)](const std::string& reader, const std::string& certId, Mechanism /*mechanism*/,
+    return [fn = std::move(fn)](const std::string& reader, const KeyIdentityBytes& key, Mechanism /*mechanism*/,
                                 const MechanismParams& /*params*/, std::span<const std::uint8_t> bytes,
                                 const std::string& requester, const Pkcs11Broker::LeasePinState& pinState,
                                 std::function<void(Pkcs11Broker::CryptoResult)> done) {
-        done(fn(reader, certId, bytes, requester, pinState));
+        done(fn(reader, key, bytes, requester, pinState));
     };
 }
 

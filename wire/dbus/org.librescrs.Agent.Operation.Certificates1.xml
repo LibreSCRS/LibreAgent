@@ -98,14 +98,63 @@
                         A client that does not know a token reads it as "OTHER".
     u   keyBits             RSA modulus bits, or 256/384/521; 0 for "OTHER".
     b   canDerive           the agent runs ECDH (Pkcs11_1.Derive) with this key.
+    s   pairing             how the certificate is tied to a key of its card:
+                        "noKey" (none is), "proven" (a public key the card
+                        gives independently equals the certificate's),
+                        "cardDeclared" (the card gives no independent public
+                        key; the pair is the one the card declares) or
+                        "keyMismatch" (the card's own public key differs from
+                        the certificate's: shown, never offered). Only
+                        "proven" and "cardDeclared" offer a key. A client that
+                        does not know a token reads it as "noKey", never as a
+                        key on offer.
+    ay  keyIdentity         the key the certificate offers, by identity: the
+                        SHA-256 of the key's canonical SubjectPublicKeyInfo,
+                        32 bytes — the handle Pkcs11_1's raw methods,
+                        Credentials1.ActivateSigningKey and ManagePin's
+                        activateKey take. EMPTY when the certificate names no
+                        key; set only beside a pairing that offers one. A
+                        certificate that names no key is no signing pair:
+                        nothing signs with it. canSignPss is not carried here:
+                        it rides the key record below.
+
+  Second argument — keys (aa{sv}): one record per key the card describes,
+  whether or not a certificate offers it. snake_case keys, the same form as
+  Operation.Credentials1's PIN records:
+
+    key_identity        ay  the key's identity (32 bytes; see keyIdentity above)
+    label               s   display label the card gives the key
+    key_type            s   "RSA", "EC" or "OTHER", as keyType above
+    key_bits            u   as keyBits above
+    can_sign            b   the key signs
+    can_decipher        b   the key deciphers
+    can_derive          b   the agent runs key agreement with the key
+    can_sign_pss        b   the agent signs RSA-PSS with the key
+    always_authenticate b   the card asks for the PIN before every use of the
+                            key
+    protection          s   "unknown", "none" or "pin"; a client that does not
+                            know a token reads it as "unknown"
+    pin_id              s   the PIN that guards the key, as a Credentials1
+                            record id; present if and only if protection
+                            is "pin"
+    activation_pending  b   the card reports the key is not yet usable
+    activatable         b   the agent can activate the key
+                            (Credentials1.ActivateSigningKey) AND some
+                            certificate of this result offers it; a key no
+                            certificate offers is still described, with false
+    activation_guidance_key      s  optional: i18n key of what the holder must
+                                    do to activate a key the agent cannot
+    activation_guidance_fallback s  optional: its English fallback
+    card_id             ay  the card's own id of the key, for display only;
+                            never an identity (two cards may share it)
 
   Late-subscriber recovery — GetResult():
     The Result signal is a one-shot: a client that learns the op path only
     from the ReadCertificates() return may subscribe too late (a hot card
     session finishes the read faster than the client's match rules install)
     and would lose the payload forever. GetResult() re-serves the retained
-    certificate array — the exact Result payload — while the operation is
-    still within the cleanup-grace window AND finished Ok. Returns
+    certificate array and key records — the exact Result payload — while the
+    operation is still within the cleanup-grace window AND finished Ok. Returns
     org.librescrs.Agent.Error.NoResult once the grace window has elapsed or
     when the operation did not finish Ok. Same recovery contract as
     Sign1.GetResult. The retained certificate metadata lives only in agent
@@ -116,11 +165,15 @@
 <node>
   <interface name="org.librescrs.Agent.Operation.Certificates1">
     <signal name="Result">
-      <arg name="certificates" type="a(sba{sa{s(ssv)}}uasasubaysub)"/>
+      <arg name="certificates" type="a(sba{sa{s(ssv)}}uasasubaysubsay)"/>
+      <arg name="keys"         type="aa{sv}"/>
     </signal>
 
     <method name="GetResult">
-      <arg name="certificates" type="a(sba{sa{s(ssv)}}uasasubaysub)" direction="out"/>
+      <arg name="certificates" type="a(sba{sa{s(ssv)}}uasasubaysubsay)"
+           direction="out"/>
+      <arg name="keys"         type="aa{sv}"
+           direction="out"/>
     </method>
   </interface>
 </node>

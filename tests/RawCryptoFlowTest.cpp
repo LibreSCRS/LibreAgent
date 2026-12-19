@@ -20,7 +20,6 @@
 #include "operations/RawCryptoFlow.h"
 #include "operations/CardView.h"
 #include "fakes/ScriptedCardPlugin.h" // BareCardPlugin
-#include "util/Sha256Hex.h"
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
@@ -45,6 +44,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <span>
 #include <string>
 #include <utility>
@@ -154,10 +154,21 @@ const std::string kUserPinId = "0x81";
 
 // The card each read finds: one key, offered through one certificate, under
 // keyPin (none: a key the card uses without a PIN) -- the PIN check itself is
-// the operation's, modelled by the harness. Each read finds a key of its own
-// (1, 2, ...), so a test can tell which read an operation ran on. A test adds
-// more keys, each through its own certificate and under its own PIN, in
-// otherKeys.
+// the operation's, modelled by the harness. The key's identity is the same on
+// every read, as a card's key is; its card-side iD is the read number (1, 2,
+// ...), so a test can tell which read an operation ran on. A test adds more
+// keys, each through its own certificate and under its own PIN, in otherKeys.
+// The identity of the card's key is filled with it.
+constexpr std::uint8_t kCardKeyByte = 0xA1;
+
+// The identity of a key whose bytes are all @p fill.
+LibreSCRS::Plugin::KeyId keyFilledWith(std::uint8_t fill)
+{
+    LibreSCRS::Plugin::KeyId key;
+    key.bytes.fill(fill);
+    return key;
+}
+
 class NumberingCardViewSource final : public CardViewSource
 {
 public:
@@ -169,9 +180,12 @@ public:
     {
         std::vector<std::uint8_t> certificateDer;
         std::optional<LibreSCRS::Plugin::PinId> pin;
-        std::uint8_t keyByte = 0; // the key's id is filled with it
+        std::uint8_t keyByte = 0; // the key's identity is filled with it, its card iD is it
     };
     std::vector<OtherKey> otherKeys;
+    // The keys, by their byte, whose certificate pairs with them by no proof:
+    // the card describes them and offers none.
+    std::set<std::uint8_t> unofferedKeyBytes;
     // Read number (1, 2, ...) -> the PIN the primary key is under on that read.
     std::map<int, std::optional<LibreSCRS::Plugin::PinId>> keyPinOnRead;
 
@@ -182,14 +196,20 @@ public:
         ++reads;
         CardView::PluginView view;
         view.plugin = m_plugin;
-        const auto add = [&view](const std::vector<std::uint8_t>& der,
-                                 const std::optional<LibreSCRS::Plugin::PinId>& pin, std::uint8_t keyByte) {
+        const auto& unoffered = unofferedKeyBytes;
+        const auto add = [&view, &unoffered](const std::vector<std::uint8_t>& der,
+                                             const std::optional<LibreSCRS::Plugin::PinId>& pin, std::uint8_t keyByte,
+                                             std::uint8_t cardId) {
             LibreSCRS::Plugin::CertificateData cd;
-            cd.pairing = LibreSCRS::Plugin::Pairing::Proven;
-            cd.key.emplace().bytes.fill(keyByte);
+            cd.pairing = unoffered.contains(keyByte) ? LibreSCRS::Plugin::Pairing::KeyMismatch
+                                                     : LibreSCRS::Plugin::Pairing::Proven;
+            if (!unoffered.contains(keyByte)) {
+                cd.key.emplace().bytes.fill(keyByte);
+            }
             cd.derBytes = der;
             LibreSCRS::Plugin::KeyData key;
-            key.id = *cd.key;
+            key.id.bytes.fill(keyByte);
+            key.cardId = {cardId};
             key.protection = pin ? LibreSCRS::Plugin::KeyProtection::Pin : LibreSCRS::Plugin::KeyProtection::None;
             key.pin = pin;
             if (pin) {
@@ -204,9 +224,10 @@ public:
             view.keys.push_back(std::move(key));
         };
         const auto onThisRead = keyPinOnRead.find(reads);
-        add(m_der, onThisRead != keyPinOnRead.end() ? onThisRead->second : keyPin, static_cast<std::uint8_t>(reads));
+        add(m_der, onThisRead != keyPinOnRead.end() ? onThisRead->second : keyPin, kCardKeyByte,
+            static_cast<std::uint8_t>(reads));
         for (const auto& other : otherKeys) {
-            add(other.certificateDer, other.pin, other.keyByte);
+            add(other.certificateDer, other.pin, other.keyByte, other.keyByte);
         }
         return std::make_shared<const CardView>(std::vector{std::move(view)}, CardView::ReadFacts{});
     }
@@ -300,8 +321,9 @@ struct Harness
     std::optional<Mechanism> preflightMechanism;
     std::optional<Mechanism> opMechanism;
     bool wirePreflight = true; // false: the host hands the flow no preflight at all
-    // The key each operation was handed. Each read of the card finds a key of
-    // its own (1, 2, ...), so a test can tell which resolution reached it.
+    // The card iD of the key each operation was handed. Each read of the card
+    // finds the key under an iD of its own (1, 2, ...), so a test can tell
+    // which resolution reached it.
     std::vector<std::uint8_t> opKeys;
     std::vector<bool> opGotPin; // per operation: it was handed a PIN
     // The certificate the key is offered through.
@@ -329,13 +351,13 @@ struct Harness
         };
     }
 
-    // Set: the certId the next flow's request names instead of certId().
-    std::string requestCertId;
+    // Set: the key the next flow's request names instead of the card's key.
+    std::optional<LibreSCRS::Plugin::KeyId> requestKey;
 
-    // The certId the requests name: that of the card's certificate.
-    [[nodiscard]] std::string certId() const
+    // The key the requests name: the card's key.
+    [[nodiscard]] static LibreSCRS::Plugin::KeyId cardKeyIdentity()
     {
-        return sha256Hex(keyCertDer);
+        return keyFilledWith(kCardKeyByte);
     }
 
     RawCryptoOp op(std::string name = "sign")
@@ -345,7 +367,7 @@ struct Harness
                                               LibreSCRS::CancelToken) -> RawCryptoResult {
             lastOp = name;
             opMechanism = m;
-            opKeys.push_back(key.record.id.bytes.front());
+            opKeys.push_back(key.record.cardId.front());
             ++opCalls;
             if (onOp) {
                 onOp();
@@ -402,7 +424,7 @@ struct Harness
             .phaseSink = phaseSink,
             .cardKey = "card-A",
             .requester = "test-client",
-            .certId = requestCertId.empty() ? certId() : requestCertId,
+            .key = requestKey.value_or(cardKeyIdentity()),
             .preflight = wirePreflight ? preflightOp() : RawCryptoPreflightOp{},
             .signOp = unwiredOp == "sign" ? RawCryptoOp{} : op("sign"),
             .decryptOp = unwiredOp == "decrypt" ? RawCryptoOp{} : op("decrypt"),
@@ -1340,21 +1362,26 @@ TEST(RawCryptoFlow, TheAgentBindsEachOperationToItsOwnSlot)
     const auto target = [](const RawCryptoOp& f) { return f.target<OpFn>() ? *f.target<OpFn>() : nullptr; };
     ASSERT_NE(deps.preflight.target<PreflightFn>(), nullptr);
     EXPECT_EQ(*deps.preflight.target<PreflightFn>(), &preflight);
-    EXPECT_EQ(target(deps.signOp), &signRaw);
+    // The sign slot closes over the key the request named (the identity the
+    // signature is checked against), so it is a closure, not the bare
+    // function; RawSignSecondDefenceTest holds what it checks.
+    ASSERT_TRUE(static_cast<bool>(deps.signOp));
+    EXPECT_EQ(target(deps.signOp), nullptr);
+    EXPECT_NE(target(deps.signOp), &decryptRaw);
     EXPECT_EQ(target(deps.decryptOp), &decryptRaw);
     EXPECT_EQ(target(deps.deriveOp), &deriveRaw);
-    EXPECT_EQ(deps.certId, h.certId()) << "the binding touches nothing but the four seams";
+    EXPECT_EQ(deps.key, Harness::cardKeyIdentity()) << "the binding touches nothing but the four seams";
     EXPECT_TRUE(deps.allowPrompt);
 }
 
-// The key is the one the read of the card resolves the certId to. A
-// certificate the card does not offer is KeyNotFound before the check and
-// before any prompt; the card is read once and nothing more is asked of it.
-TEST(RawCryptoFlow, ACertificateTheCardDoesNotOfferIsKeyNotFoundWithoutAPrompt)
+// The key is the one the read of the card resolves the request's key identity
+// to. A key the card does not have is KeyNotFound before the check and before
+// any prompt; the card is read once and nothing more is asked of it.
+TEST(RawCryptoFlow, AKeyTheCardDoesNotHaveIsKeyNotFoundWithoutAPrompt)
 {
     Harness h;
     RawCryptoFlowDeps deps = h.deps();
-    deps.certId = std::string(64, '0');
+    deps.key = keyFilledWith(0x00);
     RawCryptoFlow flow{std::move(deps)};
 
     const auto r = flow.runSign(Mechanism::EcdsaSign, kInput);
@@ -1366,8 +1393,35 @@ TEST(RawCryptoFlow, ACertificateTheCardDoesNotOfferIsKeyNotFoundWithoutAPrompt)
     EXPECT_EQ(h.opCalls, 0);
 }
 
+// A key the card describes but offers through no certificate -- its only
+// certificate pairs with it by no proof -- is not one a raw request can name:
+// KeyNotFound before the check and before any prompt, for every operation.
+TEST(RawCryptoFlow, UnofferedKeyIsKeyNotFoundBeforeAnyPrompt)
+{
+    constexpr std::uint8_t kUnofferedKey = 0xC3;
+    for (const char* op : {"sign", "decrypt", "derive"}) {
+        Harness h;
+        h.cardViews.otherKeys.push_back(
+            {.certificateDer = {0x30, 0x03, 0x02, 0x01, 0x03}, .pin = kUserPin, .keyByte = kUnofferedKey});
+        h.cardViews.unofferedKeyBytes.insert(kUnofferedKey);
+        h.requestKey = keyFilledWith(kUnofferedKey);
+        auto flow = h.make();
+
+        const auto r = std::string_view{op} == "sign"      ? flow.runSign(Mechanism::RsaPkcs1Sign, kInput)
+                       : std::string_view{op} == "decrypt" ? flow.runDecrypt(Mechanism::RsaPkcs1Decrypt, kInput)
+                                                           : flow.runDerive(kInput);
+
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::KeyNotFound) << op;
+        EXPECT_EQ(h.cardViews.reads, 1) << op;
+        EXPECT_EQ(h.preflightCalls, 0) << op << ": no key to check";
+        EXPECT_EQ(h.prompter.pinCalls, 0) << op;
+        EXPECT_EQ(h.allowPromptCalls, 0) << op << ": no prompt charged";
+        EXPECT_EQ(h.opCalls, 0) << op;
+    }
+}
+
 // The check and the operation are handed the key of one read: the one the
-// certId resolved to.
+// key identity resolved to.
 TEST(RawCryptoFlow, TheOperationRunsOnTheKeyTheReadResolved)
 {
     Harness h;
@@ -1392,7 +1446,7 @@ TEST(RawCryptoFlow, LeaseForOnePinDoesNotCoverAKeyUnderAnotherPin)
     ASSERT_EQ(h.prompter.pinCalls, 1);
     ASSERT_EQ(h.lease, (std::set<std::string>{kUserPinId}));
 
-    h.requestCertId = sha256Hex(signCertificate);
+    h.requestKey = keyFilledWith(kSignKey);
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 2) << "the user PIN verified in the lease does not stand for the signature PIN";
     EXPECT_EQ(h.allowPromptCalls, 2) << "the second prompt is charged too, once the key's PIN is known";
@@ -1405,7 +1459,7 @@ TEST(RawCryptoFlow, LeaseForOnePinDoesNotCoverAKeyUnderAnotherPin)
 
     // Both PINs verified: neither key prompts.
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
-    h.requestCertId.clear();
+    h.requestKey.reset();
     EXPECT_EQ(h.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
     EXPECT_EQ(h.prompter.pinCalls, 2);
     EXPECT_EQ(h.opGotPin, (std::vector<bool>{true, true, false, false}));

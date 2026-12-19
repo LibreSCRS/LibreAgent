@@ -19,7 +19,9 @@
 // nothing to run and therefore no ctest entry, mirroring
 // tests/wire/WireHeaderPurity.cpp's compiled-guard pattern.
 #include <LibreSCRS/Agent/value/CredentialRecord.h> // authoritative CredentialOutcome/Record/OpResult
+#include <LibreSCRS/Agent/value/KeyRecord.h>        // authoritative KeyRecord, CertSnapshot
 #include <LibreSCRS/Agent/wire/CredentialWire.h>    // std-only mirror
+#include <LibreSCRS/Agent/wire/Messages.h>          // Wire::KeyInfo, Wire::CertInfo
 #include <LibreSCRS/Agent/wire/PreReadAuth.h>       // std-only mirror
 #include <LibreSCRS/Auth/AuthRequirement.h>         // authoritative PreReadAuthMethod
 
@@ -102,17 +104,44 @@ static_assert(std::is_same_v<decltype(Wire::CredentialRecord::unblocksLeft), dec
 static_assert(std::is_same_v<decltype(Wire::CredentialRecord::canChange), decltype(AgentRecord::canChange)>);
 static_assert(std::is_same_v<decltype(Wire::CredentialRecord::unblockable), decltype(AgentRecord::unblockable)>);
 static_assert(std::is_same_v<decltype(Wire::CredentialRecord::activatable), decltype(AgentRecord::activatable)>);
-static_assert(std::is_same_v<decltype(Wire::CredentialRecord::keyActivationPending),
-                             decltype(AgentRecord::keyActivationPending)>);
-static_assert(std::is_same_v<decltype(Wire::CredentialRecord::keyActivatable), decltype(AgentRecord::keyActivatable)>);
 static_assert(std::is_same_v<decltype(Wire::CredentialRecord::recovery), decltype(AgentRecord::recovery)>);
+static_assert(std::is_same_v<decltype(Wire::CredentialRecord::protects), decltype(AgentRecord::protects)>);
+static_assert(std::is_same_v<decltype(Wire::CredentialRecord::unblockedBy), decltype(AgentRecord::unblockedBy)>);
 static_assert(
     std::is_same_v<decltype(Wire::CredentialRecord::blockedGuidanceKey), decltype(AgentRecord::blockedGuidanceKey)>);
 static_assert(std::is_same_v<decltype(Wire::CredentialRecord::blockedGuidanceFallback),
                              decltype(AgentRecord::blockedGuidanceFallback)>);
-static_assert(std::is_same_v<decltype(Wire::CredentialRecord::keyActivationGuidanceKey),
-                             decltype(AgentRecord::keyActivationGuidanceKey)>);
-static_assert(std::is_same_v<decltype(Wire::CredentialRecord::keyActivationGuidanceFallback),
-                             decltype(AgentRecord::keyActivationGuidanceFallback)>);
+static_assert(
+    std::is_same_v<decltype(Wire::CredentialOpResult::pinStateAfter), decltype(AgentOpResult::pinStateAfter)>);
+
+// ---- Wire::KeyInfo <-> LibreSCRS::Agent::KeyRecord -------------------------
+// The key record the hosts marshal onto the wire's key-info, field for field.
+using AgentKey = LibreSCRS::Agent::KeyRecord;
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::keyIdentity), decltype(AgentKey::keyIdentity)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::label), decltype(AgentKey::label)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::keyType), decltype(AgentKey::keyType)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::keyBits), decltype(AgentKey::keyBits)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::canSign), decltype(AgentKey::canSign)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::canDecipher), decltype(AgentKey::canDecipher)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::canDerive), decltype(AgentKey::canDerive)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::canSignPss), decltype(AgentKey::canSignPss)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::alwaysAuthenticate), decltype(AgentKey::alwaysAuthenticate)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::protection), decltype(AgentKey::protection)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::pinId), decltype(AgentKey::pinId)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::activationPending), decltype(AgentKey::activationPending)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::activatable), decltype(AgentKey::activatable)>);
+static_assert(
+    std::is_same_v<decltype(Wire::KeyInfo::activationGuidanceKey), decltype(AgentKey::activationGuidanceKey)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::activationGuidanceFallback),
+                             decltype(AgentKey::activationGuidanceFallback)>);
+static_assert(std::is_same_v<decltype(Wire::KeyInfo::cardId), decltype(AgentKey::cardId)>);
+// Every member is bound above: a field added to one side and not the other
+// changes the size and fails here.
+static_assert(sizeof(Wire::KeyInfo) == sizeof(AgentKey));
+
+// ---- Wire::CertInfo <-> LibreSCRS::Agent::CertSnapshot: the key fields ------
+using AgentCert = LibreSCRS::Agent::CertSnapshot;
+static_assert(std::is_same_v<decltype(Wire::CertInfo::pairing), decltype(AgentCert::pairing)>);
+static_assert(std::is_same_v<decltype(Wire::CertInfo::keyIdentity), decltype(AgentCert::keyIdentity)>);
 
 } // namespace

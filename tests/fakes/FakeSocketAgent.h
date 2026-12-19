@@ -111,8 +111,13 @@ struct FakeCert
     std::string crv;         ///< EC only: what PkPublicKey answers
     std::vector<std::uint8_t> ecX;
     std::vector<std::uint8_t> ecY;
-    bool ecPointSeated = false;    ///< setEcPoint() was called
-    std::vector<std::uint8_t> der; ///< what GetCertDer answers; empty -> kCannedDer
+    bool ecPointSeated = false;     ///< setEcPoint() was called
+    std::vector<std::uint8_t> der;  ///< what GetCertDer answers; empty -> kCannedDer
+    bool keySignsPss = false;       ///< key-info `canSignPss`
+    bool offersKey = true;          ///< false: pairing `noKey`, no keyIdentity
+    bool activationPending = false; ///< key-info `activationPending`
+    bool activatable = false;       ///< key-info `activatable`
+    bool keyRecordListed = true;    ///< false: the listing's `keys` carry no record for the key it names
 };
 
 /// @brief One scripted reader, and the card (if any) seated in it.
@@ -145,6 +150,10 @@ public:
     void setReaderName(const std::string& handle, std::string name);
     /// @brief Attach a signing certificate to a card. An empty @p subjectCn
     ///        serves a subject with no CN.
+    // The key a certificate of this double offers, by identity: fixed per
+    // certId, so a request naming it finds the certificate again.
+    [[nodiscard]] static std::vector<std::uint8_t> keyIdentityOf(const std::string& certId);
+
     void addCert(const std::string& card, std::string certId, bool signingCapable = true,
                  std::uint32_t keyUsageBits = 0, std::string subjectCn = "Fake Subject");
 
@@ -152,8 +161,21 @@ public:
     ///        before every use (cert-info `alwaysAuthenticate`).
     void setAlwaysAuthenticate(const std::string& certId, bool on = true);
     /// @brief Mark a served certificate's key as one the agent signs RSA-PSS
-    ///        with (cert-info `canSignPss`).
+    ///        with: key-info `canSignPss`, and cert-info `canSignPss` with it,
+    ///        as the agent reports the one fact in both places.
     void setSignsRsaPss(const std::string& certId, bool on = true);
+    /// @brief Set cert-info `canSignPss` alone, leaving the key record as it
+    ///        is: a listing whose two places disagree.
+    void setCertInfoSignsRsaPss(const std::string& certId, bool on);
+    /// @brief The key record's activation bits for @p certId's key.
+    void setKeyActivation(const std::string& certId, bool activationPending, bool activatable);
+    /// @brief Serve @p certId as a certificate that offers no key: pairing
+    ///        `noKey` and no keyIdentity.
+    void setOffersNoKey(const std::string& certId);
+    /// @brief Serve @p certId as naming its key (pairing `proven`, a
+    ///        keyIdentity) while the listing's `keys` carry no record for that
+    ///        key: a listing that contradicts itself.
+    void setKeyRecordMissing(const std::string& certId);
     /// @brief Give a served certificate's key the facts an EC (or other) key
     ///        reports: its CKA_ID, family, size and whether the agent derives.
     void setKeyFacts(const std::string& certId, std::vector<std::uint8_t> keyId, KeyType type, std::uint32_t bits,
@@ -218,6 +240,9 @@ public:
     [[nodiscard]] std::vector<std::uint8_t> lastSignInput() const;
     /// @brief The `mech` of the most recent PkSignRaw.
     [[nodiscard]] std::string lastSignMechanism() const;
+    /// @brief The key identity the most recent request of @p call named
+    ///        (PkPublicKey, PkSignRaw, PkDecrypt, PkDerive); empty before one.
+    [[nodiscard]] std::vector<std::uint8_t> lastKey(Call call) const;
     /// @brief The peer point of the most recent PkDerive, as the module sent it.
     [[nodiscard]] std::vector<std::uint8_t> lastDerivePoint() const;
     /// @brief Answer PkSignRaw with @p f's result instead of kCannedSig: a
@@ -251,7 +276,9 @@ private:
     void applyScript(Call call);
     [[nodiscard]] std::optional<Wire::SyncError> scriptedFailure(Call call) const;
     [[nodiscard]] Wire::StateReply buildState() const;
-    [[nodiscard]] std::vector<Wire::CertInfo> buildCerts(const std::string& card) const;
+    [[nodiscard]] Wire::CertListResult buildListing(const std::string& card) const;
+    [[nodiscard]] bool servesKey(const std::vector<std::uint8_t>& key) const;
+    void recordKey(Call call, const std::vector<std::uint8_t>& key);
 
     std::string m_path;
     int m_listen = -1;
@@ -267,6 +294,7 @@ private:
     std::vector<std::uint8_t> m_lastSignInput;
     std::string m_lastSignMechanism;
     std::vector<std::uint8_t> m_lastDerivePoint;
+    std::map<Call, std::vector<std::uint8_t>> m_lastKeys;
     std::function<std::vector<std::uint8_t>(const Wire::PkSignRaw&)> m_signResponder;
     std::function<std::vector<std::uint8_t>(const Wire::PkDerive&)> m_deriveResponder;
     Wire::Hello m_lastHello;

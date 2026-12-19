@@ -613,6 +613,241 @@ TEST(DBusIntegration, CertificatesEndToEnd)
     EXPECT_EQ(c.trust, TrustStatus::Trusted);
 }
 
+// ---- a key record is read by the wire type of each entry -------------------
+//
+// The socket codec reads every key-info field by its type and refuses the
+// frame for one of another type; over the bus a wrong-typed entry refuses the
+// whole result the same way, whatever value it would coerce to. One entry of
+// each wire type the record carries (`ay`, `s`, `u`, `b`), sent here as the
+// type a careless producer would use instead.
+
+namespace {
+
+QVariantMap wellTypedKeyRecord(char identityByte)
+{
+    return QVariantMap{{QStringLiteral("key_identity"), QByteArray(32, identityByte)},
+                       {QStringLiteral("label"), QStringLiteral("Signing key")},
+                       {QStringLiteral("key_type"), QStringLiteral("RSA")},
+                       {QStringLiteral("key_bits"), 2048u},
+                       {QStringLiteral("can_sign"), true},
+                       {QStringLiteral("protection"), QStringLiteral("pin")},
+                       {QStringLiteral("pin_id"), QStringLiteral("0x92@0df5")},
+                       {QStringLiteral("card_id"), QByteArrayLiteral("\x01")}};
+}
+
+struct KeyRecordVerdict
+{
+    bool finished = false;
+    OperationStatus status = OperationStatus::Ok;
+    ErrorCode code = ErrorCode::None;
+    QList<KeyInfo> keys;
+};
+
+// A well-typed record beside the one under test: a refusal drops it too.
+KeyRecordVerdict readKeyRecords(const QVariantMap& underTest)
+{
+    FakeAgent::Config cfg;
+    cfg.capabilities = Cap::Pki;
+    cfg.keyRecords = {wellTypedKeyRecord('\x51'), underTest};
+    Harness h(cfg);
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    if (card == nullptr) {
+        return {};
+    }
+    AgentOperation* op = card->readCertificates();
+    if (op == nullptr) {
+        return {};
+    }
+    KeyRecordVerdict verdict;
+    verdict.finished = waitFor([&]() { return op->isFinished(); });
+    verdict.status = op->status();
+    verdict.code = op->errorCode();
+    verdict.keys = op->keysResult();
+    return verdict;
+}
+
+void expectKeyRecordRefusedWhole(const QVariantMap& underTest)
+{
+    const KeyRecordVerdict v = readKeyRecords(underTest);
+    ASSERT_TRUE(v.finished);
+    EXPECT_NE(v.status, OperationStatus::Ok) << "a wrong-typed entry is never read as its field";
+    EXPECT_EQ(v.code, ErrorCode::CommunicationError);
+    EXPECT_TRUE(v.keys.isEmpty()) << "the well-formed record beside it goes with the result";
+}
+
+QVariantMap withEntry(const char* key, const QVariant& value)
+{
+    QVariantMap record = wellTypedKeyRecord('\x52');
+    record.insert(QLatin1String(key), value);
+    return record;
+}
+
+} // namespace
+
+// The control: two well-typed records are read, and an entry this build does
+// not know is tolerated, whatever its type, and handed over in `extra`.
+TEST(DBusIntegration, AWellTypedKeyRecordIsReadAndAnUnknownEntryIsKept)
+{
+    const KeyRecordVerdict v = readKeyRecords(withEntry("an_entry_from_a_newer_agent", 7));
+    ASSERT_TRUE(v.finished);
+    EXPECT_EQ(v.status, OperationStatus::Ok);
+    ASSERT_EQ(v.keys.size(), 2);
+    EXPECT_EQ(v.keys.at(1).keyIdentity, QByteArray(32, '\x52'));
+    EXPECT_EQ(v.keys.at(1).keyBits, 2048u);
+    EXPECT_TRUE(v.keys.at(1).canSign);
+    EXPECT_EQ(v.keys.at(1).extra.value(QStringLiteral("an_entry_from_a_newer_agent")), QVariant(7));
+}
+
+// `ay`: a 32-character string is not a 32-byte identity.
+TEST(DBusIntegration, AByteEntryOfAnotherTypeRefusesTheWholeResult)
+{
+    expectKeyRecordRefusedWhole(withEntry("key_identity", QString(32, QLatin1Char('Q'))));
+    expectKeyRecordRefusedWhole(withEntry("card_id", QStringLiteral("01")));
+}
+
+// `s`: a text entry sent as bytes.
+TEST(DBusIntegration, ATextEntryOfAnotherTypeRefusesTheWholeResult)
+{
+    expectKeyRecordRefusedWhole(withEntry("key_type", QByteArrayLiteral("RSA")));
+    expectKeyRecordRefusedWhole(withEntry("pin_id", QByteArrayLiteral("0x92@0df5")));
+}
+
+// `u`: a numeric string, and a signed integer.
+TEST(DBusIntegration, AnUnsignedEntryOfAnotherTypeRefusesTheWholeResult)
+{
+    expectKeyRecordRefusedWhole(withEntry("key_bits", QStringLiteral("2048")));
+    expectKeyRecordRefusedWhole(withEntry("key_bits", 2048));
+}
+
+// `b`: a boolean sent as a string, and as an integer.
+TEST(DBusIntegration, ABooleanEntryOfAnotherTypeRefusesTheWholeResult)
+{
+    expectKeyRecordRefusedWhole(withEntry("can_sign", QStringLiteral("true")));
+    expectKeyRecordRefusedWhole(withEntry("activation_pending", 1));
+}
+
+// ---- a PIN record is read by the wire type of each entry -------------------
+//
+// The socket codec reads every cred-record field by its type and refuses the
+// frame for one of another type; over the bus a wrong-typed entry refuses the
+// whole listing the same way. One entry of each wire type the record carries
+// (`s`, `i`, `b`, `aay`), sent here as the type a careless producer would use.
+
+namespace {
+
+QVariantMap wellTypedPinRecord(const QString& id)
+{
+    return QVariantMap{{QStringLiteral("id"), id},
+                       {QStringLiteral("label"), QStringLiteral("Signing PIN")},
+                       {QStringLiteral("kind"), QStringLiteral("sign")},
+                       {QStringLiteral("state"), QStringLiteral("operational")},
+                       {QStringLiteral("retries_left"), 3},
+                       {QStringLiteral("retries_max"), 3},
+                       {QStringLiteral("can_change"), true},
+                       {QStringLiteral("unblockable"), true},
+                       {QStringLiteral("activatable"), false},
+                       {QStringLiteral("recovery"), QStringLiteral("holderViaPuk")},
+                       {QStringLiteral("protects"), QVariant::fromValue(QList<QByteArray>{QByteArray(32, '\x61')})},
+                       {QStringLiteral("unblocked_by"), QStringLiteral("puk:0x81")}};
+}
+
+struct PinRecordVerdict
+{
+    bool finished = false;
+    OperationStatus status = OperationStatus::Ok;
+    ErrorCode code = ErrorCode::None;
+    QList<CredentialRecord> records;
+};
+
+// A well-typed record beside the one under test: a refusal drops it too.
+PinRecordVerdict readPinRecords(const QVariantMap& underTest)
+{
+    FakeAgent::Config cfg;
+    cfg.capabilities = Cap::PinManagement;
+    cfg.credResult = QVariantMap{{QStringLiteral("outcome"), QStringLiteral("ok")}, {QStringLiteral("blocked"), false}};
+    cfg.credRecords = {wellTypedPinRecord(QStringLiteral("sign:0x92")), underTest};
+    Harness h(cfg);
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    if (card == nullptr) {
+        return {};
+    }
+    AgentOperation* op = card->listCredentials();
+    if (op == nullptr) {
+        return {};
+    }
+    PinRecordVerdict verdict;
+    verdict.finished = waitFor([&]() { return op->isFinished(); });
+    verdict.status = op->status();
+    verdict.code = op->errorCode();
+    verdict.records = op->credentialsResult();
+    return verdict;
+}
+
+void expectPinRecordRefusedWhole(const QVariantMap& underTest)
+{
+    const PinRecordVerdict v = readPinRecords(underTest);
+    ASSERT_TRUE(v.finished);
+    EXPECT_NE(v.status, OperationStatus::Ok) << "a wrong-typed entry is never read as its field";
+    EXPECT_EQ(v.code, ErrorCode::CommunicationError);
+    EXPECT_TRUE(v.records.isEmpty()) << "the well-formed record beside it goes with the listing";
+}
+
+QVariantMap withPinEntry(const char* key, const QVariant& value)
+{
+    QVariantMap record = wellTypedPinRecord(QStringLiteral("sign:0x93"));
+    record.insert(QLatin1String(key), value);
+    return record;
+}
+
+} // namespace
+
+// The control: two well-typed records are read, and an entry this build does
+// not know is tolerated, whatever its type, and handed over in `extra`.
+TEST(DBusIntegration, AWellTypedPinRecordIsReadAndAnUnknownEntryIsKept)
+{
+    const PinRecordVerdict v = readPinRecords(withPinEntry("an_entry_from_a_newer_agent", QByteArrayLiteral("x")));
+    ASSERT_TRUE(v.finished);
+    EXPECT_EQ(v.status, OperationStatus::Ok);
+    ASSERT_EQ(v.records.size(), 2);
+    const CredentialRecord& r = v.records.at(1);
+    EXPECT_EQ(r.id, QStringLiteral("sign:0x93"));
+    EXPECT_EQ(r.retriesLeft, 3);
+    EXPECT_TRUE(r.unblockable);
+    EXPECT_EQ(r.unblockedBy, QStringLiteral("puk:0x81"));
+    EXPECT_EQ(r.protects, QList<QByteArray>{QByteArray(32, '\x61')});
+    EXPECT_EQ(r.extra.value(QStringLiteral("an_entry_from_a_newer_agent")), QVariant(QByteArrayLiteral("x")));
+}
+
+// `s`: a text entry sent as bytes.
+TEST(DBusIntegration, APinRecordTextEntryOfAnotherTypeRefusesTheWholeListing)
+{
+    expectPinRecordRefusedWhole(withPinEntry("state", QByteArrayLiteral("operational")));
+    expectPinRecordRefusedWhole(withPinEntry("unblocked_by", QByteArrayLiteral("puk:0x81")));
+}
+
+// `i`: a numeric string, and an unsigned integer.
+TEST(DBusIntegration, APinRecordIntegerEntryOfAnotherTypeRefusesTheWholeListing)
+{
+    expectPinRecordRefusedWhole(withPinEntry("retries_left", QStringLiteral("3")));
+    expectPinRecordRefusedWhole(withPinEntry("uses_left", 3u));
+}
+
+// `b`: a boolean sent as a string, and as an integer. `unblockable` "1" would
+// read as true and match the `unblocked_by` beside it.
+TEST(DBusIntegration, APinRecordBooleanEntryOfAnotherTypeRefusesTheWholeListing)
+{
+    expectPinRecordRefusedWhole(withPinEntry("unblockable", QStringLiteral("true")));
+    expectPinRecordRefusedWhole(withPinEntry("can_change", 1));
+}
+
+// `aay`: a list of keys sent as one string.
+TEST(DBusIntegration, APinRecordKeyListOfAnotherTypeRefusesTheWholeListing)
+{
+    expectPinRecordRefusedWhole(withPinEntry("protects", QString(32, QLatin1Char('a'))));
+}
+
 // ---- best-effort certificate warm ------------------------------------------
 //
 // This wire is the one that actually issues a warm (the socket transport's is
@@ -1133,7 +1368,9 @@ TEST(DBusIntegration, CredentialsListManagePinVerbThenRequiresReList)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::PinManagement;
-    cfg.operationDelayMs = 15;
+    // Every operation stays open until the test releases it, so whether the
+    // re-listed mutation started is read off the call, not off a timer.
+    cfg.holdOperations = true;
     cfg.credResult = QVariantMap{{QStringLiteral("outcome"), QStringLiteral("ok")}, {QStringLiteral("blocked"), false}};
     cfg.credRecords = {QVariantMap{{QStringLiteral("id"), QStringLiteral("user:0x86")},
                                    {QStringLiteral("kind"), QStringLiteral("user")},
@@ -1148,6 +1385,7 @@ TEST(DBusIntegration, CredentialsListManagePinVerbThenRequiresReList)
     // 1) list.
     AgentOperation* listOp = card->listCredentials();
     ASSERT_NE(listOp, nullptr);
+    h.releaseOperations();
     ASSERT_TRUE(waitFor([&]() { return listOp->isFinished(); }));
     EXPECT_EQ(listOp->status(), OperationStatus::Ok);
     ASSERT_EQ(listOp->credentialsResult().size(), 1);
@@ -1157,6 +1395,7 @@ TEST(DBusIntegration, CredentialsListManagePinVerbThenRequiresReList)
     // 2) manage(PinVerb::Change) on the listed id.
     AgentOperation* manageOp = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     ASSERT_NE(manageOp, nullptr);
+    h.releaseOperations();
     ASSERT_TRUE(waitFor([&]() { return manageOp->isFinished(); }));
     EXPECT_EQ(manageOp->status(), OperationStatus::Ok);
     EXPECT_EQ(manageOp->pinResult().outcome, CredentialOutcome::Ok);
@@ -1171,12 +1410,16 @@ TEST(DBusIntegration, CredentialsListManagePinVerbThenRequiresReList)
 
     AgentOperation* relistOp = card->listCredentials();
     ASSERT_NE(relistOp, nullptr);
+    h.releaseOperations();
     ASSERT_TRUE(waitFor([&]() { return relistOp->isFinished(); }));
     EXPECT_EQ(relistOp->status(), OperationStatus::Ok);
 
     AgentOperation* manageAgain = card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     ASSERT_NE(manageAgain, nullptr);
-    EXPECT_FALSE(manageAgain->isFinished()) << "the re-list must restore mutability";
+    EXPECT_EQ(manageAgain->callError(), CallError::None) << "the re-list must restore mutability";
+    EXPECT_FALSE(manageAgain->syncError().has_value());
+    EXPECT_FALSE(manageAgain->isFinished());
+    h.releaseOperations();
     ASSERT_TRUE(waitFor([&]() { return manageAgain->isFinished(); }));
     EXPECT_EQ(manageAgain->status(), OperationStatus::Ok);
 }

@@ -210,7 +210,7 @@ TEST(FakeSocketAgent, AnEcKeyWithoutASeatedPointIsRefusedNotAnsweredEmpty)
     const std::unique_ptr<const int, void (*)(const int*)> closer{&fd, [](const int* f) { ::close(*f); }};
     ASSERT_TRUE(roundTrip(fd, W::Hello{W::kProtocolVersion}, 1).has_value());
 
-    const auto unseated = roundTrip(fd, W::PkPublicKey{"r1", "unseated"}, 2);
+    const auto unseated = roundTrip(fd, W::PkPublicKey{"r1", T::FakeSocketAgent::keyIdentityOf("unseated")}, 2);
     ASSERT_TRUE(unseated.has_value());
     const auto* err = std::get_if<W::ErrInfo>(&unseated->reply);
     ASSERT_NE(err, nullptr) << "an EC key with no point was answered";
@@ -218,7 +218,7 @@ TEST(FakeSocketAgent, AnEcKeyWithoutASeatedPointIsRefusedNotAnsweredEmpty)
     ASSERT_NE(sync, nullptr);
     EXPECT_EQ(*sync, W::SyncError::KeyNotFound);
 
-    const auto seated = roundTrip(fd, W::PkPublicKey{"r1", "seated"}, 3);
+    const auto seated = roundTrip(fd, W::PkPublicKey{"r1", T::FakeSocketAgent::keyIdentityOf("seated")}, 3);
     ASSERT_TRUE(seated.has_value());
     const auto* pk = std::get_if<W::PublicKeyReply>(&seated->reply);
     ASSERT_NE(pk, nullptr);

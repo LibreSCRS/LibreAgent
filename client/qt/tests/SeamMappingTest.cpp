@@ -83,6 +83,7 @@ public:
         QString pinId;
         QString verb;
         QVariantMap options;
+        QByteArray keyIdentity;
         bool documentValid = false;
     };
     std::vector<StartRecord> starts;
@@ -229,6 +230,7 @@ public:
         record.pinId = request.pinId;
         record.verb = request.verb;
         record.options = request.options;
+        record.keyIdentity = request.keyIdentity;
         record.documentValid = request.document.valid();
         starts.push_back(record);
 
@@ -840,10 +842,13 @@ TEST(SeamMapping, PinVerbsMapToWireTokens)
 
     (void)card->managePin(QStringLiteral("user:0x86"), PinVerb::Change);
     (void)card->managePin(QStringLiteral("user:0x86"), PinVerb::Unblock);
-    (void)card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{true});
-    (void)card->managePin(QStringLiteral("sign:0x88"), PinVerb::ActivatePin, ManagePinOptions{false});
+    const QByteArray keyA(32, '\x5a');
+    const QByteArray keyB(32, '\xa5');
+    (void)card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{keyA});
+    (void)card->managePin(QStringLiteral("sign:0x88"), PinVerb::ActivatePin, ManagePinOptions{keyB});
+    (void)card->managePin(QStringLiteral("sign:0x89"), PinVerb::ActivatePin);
 
-    ASSERT_EQ(h.fake->starts.size(), 4u);
+    ASSERT_EQ(h.fake->starts.size(), 5u);
     EXPECT_EQ(h.fake->starts[0].method, OperationRequest::Method::ManagePin);
     EXPECT_EQ(h.fake->starts[0].pinId, QStringLiteral("user:0x86"));
     EXPECT_EQ(h.fake->starts[0].verb, QStringLiteral("change"));
@@ -853,18 +858,19 @@ TEST(SeamMapping, PinVerbsMapToWireTokens)
     EXPECT_EQ(h.fake->starts[2].verb, QStringLiteral("activate_pin"));
     EXPECT_EQ(h.fake->starts[2].pinId, QStringLiteral("sign:0x87"));
     // The wire's one structural ManagePin option actually reaches the request
-    // — and only for ActivatePin (see ManagePinOptions's doc comment). This
-    // pair (explicit true, then explicit false, on two separate ActivatePin
-    // calls) is two-sided ON PURPOSE: a build that stopped forwarding the
-    // option entirely fails at the true case; a build that hardcoded the
-    // forwarded value to true regardless of the caller's argument fails at
-    // the false case below (a single always-true call cannot catch that).
+    // — and only for ActivatePin (see ManagePinOptions's doc comment). Two
+    // different keys on two calls ON PURPOSE: a build that stopped forwarding
+    // the option fails at either; a build that sent a fixed value regardless
+    // of the caller's argument fails at one of them. The third call names no
+    // key, and sends no option at all.
     ASSERT_TRUE(h.fake->starts[2].options.contains(QStringLiteral("activateKey")));
-    EXPECT_TRUE(h.fake->starts[2].options.value(QStringLiteral("activateKey")).toBool());
+    EXPECT_EQ(h.fake->starts[2].options.value(QStringLiteral("activateKey")).typeId(), QMetaType::QByteArray);
+    EXPECT_EQ(h.fake->starts[2].options.value(QStringLiteral("activateKey")).toByteArray(), keyA);
     EXPECT_EQ(h.fake->starts[3].verb, QStringLiteral("activate_pin"));
     EXPECT_EQ(h.fake->starts[3].pinId, QStringLiteral("sign:0x88"));
-    ASSERT_TRUE(h.fake->starts[3].options.contains(QStringLiteral("activateKey")));
-    EXPECT_FALSE(h.fake->starts[3].options.value(QStringLiteral("activateKey")).toBool());
+    EXPECT_EQ(h.fake->starts[3].options.value(QStringLiteral("activateKey")).toByteArray(), keyB);
+    EXPECT_EQ(h.fake->starts[4].verb, QStringLiteral("activate_pin"));
+    EXPECT_TRUE(h.fake->starts[4].options.isEmpty());
 }
 
 TEST(SeamMapping, ReadMethodsMapToTheirRequests)
@@ -878,7 +884,8 @@ TEST(SeamMapping, ReadMethodsMapToTheirRequests)
     (void)card->getPhoto();
     (void)card->readCertificates();
     (void)card->listCredentials();
-    (void)card->activateSigningKey();
+    const QByteArray key(32, '\x3c');
+    (void)card->activateSigningKey(key);
 
     ASSERT_EQ(h.fake->starts.size(), 5u);
     EXPECT_EQ(h.fake->starts[0].method, OperationRequest::Method::ReadIdentity);
@@ -886,6 +893,7 @@ TEST(SeamMapping, ReadMethodsMapToTheirRequests)
     EXPECT_EQ(h.fake->starts[2].method, OperationRequest::Method::ReadCertificates);
     EXPECT_EQ(h.fake->starts[3].method, OperationRequest::Method::ListCredentials);
     EXPECT_EQ(h.fake->starts[4].method, OperationRequest::Method::ActivateSigningKey);
+    EXPECT_EQ(h.fake->starts[4].keyIdentity, key);
 }
 
 // ---- entry refusal --------------------------------------------------------------

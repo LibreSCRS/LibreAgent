@@ -79,4 +79,16 @@ struct FailureCopy
                                                                        const QString& messageKey,
                                                                        const QString& messageFallback);
 
+/// @brief The English sentence for @p code when its wording is part of the
+///        contract every client shares; empty for every other code, whose
+///        sentence is the client's own catalog's to choose.
+///
+/// `ErrorCode::KeyNotActive` has one: the code covers more than one cause (a
+/// key not yet activated, a PIN still in its transport state, a PIN that must
+/// be changed, each a step this software does not offer for the key), so its
+/// sentence names none of them. The cause is what the agent's notice told the
+/// holder before the operation ended. A client translates the sentence; it
+/// does not make it more specific.
+[[nodiscard]] LIBRESCRS_AGENTCLIENT_EXPORT QString errorCodeSentence(ErrorCode code);
+
 } // namespace LibreSCRS::AgentClient

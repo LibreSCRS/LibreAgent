@@ -4,6 +4,8 @@
 #include <LibreSCRS/Agent/operations/FlowOutcome.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h>
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h> // ListingKey
+#include <LibreSCRS/Agent/value/KeyRecord.h>
 #include <LibreSCRS/Agent/value/ErrorTaxonomy.h>
 #include <LibreSCRS/Agent/cache/MrzPayload.h>             // MrzParts
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
@@ -130,6 +132,8 @@ struct CertReadOutcome
     // existing 3-positional-arg brace-inits (status, certs, msgFallback) keep
     // compiling with this defaulted to empty.
     std::vector<std::vector<std::uint8_t>> derBytes;
+    // The keys of the card the same view lists, certificate or not.
+    std::vector<KeyRecord> keys;
 };
 class CertificateReader
 {
@@ -300,9 +304,9 @@ public:
 struct CredentialListing
 {
     std::vector<LibreSCRS::Plugin::PinStatusEntry> entries;
-    // What the entries' `protects` name: the record of each key, for the
-    // state of the key a PIN protects.
-    std::vector<LibreSCRS::Plugin::KeyData> keys;
+    // The keys of the same view, each with whether it is on offer and the
+    // plugin that decides for it (listingKeysOf).
+    std::vector<ListingKey> keys;
 };
 
 class CredentialManager

@@ -66,6 +66,18 @@ std::expected<std::optional<std::string>, WireError> fOptText(const Map& m, std:
     }
     return std::optional<std::string>{*t};
 }
+std::expected<std::optional<Bytes>, WireError> fOptBytes(const Map& m, std::string_view k)
+{
+    const auto it = m.find(k);
+    if (it == m.end()) {
+        return std::optional<Bytes>{};
+    }
+    const auto* b = it->second.asBytes();
+    if (b == nullptr) {
+        return std::unexpected(WireError::WrongType);
+    }
+    return std::optional<Bytes>{*b};
+}
 std::expected<std::optional<bool>, WireError> fOptBool(const Map& m, std::string_view k)
 {
     const auto it = m.find(k);
@@ -306,7 +318,58 @@ CborValue encodeCertInfo(const CertInfo& ci)
     m.emplace("keyBits", CborValue::uint(ci.keyBits));
     m.emplace("canDerive", CborValue(ci.canDerive));
     m.emplace("canSignPss", CborValue(ci.canSignPss));
+    m.emplace("pairing", CborValue(std::string{certPairingToken(ci.pairing)}));
+    if (ci.keyIdentity) {
+        m.emplace("keyIdentity", CborValue(Bytes(ci.keyIdentity->begin(), ci.keyIdentity->end())));
+    }
     return CborValue(std::move(m));
+}
+
+// key-info: one key the card describes.
+CborValue encodeKeyInfo(const KeyInfo& k)
+{
+    Map m;
+    m.emplace("keyIdentity", CborValue(Bytes(k.keyIdentity.begin(), k.keyIdentity.end())));
+    m.emplace("label", CborValue(k.label));
+    m.emplace("keyType", CborValue(std::string{keyTypeToken(k.keyType)}));
+    m.emplace("keyBits", CborValue::uint(k.keyBits));
+    m.emplace("canSign", CborValue(k.canSign));
+    m.emplace("canDecipher", CborValue(k.canDecipher));
+    m.emplace("canDerive", CborValue(k.canDerive));
+    m.emplace("canSignPss", CborValue(k.canSignPss));
+    m.emplace("alwaysAuthenticate", CborValue(k.alwaysAuthenticate));
+    m.emplace("protection", CborValue(std::string{keyProtectionToken(k.protection)}));
+    if (k.pinId) {
+        m.emplace("pinId", CborValue(*k.pinId));
+    }
+    m.emplace("activationPending", CborValue(k.activationPending));
+    m.emplace("activatable", CborValue(k.activatable));
+    if (k.activationGuidanceKey) {
+        m.emplace("activationGuidanceKey", CborValue(*k.activationGuidanceKey));
+    }
+    if (k.activationGuidanceFallback) {
+        m.emplace("activationGuidanceFallback", CborValue(*k.activationGuidanceFallback));
+    }
+    m.emplace("cardId", CborValue(k.cardId));
+    return CborValue(std::move(m));
+}
+
+// The two arrays of a certificate listing, shared by the reply and the
+// operation's result.
+void encodeCertListing(Map& m, const std::vector<CertInfo>& certs, const std::vector<KeyInfo>& keys)
+{
+    Array certArray;
+    certArray.reserve(certs.size());
+    for (const auto& c : certs) {
+        certArray.push_back(encodeCertInfo(c));
+    }
+    m.emplace("certs", CborValue(std::move(certArray)));
+    Array keyArray;
+    keyArray.reserve(keys.size());
+    for (const auto& k : keys) {
+        keyArray.push_back(encodeKeyInfo(k));
+    }
+    m.emplace("keys", CborValue(std::move(keyArray)));
 }
 
 CborValue encodeSignMeta(const SignMeta& s)
@@ -369,8 +432,8 @@ const char* credOutcomeToken(CredentialOutcome o) noexcept
     return "unspecified"; // unreachable (all enumerators handled)
 }
 
-// cred-result = { outcome, ? retriesLeft, blocked }.
-// Optional numeric/bool keys are OMITTED when nullopt; `blocked` is always written.
+// cred-result = { outcome, ? retriesLeft, blocked, ? pinStateAfter }.
+// Optional keys are OMITTED when nullopt; `blocked` is always written.
 CborValue encodeCredResult(const CredentialOpResult& r)
 {
     Map m;
@@ -379,10 +442,13 @@ CborValue encodeCredResult(const CredentialOpResult& r)
         m.emplace("retriesLeft", CborValue::uint(static_cast<std::uint64_t>(*r.retriesLeft)));
     }
     m.emplace("blocked", CborValue(r.blocked));
+    if (r.pinStateAfter) {
+        m.emplace("pinStateAfter", CborValue(*r.pinStateAfter));
+    }
     return CborValue(std::move(m));
 }
 
-// cred-record: 19 camelCase keys mirroring CredentialRecord. The three enum-valued
+// cred-record: 17 camelCase keys mirroring CredentialRecord. The three enum-valued
 // fields (kind/state/recovery) are already token STRINGS on the
 // record (produced upstream via detail::*Token), written verbatim. Optional
 // numeric + guidance keys are OMITTED when nullopt; booleans are always written.
@@ -411,20 +477,21 @@ CborValue encodeCredRecord(const CredentialRecord& rec)
     m.emplace("canChange", CborValue(rec.canChange));
     m.emplace("unblockable", CborValue(rec.unblockable));
     m.emplace("activatable", CborValue(rec.activatable));
-    m.emplace("keyActivationPending", CborValue(rec.keyActivationPending));
-    m.emplace("keyActivatable", CborValue(rec.keyActivatable));
     m.emplace("recovery", CborValue(rec.recovery));
+    Array protects;
+    protects.reserve(rec.protects.size());
+    for (const auto& key : rec.protects) {
+        protects.push_back(CborValue(Bytes(key.begin(), key.end())));
+    }
+    m.emplace("protects", CborValue(std::move(protects)));
+    if (rec.unblockedBy) {
+        m.emplace("unblockedBy", CborValue(*rec.unblockedBy));
+    }
     if (rec.blockedGuidanceKey) {
         m.emplace("blockedGuidanceKey", CborValue(*rec.blockedGuidanceKey));
     }
     if (rec.blockedGuidanceFallback) {
         m.emplace("blockedGuidanceFallback", CborValue(*rec.blockedGuidanceFallback));
-    }
-    if (rec.keyActivationGuidanceKey) {
-        m.emplace("keyActivationGuidanceKey", CborValue(*rec.keyActivationGuidanceKey));
-    }
-    if (rec.keyActivationGuidanceFallback) {
-        m.emplace("keyActivationGuidanceFallback", CborValue(*rec.keyActivationGuidanceFallback));
     }
     return CborValue(std::move(m));
 }
@@ -477,11 +544,7 @@ CborValue encodeOpResult(const OpResult& r)
                 m.emplace("photos", CborValue(std::move(photos)));
             } else if constexpr (std::is_same_v<T, CertListResult>) {
                 m.emplace("kind", CborValue("Certificates"));
-                Array certs;
-                for (const auto& c : arm.certs) {
-                    certs.push_back(encodeCertInfo(c));
-                }
-                m.emplace("certs", CborValue(std::move(certs)));
+                encodeCertListing(m, arm.certs, arm.keys);
             } else if constexpr (std::is_same_v<T, SignResult>) {
                 m.emplace("kind", CborValue("Sign"));
                 m.emplace("artifact", CborValue::uint(arm.artifact));
@@ -586,23 +649,23 @@ CborValue encodeRequestBody(const Request& body)
             } else if constexpr (std::is_same_v<T, PkPublicKey>) {
                 m.emplace("t", CborValue("Pkcs11.PublicKey"));
                 m.emplace("reader", CborValue(r.reader));
-                m.emplace("cert", CborValue(r.cert));
+                m.emplace("key", CborValue(r.key));
             } else if constexpr (std::is_same_v<T, PkSignRaw>) {
                 m.emplace("t", CborValue("Pkcs11.SignRaw"));
                 m.emplace("reader", CborValue(r.reader));
-                m.emplace("cert", CborValue(r.cert));
+                m.emplace("key", CborValue(r.key));
                 m.emplace("mech", CborValue(r.mech));
                 m.emplace("data", CborValue(r.data));
             } else if constexpr (std::is_same_v<T, PkDecrypt>) {
                 m.emplace("t", CborValue("Pkcs11.Decrypt"));
                 m.emplace("reader", CborValue(r.reader));
-                m.emplace("cert", CborValue(r.cert));
+                m.emplace("key", CborValue(r.key));
                 m.emplace("mech", CborValue(r.mech));
                 m.emplace("data", CborValue(r.data));
             } else if constexpr (std::is_same_v<T, PkDerive>) {
                 m.emplace("t", CborValue("Pkcs11.Derive"));
                 m.emplace("reader", CborValue(r.reader));
-                m.emplace("cert", CborValue(r.cert));
+                m.emplace("key", CborValue(r.key));
                 m.emplace("data", CborValue(r.data));
             } else if constexpr (std::is_same_v<T, ListCredentials>) {
                 m.emplace("t", CborValue("ListCredentials"));
@@ -618,6 +681,7 @@ CborValue encodeRequestBody(const Request& body)
             } else if constexpr (std::is_same_v<T, ActivateSigningKey>) {
                 m.emplace("t", CborValue("ActivateSigningKey"));
                 m.emplace("card", CborValue(r.card));
+                m.emplace("key", CborValue(r.key));
             } else if constexpr (std::is_same_v<T, LayoutVisual>) {
                 m.emplace("t", CborValue("LayoutVisual"));
                 m.emplace("text", CborValue(r.text));
@@ -835,19 +899,21 @@ std::expected<RequestEnvelope, WireError> parseRequest(std::span<const std::uint
         if (!reader) {
             return std::unexpected(reader.error());
         }
-        auto cert = fText(*m, "cert");
-        if (!cert) {
-            return std::unexpected(cert.error());
+        auto key = fBytes(*m, "key");
+        if (!key) {
+            return std::unexpected(key.error());
         }
-        env.body = PkPublicKey{std::move(*reader), std::move(*cert)};
+        env.body = PkPublicKey{std::move(*reader), std::move(*key)};
     } else if (t == "Pkcs11.SignRaw" || t == "Pkcs11.Decrypt" || t == "Pkcs11.Derive") {
         auto reader = fText(*m, "reader");
         if (!reader) {
             return std::unexpected(reader.error());
         }
-        auto cert = fText(*m, "cert");
-        if (!cert) {
-            return std::unexpected(cert.error());
+        // The key's identity, of whatever length it came: the agent refuses a
+        // key that is not 32 bytes with InvalidRequest, not a dropped frame.
+        auto key = fBytes(*m, "key");
+        if (!key) {
+            return std::unexpected(key.error());
         }
         std::string mechToken;
         if (t != "Pkcs11.Derive") {
@@ -865,11 +931,11 @@ std::expected<RequestEnvelope, WireError> parseRequest(std::span<const std::uint
             return std::unexpected(data.error());
         }
         if (t == "Pkcs11.SignRaw") {
-            env.body = PkSignRaw{std::move(*reader), std::move(*cert), std::move(mechToken), std::move(*data)};
+            env.body = PkSignRaw{std::move(*reader), std::move(*key), std::move(mechToken), std::move(*data)};
         } else if (t == "Pkcs11.Decrypt") {
-            env.body = PkDecrypt{std::move(*reader), std::move(*cert), std::move(mechToken), std::move(*data)};
+            env.body = PkDecrypt{std::move(*reader), std::move(*key), std::move(mechToken), std::move(*data)};
         } else {
-            env.body = PkDerive{std::move(*reader), std::move(*cert), std::move(*data)};
+            env.body = PkDerive{std::move(*reader), std::move(*key), std::move(*data)};
         }
     } else if (t == "ListCredentials") {
         auto card = oneString("card");
@@ -893,17 +959,23 @@ std::expected<RequestEnvelope, WireError> parseRequest(std::span<const std::uint
         if (!verb) {
             return std::unexpected(verb.error());
         }
-        auto activateKey = fOptBool(*m, "activateKey");
+        // A key identity, as bytes; the length and whether the PIN protects
+        // the key are the entry gate's. A bool here is a malformed frame.
+        auto activateKey = fOptBytes(*m, "activateKey");
         if (!activateKey) {
             return std::unexpected(activateKey.error());
         }
-        env.body = ManagePin{std::move(*card), std::move(*pinId), std::move(*verb), *activateKey};
+        env.body = ManagePin{std::move(*card), std::move(*pinId), std::move(*verb), std::move(*activateKey)};
     } else if (t == "ActivateSigningKey") {
-        auto card = oneString("card");
+        auto card = fText(*m, "card");
         if (!card) {
             return std::unexpected(card.error());
         }
-        env.body = ActivateSigningKey{std::move(*card)};
+        auto key = fBytes(*m, "key");
+        if (!key) {
+            return std::unexpected(key.error());
+        }
+        env.body = ActivateSigningKey{std::move(*card), std::move(*key)};
     } else if (t == "LayoutVisual") {
         auto text = fText(*m, "text");
         if (!text) {
@@ -1002,12 +1074,8 @@ CborValue makeReply(std::uint64_t req, const StateReply& s)
 CborValue makeReply(std::uint64_t req, const CertListReply& c)
 {
     CborValue reply = makeReplyBase(req);
-    Array certs;
-    for (const auto& ci : c.certs) {
-        certs.push_back(encodeCertInfo(ci));
-    }
     Map arm;
-    arm.emplace("certs", CborValue(std::move(certs)));
+    encodeCertListing(arm, c.certs, c.keys);
     mergeInto(reply, std::move(arm));
     return reply;
 }

@@ -33,7 +33,7 @@ void ReadCertificatesOperation::doWork()
 
     // Cache hit: serve the certs from RAM without opening a session or re-walking
     // the card. The per-insertion cache is dropped on CardRemoved.
-    if (auto cached = m_deps.readCache.getCertificates(m_deps.cardKey)) {
+    if (auto cached = m_deps.readCache.getCertificateListing(m_deps.cardKey)) {
         // Backend teardown in progress: skip the wire completion (the reply
         // channel is being torn down), matching the miss-path gate below and
         // GetPhotoOperation — emitResult is not shutdown-gated, finish() is.
@@ -88,12 +88,12 @@ void ReadCertificatesOperation::doWork()
     // for one of these certs' DER. Past the shutdownRequested() gate above, so
     // it never writes during teardown; before the result, so a client that asks
     // for a DER as soon as it has the list finds it here.
-    m_deps.readCache.putCertificates(m_deps.cardKey, result.certs, std::move(result.derBytes));
+    m_deps.readCache.putCertificates(m_deps.cardKey, result.certs, std::move(result.derBytes), result.keys);
 
     // Emit the typed certificate result BEFORE Finished (strict ordering
     // contract). Inline, but a channel can still fail to encode or post it:
     // fail closed rather than emit Finished(Ok) with no result.
-    if (!emitResult(ResultPayload{result.certs})) {
+    if (!emitResult(ResultPayload{CertificateListing{.certs = result.certs, .keys = result.keys}})) {
         finish(OperationStatus::Error, ErrorCode::CommunicationError, "op.result_failed",
                "Failed to deliver the operation result");
         return;

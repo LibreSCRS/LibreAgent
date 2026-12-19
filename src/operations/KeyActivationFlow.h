@@ -44,11 +44,13 @@ struct KeyActivationFlowDeps
     CredentialSnapshotCache& snapshotCache;
     CardReadCache& cardReadCache;
     OperationPhaseSink& phaseSink;
-    // The signing-key credential this activation addresses, already resolved from
-    // the latest snapshot by the caller (entry gating validated the id). The flow
-    // gates on record.keyActivatable BEFORE prompting: a card that cannot activate
-    // its signing key answers Unsupported without ever raising a PIN dialog.
-    CredentialRecord record;
+    // The latest listing of the card (none: never listed) and the key the
+    // request names. The flow finds the key and the PIN that protects it there
+    // and gates on the key's activatable BEFORE prompting: a key the listing
+    // does not know, or cannot activate, answers Unsupported without ever
+    // raising a PIN dialog and without reading the card.
+    std::optional<CredentialSnapshot> snapshot;
+    LibreSCRS::Plugin::KeyId key;
     std::string cardKey;
     std::string requester; // resolved, sanitized caller id (audit line only)
     std::string reader;    // human reader name (audit line only)
@@ -59,8 +61,8 @@ struct KeyActivationFlowDeps
     PublishedRefusalGeneration refusalGenerationAtPublish;
 };
 
-// Pure orchestration, no LM types in the public result: gate on the record's
-// keyActivatable capability and the key it names (activationKey) -> open the
+// Pure orchestration, no LM types in the public result: gate on the listed
+// key's activatable capability and the PIN that protects it -> open the
 // held session + install the channel credential provider -> prompt the SIGN PIN
 // once (single secret, never cached, never an fd) ->
 // activateSigningKey(session, key, signPin) -> map PINResult onto a

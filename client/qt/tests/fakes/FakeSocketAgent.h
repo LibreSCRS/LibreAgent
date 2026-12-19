@@ -21,6 +21,7 @@
 #include "FakeCertFields.h" // the scripted cert `fields` dict, in one shape both fakes accept
 #include "FakeConfig.h"     // the Config1 property set both fakes serve, in one shape
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/wire/FrameReassembler.h>
 #include <LibreSCRS/Agent/wire/Messages.h>
 #include <LibreSCRS/Agent/wire/UniqueFd.h>
@@ -66,6 +67,10 @@ struct FakeSocketCert
     /// SAME cell here as well is pointless rather than harmful -- the derived
     /// value wins. Twin of FakeCert::extraFields.
     Fakes::FakeCertFieldGroups extraFields;
+    /// cert-info `pairing`. Twin of FakeCert::pairing.
+    LibreSCRS::Agent::CertPairing pairing = LibreSCRS::Agent::CertPairing::NoKey;
+    /// cert-info `keyIdentity`: the key the certificate offers; absent names none.
+    std::optional<LibreSCRS::Agent::KeyIdentityBytes> keyIdentity;
 };
 
 /// One scripted progressive field group: the ordered payload of ONE
@@ -89,6 +94,9 @@ struct FakeSocketCredRecord
     QString state = QStringLiteral("operational");
     bool canChange = true;
     std::optional<int> retriesLeft;
+    bool unblockable = false;
+    std::vector<LibreSCRS::Agent::KeyIdentityBytes> protects; ///< cred-record `protects`
+    std::optional<QString> unblockedBy;                       ///< cred-record `unblockedBy`
 };
 
 class FakeSocketAgent : public QObject
@@ -166,9 +174,17 @@ public:
         /// of the D-Bus fake's certDerEmptyReply.
         bool certDerUnexpectedArm = false;
         QList<FakeSocketCert> certScript;
+        /// The `keys` a certificate listing carries beside certScript.
+        std::vector<LibreSCRS::Agent::Wire::KeyInfo> keys;
+        /// Key identities this fake cuts to 31 bytes in every frame it sends,
+        /// after encoding: the one way to put an identity the typed wire
+        /// cannot hold (a key-identity is 32 bytes by type) on the socket, so
+        /// a suite can show the client refusing it.
+        std::vector<LibreSCRS::Agent::KeyIdentityBytes> truncateOnWire;
         LibreSCRS::Agent::Wire::CredentialOutcome credOutcome = LibreSCRS::Agent::Wire::CredentialOutcome::Ok;
         bool credBlocked = false;
         std::optional<int> credRetriesLeft;
+        std::optional<std::string> credPinStateAfter; ///< cred-result `pinStateAfter`
         QList<FakeSocketCredRecord> credRecords;
         /// LayoutVisual's scripted reply — see FakeAgent::Config's
         /// identically-named fields (the D-Bus twin); a cross-transport
@@ -308,15 +324,15 @@ public:
     [[nodiscard]] QString lastCertDerReader() const;
     [[nodiscard]] QString lastCertDerCertId() const;
     /// The `activateKey` field of the last ManagePin request this fake
-    /// decoded off the wire (`Wire::ManagePin::activateKey`, itself
-    /// `std::optional<bool>` — CDDL's `? activateKey: bool`): `nullopt` when
+    /// decoded off the wire (`Wire::ManagePin::activateKey`, the key's
+    /// identity bytes — CDDL's `? activateKey: key-identity`): `nullopt` when
     /// the request carried no such field at all, engaged otherwise. Proves
     /// what actually crossed the SOCKET wire, as distinct from what the
     /// client emitted (the seam fake's job) or what a D-Bus a{sv} carried
     /// (the D-Bus FakeAgent's job) — the socket transport extracts this field
     /// from the client's option map before building the wire message, so
     /// this is the one place a regression in THAT extraction is observable.
-    [[nodiscard]] std::optional<bool> lastManagePinActivateKey() const;
+    [[nodiscard]] std::optional<QByteArray> lastManagePinActivateKey() const;
     /// The SAME capture as `lastManagePinActivateKey()`, presented as a
     /// `QVariantMap` shaped exactly like `FakeAgent::lastManagePinOptions()`
     /// (D-Bus's natural request shape: the whole a{sv} options argument) —
@@ -324,6 +340,9 @@ public:
     /// transport-parity scenario can assert the SAME request-content check
     /// against both fakes without branching on which transport it is driving.
     [[nodiscard]] QVariantMap lastManagePinOptions() const;
+    /// The `key` of the last ActivateSigningKey request decoded off the wire;
+    /// empty before one.
+    [[nodiscard]] QByteArray lastActivateSigningKey() const;
 
 private:
     struct Connection
@@ -406,7 +425,8 @@ private:
     QByteArray m_lastImportedMasterList;
     QString m_lastCertDerReader;
     QString m_lastCertDerCertId;
-    std::optional<bool> m_lastManagePinActivateKey;
+    std::optional<QByteArray> m_lastManagePinActivateKey;
+    QByteArray m_lastActivateSigningKey;
 };
 
 } // namespace LibreSCRS::AgentClient::Fakes

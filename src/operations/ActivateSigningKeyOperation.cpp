@@ -10,27 +10,6 @@
 
 namespace LibreSCRS::Agent::Operations {
 
-namespace {
-
-// Resolve the signing-key credential from the latest listing: the record that can
-// be activated NOW. When none exists (no listing, or nothing activatable) a
-// default record is returned — its keyActivatable=false trips the flow's
-// capability gate, so the operation answers Unsupported without prompting (the
-// valid "card advertises nothing" result, not an entry error).
-CredentialRecord resolveKeyRecord(const std::optional<CredentialSnapshot>& snapshot)
-{
-    if (snapshot) {
-        for (const auto& record : snapshot->records) {
-            if (record.keyActivatable) {
-                return record;
-            }
-        }
-    }
-    return CredentialRecord{};
-}
-
-} // namespace
-
 ActivateSigningKeyOperation::ActivateSigningKeyOperation(std::unique_ptr<OperationChannel> channel, Deps deps,
                                                          std::shared_ptr<OperationState> state)
     : OperationBase(std::move(channel), std::move(state),
@@ -53,10 +32,10 @@ void ActivateSigningKeyOperation::doWork()
     }
     setPhase(static_cast<std::uint32_t>(OperationPhase::Connecting));
 
-    // Resolve the addressed record from the latest listing; the flow finds
-    // the plugin that decides for its key on the card in the reader now.
-    const std::optional<CredentialSnapshot> snapshot = m_deps.snapshotCache.get(m_deps.cardKey);
-    CredentialRecord record = resolveKeyRecord(snapshot);
+    // The latest listing: the flow finds the named key and its PIN there. A
+    // key it does not know -- or no listing at all -- answers Unsupported
+    // without a prompt (a valid result, not an entry error).
+    std::optional<CredentialSnapshot> snapshot = m_deps.snapshotCache.get(m_deps.cardKey);
 
     const CredentialOpResult result = runKeyActivation(KeyActivationFlowDeps{
         .holder = *m_deps.holder,
@@ -68,7 +47,8 @@ void ActivateSigningKeyOperation::doWork()
         .snapshotCache = m_deps.snapshotCache,
         .cardReadCache = m_deps.readCache,
         .phaseSink = *this,
-        .record = std::move(record),
+        .snapshot = std::move(snapshot),
+        .key = m_deps.key,
         .cardKey = m_deps.cardKey,
         .requester = m_deps.requester,
         .reader = m_deps.readerName,

@@ -463,9 +463,7 @@ TEST(AgentOperation, ListCredentialsResultDeliversRecords)
                                    {QStringLiteral("state"), QStringLiteral("operational")},
                                    {QStringLiteral("can_change"), true},
                                    {QStringLiteral("unblockable"), false},
-                                   {QStringLiteral("activatable"), false},
-                                   {QStringLiteral("key_activation_pending"), false},
-                                   {QStringLiteral("key_activatable"), false}}};
+                                   {QStringLiteral("activatable"), false}}};
     Harness h(cfg);
 
     auto client = makeClient(h);

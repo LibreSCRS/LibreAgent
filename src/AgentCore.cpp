@@ -44,7 +44,7 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
                                         Operations::PrompterClientBase& prompter,
                                         Operations::PromptSerializer& serializer, CredentialCache& cache,
                                         const std::string& cardKey, const std::string& requester,
-                                        const std::string& certId, std::span<const std::uint8_t> bytes,
+                                        const KeyIdentityBytes& key, std::span<const std::uint8_t> bytes,
                                         const Pkcs11Broker::LeasePinState& pinState, LibreSCRS::CancelToken token,
                                         PublishedRefusalGeneration refusalGenerationAtPublish)
 {
@@ -66,7 +66,7 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
         .phaseSink = phaseSink,
         .cardKey = cardKey,
         .requester = requester,
-        .certId = certId,
+        .key = LibreSCRS::Plugin::KeyId{key},
         // Empty here: bindLmRawCrypto fills the four slots below.
         .preflight = {},
         .signOp = {},
@@ -215,7 +215,47 @@ void AgentCore::exportCertDerOnWorker(const std::string& reader, const std::stri
         }));
 }
 
-void AgentCore::runRawCryptoOnWorker(Mechanism mechanism, const std::string& reader, const std::string& certId,
+void AgentCore::exportKeyCertDerOnWorker(const std::string& reader, const KeyIdentityBytes& key,
+                                         std::function<void(std::optional<std::vector<std::uint8_t>>)> done)
+{
+    const auto rc = m_resolveReaderCard(reader);
+    if (!rc) {
+        done(std::nullopt);
+        return;
+    }
+    const LibreSCRS::Plugin::KeyId named{key};
+    // The certificate read of this card named the key of each certificate
+    // and kept its DER: answer from it, inline, without the card.
+    if (const auto listing = cardReadCache().getCertificateListing(rc->cardKey)) {
+        for (const auto& cert : listing->certs) {
+            if (cert.keyIdentity != key) {
+                continue;
+            }
+            if (auto der = cardReadCache().certificateDer(rc->cardKey, cert.certId);
+                der && Operations::certificateIsOverKey(*der, named)) {
+                done(std::move(der));
+                return;
+            }
+        }
+    }
+    // Miss: the same reads as the certificate path, on the reader's worker,
+    // under the same teardown rule (see exportCertDerOnWorker).
+    auto ctx = m_cryptoCtx;
+    static_cast<void>(m_opManager.enqueueOnReaderWorker(
+        rc->readerId, rc->readerName, [named, done = std::move(done), ctx](Operations::CardSessionHolder& holder) {
+            auto acquired = holder.acquire();
+            if (ctx->shutdown.isCancelled()) {
+                return;
+            }
+            if (!acquired) {
+                done(std::nullopt);
+                return;
+            }
+            done(Operations::exportKeyCertDer(acquired->candidates, named, *acquired->session));
+        }));
+}
+
+void AgentCore::runRawCryptoOnWorker(Mechanism mechanism, const std::string& reader, const KeyIdentityBytes& key,
                                      std::span<const std::uint8_t> bytes, const std::string& requester,
                                      const Pkcs11Broker::LeasePinState& pinState,
                                      std::function<void(Pkcs11Broker::CryptoResult)> done)
@@ -263,10 +303,10 @@ void AgentCore::runRawCryptoOnWorker(Mechanism mechanism, const std::string& rea
     const PublishedRefusalGeneration refusalGenerationAtPublish{ctx->credentials->refusalGenerationFor(rc->cardKey)};
     const bool queued = m_opManager.enqueueOnReaderWorker(
         rc->readerId, rc->readerName,
-        [done, input, cardKey = rc->cardKey, requester, certId, pinState, ctx, mechanism,
+        [done, input, cardKey = rc->cardKey, requester, key, pinState, ctx, mechanism,
          refusalGenerationAtPublish](Operations::CardSessionHolder& holder) {
             auto result = runRawCrypto(mechanism, holder, *ctx->prompter, *ctx->serializer, *ctx->credentials, cardKey,
-                                       requester, certId, *input, pinState, ctx->shutdown, refusalGenerationAtPublish);
+                                       requester, key, *input, pinState, ctx->shutdown, refusalGenerationAtPublish);
             // A plaintext or a derived secret: wiped on every way out, the
             // teardown skip included. Handed on, it is moved and leaves nothing.
             const SecureZeroOnExit wipe{result.bytes};
@@ -298,25 +338,25 @@ Pkcs11Broker::Deps AgentCore::makeBrokerDeps(Pkcs11Broker::ResolveCardKeySeam re
                 exportCertDerOnWorker(reader, certId, std::move(done));
             },
         .publicKey =
-            [this](const std::string& reader, const std::string& certId,
+            [this](const std::string& reader, const KeyIdentityBytes& key,
                    std::function<void(std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome>)> done) {
-                // Public data: export the cert DER (same path as CertDer: from
-                // the certificate read when it kept it, else on the worker), then
-                // read the key off its SubjectPublicKeyInfo -- RSA (rsaEncryption)
-                // or EC on a NIST curve. Any other key has no public key on this
-                // surface.
-                exportCertDerOnWorker(reader, certId,
-                                      [done = std::move(done)](std::optional<std::vector<std::uint8_t>> der) {
-                                          if (!der) {
-                                              done(std::unexpected(Pkcs11Broker::CryptoOutcome::KeyNotFound));
-                                              return;
-                                          }
-                                          if (auto key = Operations::publicKeyFromCertDer(*der)) {
-                                              done(std::move(*key));
-                                              return;
-                                          }
-                                          done(std::unexpected(Pkcs11Broker::CryptoOutcome::NotSupported));
-                                      });
+                // Public data: export the DER of a certificate the card offers
+                // the key through (from the certificate read when it kept it,
+                // else on the worker), then read the key off its
+                // SubjectPublicKeyInfo -- RSA (rsaEncryption) or EC on a NIST
+                // curve. Any other key has no public key on this surface.
+                exportKeyCertDerOnWorker(reader, key,
+                                         [done = std::move(done)](std::optional<std::vector<std::uint8_t>> der) {
+                                             if (!der) {
+                                                 done(std::unexpected(Pkcs11Broker::CryptoOutcome::KeyNotFound));
+                                                 return;
+                                             }
+                                             if (auto pk = Operations::publicKeyFromCertDer(*der)) {
+                                                 done(std::move(*pk));
+                                                 return;
+                                             }
+                                             done(std::unexpected(Pkcs11Broker::CryptoOutcome::NotSupported));
+                                         });
             },
         .login =
             [this](const std::string& reader, std::function<void(Pkcs11Broker::LoginOutcome)> done) {
@@ -353,28 +393,24 @@ Pkcs11Broker::Deps AgentCore::makeBrokerDeps(Pkcs11Broker::ResolveCardKeySeam re
                 }
             },
         .signRaw =
-            [this](const std::string& reader, const std::string& certId, Mechanism mechanism,
+            [this](const std::string& reader, const KeyIdentityBytes& key, Mechanism mechanism,
                    const MechanismParams& /*params*/, std::span<const std::uint8_t> bytes, const std::string& requester,
                    const Pkcs11Broker::LeasePinState& pinState, std::function<void(Pkcs11Broker::CryptoResult)> done) {
-                runRawCryptoOnWorker(mechanism, reader, certId, bytes, requester, pinState, std::move(done));
+                runRawCryptoOnWorker(mechanism, reader, key, bytes, requester, pinState, std::move(done));
             },
         .decrypt =
-            [this](const std::string& reader, const std::string& certId, Mechanism mechanism,
+            [this](const std::string& reader, const KeyIdentityBytes& key, Mechanism mechanism,
                    const MechanismParams& /*params*/, std::span<const std::uint8_t> bytes, const std::string& requester,
                    const Pkcs11Broker::LeasePinState& pinState, std::function<void(Pkcs11Broker::CryptoResult)> done) {
-                runRawCryptoOnWorker(mechanism, reader, certId, bytes, requester, pinState, std::move(done));
+                runRawCryptoOnWorker(mechanism, reader, key, bytes, requester, pinState, std::move(done));
             },
         .derive =
-            [this](const std::string& reader, const std::string& certId, Mechanism mechanism,
+            [this](const std::string& reader, const KeyIdentityBytes& key, Mechanism mechanism,
                    const MechanismParams& /*params*/, std::span<const std::uint8_t> bytes, const std::string& requester,
                    const Pkcs11Broker::LeasePinState& pinState, std::function<void(Pkcs11Broker::CryptoResult)> done) {
-                runRawCryptoOnWorker(mechanism, reader, certId, bytes, requester, pinState, std::move(done));
+                runRawCryptoOnWorker(mechanism, reader, key, bytes, requester, pinState, std::move(done));
             },
         .resolveCardKey = std::move(resolveCardKey),
-        .cachedCertificates = [this](const std::string& reader) -> std::optional<std::vector<CertSnapshot>> {
-            const auto rc = m_resolveReaderCard(reader);
-            return rc ? cardReadCache().getCertificates(rc->cardKey) : std::nullopt;
-        },
         // The broker's runCrypto completion wrapper re-checks this token (a
         // value-captured copy) immediately before its AuthFailed lease revoke —
         // its only raw broker deref — narrowing the window between the worker's

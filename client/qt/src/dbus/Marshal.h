@@ -19,6 +19,7 @@
 #include <QVariant>
 #include <QVariantMap>
 
+#include <optional>
 #include <vector>
 
 namespace LibreSCRS::AgentClient {
@@ -58,7 +59,13 @@ namespace LibreSCRS::AgentClient {
 /// keyUsageBits/extendedKeyUsageOids/chainSubjectCns landing in the TYPED
 /// CertificateInfo members of the same names -- not in `extra`, so a rename
 /// is a compile error rather than a silently empty value).
-[[nodiscard]] QList<CertificateInfo> toCertificateInfos(const CertListWire& certs);
+/// Nothing when an entry is malformed (see KeyRecords.h): the whole result is
+/// refused, as the socket codec refuses the frame.
+[[nodiscard]] std::optional<QList<CertificateInfo>> toCertificateInfos(const CertListWire& certs);
+
+/// Certificates1 key records -> public key records; nothing when a record is
+/// malformed (see KeyRecords.h), which refuses the whole result.
+[[nodiscard]] std::optional<QList<KeyInfo>> toKeyInfos(const KeyRecordsWire& keys);
 
 /// Photo wire map -> move-only public photo items (each fd dup'd into an
 /// owning FdHandle).
@@ -69,7 +76,8 @@ namespace LibreSCRS::AgentClient {
 /// raw/untranslated — see BatchSignRow's own doc comment).
 [[nodiscard]] std::vector<BatchSignRow> toBatchSignRows(const SignBatchRowsWire& rows);
 
-/// Credential records wire list -> public records.
-[[nodiscard]] CredentialList toCredentialList(const CredentialRecordsWire& records);
+/// Credential records wire list -> public records; nothing when a record is
+/// malformed (see KeyRecords.h), which refuses the whole listing.
+[[nodiscard]] std::optional<CredentialList> toCredentialList(const CredentialRecordsWire& records);
 
 } // namespace LibreSCRS::AgentClient

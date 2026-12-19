@@ -147,6 +147,8 @@ public:
     struct ActivateSigningKey
     {
         using Operation = ActivateSigningKeyOperation;
+        // The key the request names; the host checked its length.
+        LibreSCRS::Plugin::KeyId key{};
     };
     /// A background identity read of a freshly published card (see prefetch()).
     /// Not an `Operation` of launch(): nobody asks for it and nobody waits.

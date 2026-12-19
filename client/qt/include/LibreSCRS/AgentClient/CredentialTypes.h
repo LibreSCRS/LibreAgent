@@ -3,6 +3,7 @@
 #pragma once
 #include <LibreSCRS/AgentClient/Export.h>
 
+#include <QByteArray>
 #include <QList>
 #include <QString>
 #include <QVariantMap>
@@ -75,23 +76,28 @@ struct LIBRESCRS_AGENTCLIENT_EXPORT CredentialRecord
     QString label;                                    ///< Agent-authored display label.
     CredentialKind kind = CredentialKind::Unknown;    ///< What this credential secures.
     CredentialState state = CredentialState::Unknown; ///< Current lifecycle state.
-    std::optional<int> retriesLeft;    ///< Remaining verify attempts before blocking, if the card reports it.
-    std::optional<int> retriesMax;     ///< Verify-attempt ceiling, if the card reports it.
-    std::optional<int> usesLeft;       ///< Remaining uses for a use-limited credential (e.g. a PUK), if applicable.
-    std::optional<int> usesMax;        ///< Use ceiling for a use-limited credential, if applicable.
-    std::optional<int> unblocksLeft;   ///< Remaining unblock attempts, if the card reports it.
-    bool canChange = false;            ///< Whether `managePin(Change)` is available for this credential.
-    bool unblockable = false;          ///< Whether a `RecoveryPath` exists for this credential.
-    bool activatable = false;          ///< Whether `managePin(ActivatePin)` applies to this credential.
-    bool keyActivationPending = false; ///< Whether a signing key behind this credential awaits activation.
-    bool keyActivatable = false;       ///< Whether `activateSigningKey()` can be called for this credential now.
+    std::optional<int> retriesLeft;  ///< Remaining verify attempts before blocking, if the card reports it.
+    std::optional<int> retriesMax;   ///< Verify-attempt ceiling, if the card reports it.
+    std::optional<int> usesLeft;     ///< Remaining uses for a use-limited credential (e.g. a PUK), if applicable.
+    std::optional<int> usesMax;      ///< Use ceiling for a use-limited credential, if applicable.
+    std::optional<int> unblocksLeft; ///< Remaining unblock attempts, if the card reports it.
+    bool canChange = false;          ///< Whether `managePin(Change)` is available for this credential.
+    bool unblockable = false;        ///< Whether a `RecoveryPath` exists for this credential.
+    /// Whether `managePin(ActivatePin)` applies to this credential: the agent
+    /// can activate the PIN and at least one key it protects is on offer.
+    bool activatable = false;
     RecoveryPath recovery = RecoveryPath::Unknown; ///< Where the recovery secret/process lives.
+    /// The keys this PIN guards, by identity (`KeyInfo::keyIdentity`, 32
+    /// bytes each): keys of the certificate read's `keysResult()`. A key's own
+    /// activation state is on its `KeyInfo`.
+    QList<QByteArray> protects;
+    /// The `id` of the credential that unblocks this one; present if and only
+    /// if `unblockable`.
+    std::optional<QString> unblockedBy;
     std::optional<QString>
         blockedGuidanceKey; ///< i18n key for holder guidance when blocked, if the agent supplies one.
-    std::optional<QString> blockedGuidanceFallback;       ///< English fallback for `blockedGuidanceKey`.
-    std::optional<QString> keyActivationGuidanceKey;      ///< i18n key for key-activation guidance, if supplied.
-    std::optional<QString> keyActivationGuidanceFallback; ///< English fallback for `keyActivationGuidanceKey`.
-    QVariantMap extra; ///< Forward-compatible pass-through, as on every result struct.
+    std::optional<QString> blockedGuidanceFallback; ///< English fallback for `blockedGuidanceKey`.
+    QVariantMap extra;                              ///< Forward-compatible pass-through, as on every result struct.
 
     /// @brief Parse one wire record-map entry (snake_case keys, e.g.
     ///        "retries_left") into a `CredentialRecord`. Keys not consumed by
@@ -113,7 +119,10 @@ struct LIBRESCRS_AGENTCLIENT_EXPORT PinResult
     CredentialOutcome outcome = CredentialOutcome::Unspecified; ///< What happened.
     std::optional<int> retriesLeft; ///< Remaining verify attempts after this attempt, if the card reports it.
     bool blocked = false;           ///< Whether the credential is now blocked as a result of this attempt.
-    QVariantMap extra;              ///< Forward-compatible pass-through, as on every result struct.
+    /// The credential's state once the attempt is over, when the agent knows
+    /// it; absent otherwise (never `Unknown` as a stand-in for "not said").
+    std::optional<CredentialState> pinStateAfter;
+    QVariantMap extra; ///< Forward-compatible pass-through, as on every result struct.
 
     /// @brief Parse one wire mutation-result map (snake_case keys, e.g.
     ///        "retries_left") into a `PinResult`. Keys not consumed by a

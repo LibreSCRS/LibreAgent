@@ -137,7 +137,7 @@ TEST_F(DBusContract, TheSignalsTheClientDemarshalsCarryItsTypes)
     expectMember(kSignBatchIface, Kind::Signal, "Result", sig<SignBatchRowsWire>());
     expectMember(kIdentityIface, Kind::Signal, "Result", sig<IdentityFieldsWire>());
     expectMember(kIdentityIface, Kind::Signal, "Group", QStringLiteral("s") + sig<IdentityFieldGroupWire>());
-    expectMember(kCertificatesIface, Kind::Signal, "Result", sig<CertListWire>());
+    expectMember(kCertificatesIface, Kind::Signal, "Result", sig<CertListWire>() + sig<KeyRecordsWire>());
     expectMember(kPhotoIface, Kind::Signal, "Result", sig<PhotoMapWire>());
     expectMember(kOperationCredentialsIface, Kind::Signal, "Result", sig<QVariantMap>() + sig<CredentialRecordsWire>());
 }
@@ -147,9 +147,11 @@ TEST_F(DBusContract, TheMembersTheClientCallsAndReadsExist)
     for (const char* method : {"ReadIdentity", "GetPhoto", "ReadCertificates", "ReadTokenInfo", "Sign", "SignBatch"}) {
         expectMember(kCardIface, Kind::Method, method, std::nullopt);
     }
-    for (const char* method : {"ListCredentials", "ManagePin", "ActivateSigningKey"}) {
-        expectMember(kCredentialsIface, Kind::Method, method, std::nullopt);
-    }
+    expectMember(kCredentialsIface, Kind::Method, "ListCredentials", QString());
+    expectMember(kCredentialsIface, Kind::Method, "ManagePin", QStringLiteral("ssa{sv}"));
+    // The key to activate is named by its identity, the same `ay` ManagePin's
+    // activateKey option carries.
+    expectMember(kCredentialsIface, Kind::Method, "ActivateSigningKey", QStringLiteral("ay"));
     for (const char* method : {"SetValue", "Reset", "ImportCscaMasterList"}) {
         expectMember(kConfigIface, Kind::Method, method, std::nullopt);
     }

@@ -331,6 +331,31 @@ TEST(LmCertReaderRouting, ThrowingCandidateIsSkippedThenNextOwnerWins)
     ASSERT_EQ(outcome.certs.size(), 1u) << "a throwing candidate is skipped, the next owner wins";
 }
 
+// The certificate listing tells a key activatable only when a certificate of
+// the same listing offers it -- under the rules of secure messaging too,
+// where a plugin decides for the key: a key that only a certificate with
+// another public key names is not on offer, so not activatable.
+TEST(LmCertReaderRouting, UnderSecureMessagingAKeyOnlyAMismatchedCertificateNamesIsNotActivatable)
+{
+    namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
+    for (const auto pairing : {LibreSCRS::Plugin::Pairing::Proven, LibreSCRS::Plugin::Pairing::KeyMismatch}) {
+        Scenarios::CardScenario s = Scenarios::firstReadRaisesLiveChannelAnnounced();
+        Scenarios::Detail::keyWaitsForActivation(s, /*activatable=*/true);
+        ASSERT_FALSE(s.card->certificates.empty());
+        s.card->certificates.front().pairing = pairing;
+        ASSERT_EQ(s.card->certificates.front().key, std::optional{s.key}) << "the certificate names the key";
+
+        const auto view =
+            resolveCardView(*s.session, s.candidates(), CardViewPurpose::KeyUse, LibreSCRS::CancelToken{});
+        ASSERT_TRUE(view->underSecureMessagingRules());
+        const auto outcome = LmCertificateReader{}.read(*view);
+        ASSERT_EQ(outcome.status, CertReadOutcome::Status::Ok);
+        const auto key = std::ranges::find(outcome.keys, s.key.bytes, &KeyRecord::keyIdentity);
+        ASSERT_NE(key, outcome.keys.end()) << "the key is listed either way";
+        EXPECT_EQ(key->activatable, pairing == LibreSCRS::Plugin::Pairing::Proven) << static_cast<int>(pairing);
+    }
+}
+
 // The production card-view source: a listing of certificates from a card of
 // one plugin asks it for its certificates and keys only; an operation with a
 // key and a listing of PINs ask it for every list.

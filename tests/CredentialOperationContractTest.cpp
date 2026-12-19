@@ -175,7 +175,7 @@ CredentialSnapshot makeSnapshot(bool keyActivatable = false)
     r.pin = SigningCard::card().pin;
     r.id = pinIdOfTheCard();
     if (keyActivatable) {
-        r.activationKey = SigningCard::card().key;
+        r.protects = {SigningCard::card().key.bytes};
     }
     r.label = keyActivatable ? "SignPIN" : "UserPIN";
     r.kind = keyActivatable ? "sign" : "user";
@@ -183,16 +183,19 @@ CredentialSnapshot makeSnapshot(bool keyActivatable = false)
     r.minLength = 4;
     r.maxLength = 8;
     r.canChange = !keyActivatable;
-    r.keyActivatable = keyActivatable;
     CredentialSnapshot s;
     s.records.push_back(std::move(r));
+    if (keyActivatable) {
+        s.keys.push_back(CredentialKey{.id = SigningCard::card().key, .activatable = true, .pluginId = {}});
+    }
     s.version = 1;
     return s;
 }
 
 PinManageRequest changeReq()
 {
-    return PinManageRequest{.cardKey = "card-A", .pinId = pinIdOfTheCard(), .verb = "change", .activateKey = false};
+    return PinManageRequest{
+        .cardKey = "card-A", .pinId = pinIdOfTheCard(), .verb = "change", .activateKey = std::nullopt};
 }
 
 // Fields are ASSIGNED, not designated-initialised: PINResult declares
@@ -273,6 +276,7 @@ struct Harness
             .requester = "test",
             .artifact = "credentials",
             .refusalGenerationAtPublish = LibreSCRS::Agent::PublishedRefusalGeneration{0},
+            .key = SigningCard::card().key,
         };
     }
 };

@@ -4,6 +4,7 @@
 #include <LibreSCRS/Agent/backend/Authorizer.h>
 #include <LibreSCRS/Agent/SecureZero.h>
 #include <LibreSCRS/Logging.h>
+#include "util/KeyIdentityPrefix.h"
 
 #include <algorithm>
 #include <utility>
@@ -60,26 +61,32 @@ void Pkcs11Broker::certDer(const std::string& reader, const std::string& certId,
         });
 }
 
-void Pkcs11Broker::publicKey(const std::string& reader, const std::string& certId, const Caller& caller,
+void Pkcs11Broker::publicKey(const std::string& reader, std::span<const std::uint8_t> key, const Caller& caller,
                              Reply<CryptoOutcome, PublicKey> reply)
 {
     // Public data (the key lives in the cert): no consent, no lease, no authz --
-    // same posture as CertDer.
+    // same posture as CertDer. A key identity of another length names no key:
+    // refused before the card is resolved.
+    const auto identity = keyIdentityFrom(key);
+    if (!identity) {
+        reply.fail(CryptoOutcome::InvalidInput);
+        return;
+    }
     const auto cardKey = m_deps.resolveCardKey(reader);
     if (!cardKey) {
         reply.fail(CryptoOutcome::UnknownCard);
         return;
     }
-    m_deps.publicKey(
-        reader, certId,
-        [reply, label = caller.label, idPrefix = certIdPrefix(certId)](std::expected<PublicKey, CryptoOutcome> pk) {
-            if (!pk) {
-                reply.fail(pk.error());
-                return;
-            }
-            log::infof("pkcs11: PublicKey cert={} caller={}", idPrefix, label);
-            reply.ok(*pk);
-        });
+    m_deps.publicKey(reader, *identity,
+                     [reply, label = caller.label,
+                      idPrefix = keyIdentityPrefix(*identity)](std::expected<PublicKey, CryptoOutcome> pk) {
+                         if (!pk) {
+                             reply.fail(pk.error());
+                             return;
+                         }
+                         log::infof("pkcs11: PublicKey key={} caller={}", idPrefix, label);
+                         reply.ok(*pk);
+                     });
 }
 
 void Pkcs11Broker::login(const std::string& reader, const Caller& caller, Reply<LoginOutcome, std::uint32_t> reply)
@@ -193,37 +200,20 @@ bool Pkcs11Broker::loginActive(const std::string& reader, const Caller& caller)
     return m_deps.lease->isActive(Pkcs11::LeaseKey{.caller = caller.busName, .card = *cardKey}, nowOr());
 }
 
-std::expected<std::vector<std::string>, Pkcs11Broker::CryptoOutcome>
-Pkcs11Broker::pssCertificates(const std::string& reader, const Caller& caller)
-{
-    // Public data, like CertDer: no consent, no lease, no authz -- and the
-    // same first step, so a bogus reader path is a clean UnknownCard.
-    const auto cardKey = m_deps.resolveCardKey(reader);
-    if (!cardKey) {
-        return std::unexpected(CryptoOutcome::UnknownCard);
-    }
-    // No entry means no read of this card has completed (or its entry was
-    // dropped): the agent does not know, which is not "no such key". The card
-    // is never read here to find out.
-    const auto certs = m_deps.cachedCertificates(reader);
-    if (!certs) {
-        return std::unexpected(CryptoOutcome::CardError);
-    }
-    std::vector<std::string> ids;
-    for (const auto& cert : *certs) {
-        if (cert.canSignPss) {
-            ids.push_back(cert.certId);
-        }
-    }
-    log::infof("pkcs11: PssCertificates card={} caller={} count={}", cardKey->value(), caller.label, ids.size());
-    return ids;
-}
-
 void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism> allowedMechanisms,
                              const CryptoSeam& seam, Mechanism mechanism, const MechanismParams& params,
-                             const std::string& reader, const std::string& certId, std::span<const std::uint8_t> bytes,
-                             const Caller& caller, Reply<CryptoOutcome, std::vector<std::uint8_t>> reply)
+                             const std::string& reader, std::span<const std::uint8_t> keyBytes,
+                             std::span<const std::uint8_t> bytes, const Caller& caller,
+                             Reply<CryptoOutcome, std::vector<std::uint8_t>> reply)
 {
+    // A key identity is 32 bytes: anything else names no key and is refused
+    // as an invalid request before the mechanism, the card or the lease is
+    // looked at, and before any seam runs.
+    const auto identity = keyIdentityFrom(keyBytes);
+    if (!identity) {
+        reply.fail(CryptoOutcome::InvalidInput);
+        return;
+    }
     // Mechanism gate (fail-closed): this path wires a fixed SET of primitives.
     // Any arm outside it is NOT wired end-to-end and would otherwise be run as
     // the seam's default primitive, so reject it as NotSupported BEFORE resolving
@@ -294,17 +284,17 @@ void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism
     // runs on the worker thread when the card op completes; it owns everything it
     // touches (by-value caller / key / cardKey + the Reply) except the broker
     // `this` its AuthFailed arm derefs — guarded by the token re-check below.
-    seam(reader, certId, mechanism, params, bytes, caller.label, pinState,
+    seam(reader, *identity, mechanism, params, bytes, caller.label, pinState,
          [this, shutdown = m_deps.shutdown, reply, key, opName, label = caller.label, card = *cardKey,
-          idPrefix = certIdPrefix(certId)](CryptoResult result) {
+          idPrefix = keyIdentityPrefix(*identity)](CryptoResult result) {
              // A plaintext or a derived secret: this copy is wiped on every way
              // out, once the reply has taken its own.
              const LibreSCRS::Agent::SecureZeroOnExit wipe{result.bytes};
              if (result.outcome == CryptoOutcome::Ok) {
-                 // Audit EVERY op (caller identity + op + certId prefix), never the
+                 // Audit EVERY op (caller identity + op + key identity prefix), never the
                  // bytes. Decrypt is a local oracle, so the same line
                  // covers both — the app id (label) is the per-call attribution.
-                 log::infof("pkcs11: {} OK card={} caller={} cert={}", opName, card.value(), label, idPrefix);
+                 log::infof("pkcs11: {} OK card={} caller={} key={}", opName, card.value(), label, idPrefix);
                  reply.ok(result.bytes);
                  return;
              }
@@ -338,7 +328,7 @@ void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism
          });
 }
 
-void Pkcs11Broker::signRaw(const std::string& reader, const std::string& certId, Mechanism mechanism,
+void Pkcs11Broker::signRaw(const std::string& reader, std::span<const std::uint8_t> key, Mechanism mechanism,
                            const MechanismParams& params, std::span<const std::uint8_t> input, const Caller& caller,
                            Reply<CryptoOutcome, std::vector<std::uint8_t>> reply)
 {
@@ -346,10 +336,10 @@ void Pkcs11Broker::signRaw(const std::string& reader, const std::string& certId,
     runCrypto("SignRaw",
               {Mechanism::RsaPkcs1Sign, Mechanism::Sha256RsaPkcs1Sign, Mechanism::EcdsaSign,
                Mechanism::RsaPssSha256Sign, Mechanism::RsaPssSha384Sign, Mechanism::RsaPssSha512Sign},
-              m_deps.signRaw, mechanism, params, reader, certId, input, caller, std::move(reply));
+              m_deps.signRaw, mechanism, params, reader, key, input, caller, std::move(reply));
 }
 
-void Pkcs11Broker::decrypt(const std::string& reader, const std::string& certId, Mechanism mechanism,
+void Pkcs11Broker::decrypt(const std::string& reader, std::span<const std::uint8_t> key, Mechanism mechanism,
                            const MechanismParams& params, std::span<const std::uint8_t> ciphertext,
                            const Caller& caller, Reply<CryptoOutcome, std::vector<std::uint8_t>> reply)
 {
@@ -359,13 +349,20 @@ void Pkcs11Broker::decrypt(const std::string& reader, const std::string& certId,
     // confirmation primitive (only RequestSecret), so the knob was a verified
     // no-op — a misleading security toggle. It can return as a real control once
     // the prompter grows a confirm-only method (a 3-component addition).
-    runCrypto("Decrypt", {Mechanism::RsaPkcs1Decrypt}, m_deps.decrypt, mechanism, params, reader, certId, ciphertext,
+    runCrypto("Decrypt", {Mechanism::RsaPkcs1Decrypt}, m_deps.decrypt, mechanism, params, reader, key, ciphertext,
               caller, std::move(reply));
 }
 
-void Pkcs11Broker::derive(const std::string& reader, const std::string& certId, const MechanismParams& params,
+void Pkcs11Broker::derive(const std::string& reader, std::span<const std::uint8_t> key, const MechanismParams& params,
                           const Caller& caller, Reply<CryptoOutcome, std::vector<std::uint8_t>> reply)
 {
+    // runCrypto refuses this too; checked here as well so a wrong key length
+    // is answered InvalidInput before the parameter checks below can answer
+    // NotSupported -- InvalidInput comes first, as for every raw operation.
+    if (!keyIdentityFrom(key)) {
+        reply.fail(CryptoOutcome::InvalidInput);
+        return;
+    }
     // Only the raw secret is wired. A key-derivation function arrives as a
     // request of its own, so a KDF named here is refused rather than ignored.
     const auto* ecdh = std::get_if<MechParamsEcdh>(&params);
@@ -373,7 +370,7 @@ void Pkcs11Broker::derive(const std::string& reader, const std::string& certId, 
         reply.fail(CryptoOutcome::NotSupported);
         return;
     }
-    runCrypto("Derive", {Mechanism::EcdhDerive}, m_deps.derive, Mechanism::EcdhDerive, params, reader, certId,
+    runCrypto("Derive", {Mechanism::EcdhDerive}, m_deps.derive, Mechanism::EcdhDerive, params, reader, key,
               ecdh->peerPublicPoint, caller, std::move(reply));
 }
 

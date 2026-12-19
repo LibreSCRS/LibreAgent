@@ -373,7 +373,7 @@ private:
 ///          methods throw UnsupportedOnThisCard (no Operation);
 ///        - request vocabulary: `ManagePin`'s verb must be one of
 ///          change | unblock | activate_pin, and its options map is the CLOSED
-///          key set {activateKey: bool}, legal only with activate_pin — any
+///          key set {activateKey: ay}, legal only with activate_pin — any
 ///          other verb, key, type or combination is refused InvalidRequest, so
 ///          a client wire-vocabulary regression fails the suite. A vocabulary
 ///          refusal never reaches the card and does not drop the listing;
@@ -395,7 +395,7 @@ public:
 
 public Q_SLOTS:
     QDBusObjectPath ManagePin(const QString& pinId, const QString& verb, const QVariantMap& options);
-    QDBusObjectPath ActivateSigningKey();
+    QDBusObjectPath ActivateSigningKey(const QByteArray& keyIdentity);
     QDBusObjectPath ListCredentials();
 
 private:
@@ -459,6 +459,10 @@ struct FakeCert
     /// the SAME cell here as well is pointless rather than harmful -- the
     /// derived value wins. Twin of FakeSocketCert::extraFields.
     Fakes::FakeCertFieldGroups extraFields = {};
+    /// `s pairing`, as its wire token. Twin of FakeSocketCert::pairing.
+    QString pairing = QStringLiteral("noKey");
+    /// `ay keyIdentity`: the key the certificate offers; empty names none.
+    QByteArray keyIdentity = {};
 };
 using FakeCertList = QList<FakeCert>;
 
@@ -498,7 +502,21 @@ public:
     {
         m_groupsOnStateRead = on;
     }
+    /// @brief The `aa{sv}` key records a Certificates op's Result and
+    ///        GetResult carry beside the certificate array.
+    void setKeyRecords(LibreSCRS::AgentClient::KeyRecordsWire keys)
+    {
+        m_keyRecords = std::move(keys);
+    }
     void start();
+    /// @brief Keep the operation open -- no Result, no Finished -- from
+    ///        start() until release(). Set before start().
+    void hold()
+    {
+        m_held = true;
+    }
+    /// @brief Finish an operation hold() kept open, as its timer would have.
+    void release();
 
     /// @brief Send the frozen NoResult D-Bus error for the active GetResult call
     ///        (mirrors the real Sign1 contract; sets setDelayedReply so the
@@ -537,8 +555,9 @@ private:
     ///        m_photoEmptyMap is set, emits a genuinely EMPTY map (no entries) to
     ///        exercise the consumer's empty-map guard rather than the empty-fd one.
     void emitPhotoResult();
-    /// @brief Hand-marshal the cert script into the raw a(sba{sa{s(ssv)}}uasasubaysub)
-    ///        struct and send it as a Certificates1.Result signal, bypassing the
+    /// @brief Hand-marshal the cert script into the raw
+    ///        (a(sba{sa{s(ssv)}}uasasubaysubsay), aa{sv}) payload and send it as
+    ///        a Certificates1.Result signal, bypassing the
     ///        client's operator<< so the client's operator>> is tested against a
     ///        payload it did NOT itself produce.
     void emitRawCertResult();
@@ -570,6 +589,7 @@ private:
     uint m_finalErrorCode;
     bool m_suppressResult; ///< finish Ok WITHOUT emitting the typed Result AND with nothing to recover (total loss)
     bool m_completed = false;
+    bool m_held = false;     ///< hold(): open until release(), whatever m_delayMs says
     uint m_initialPhase = 4; ///< the Phase property while running (4 = Reading)
     bool m_groupsOnStateRead = false;
     bool m_groupsSentOnStateRead = false;
@@ -581,12 +601,13 @@ private:
     bool m_resultRetained = false;        ///< an Ok result was retained -> GetResult serves it (else NoResult)
     int m_keptArtifactFd = -1;            // for Sign GetResult recovery (owned)
     FakeCertList m_certScript;            // for Certificates1.Result
-    bool m_rawCertResult = false;         // emit cert Result via a hand-marshalled raw signal
-    QByteArray m_photoBytes;              // bytes the Photo1.Result sealed memfd carries
-    bool m_photoEmptyMap = false;         // emit an EMPTY a{sh} (no entries) instead of one "personal:photo" entry
-    bool m_announceConsentPhase = false;  // emit Phase=AwaitingConsent after a short delay, before finishing
-    int m_keptPhotoFd = -1;               // sealed photo memfd, kept alive past the signal send (owned)
-    QVariantMap m_credResult;             // a{sv} mutation result the Operation.Credentials1.Result carries
+    LibreSCRS::AgentClient::KeyRecordsWire m_keyRecords; // beside it
+    bool m_rawCertResult = false;                        // emit cert Result via a hand-marshalled raw signal
+    QByteArray m_photoBytes;                             // bytes the Photo1.Result sealed memfd carries
+    bool m_photoEmptyMap = false;        // emit an EMPTY a{sh} (no entries) instead of one "personal:photo" entry
+    bool m_announceConsentPhase = false; // emit Phase=AwaitingConsent after a short delay, before finishing
+    int m_keptPhotoFd = -1;              // sealed photo memfd, kept alive past the signal send (owned)
+    QVariantMap m_credResult;            // a{sv} mutation result the Operation.Credentials1.Result carries
     LibreSCRS::AgentClient::CredentialRecordsWire m_credRecords; // aa{sv} records (empty for a mutation)
     QByteArray m_signArtifactBytes; // Sign1 Result/GetResult artifact bytes (default: "FAKE-SIGNED-ARTIFACT")
     QVariantMap m_signMeta;         // Sign1 Result/GetResult meta map (empty -> effectiveSignMeta()'s default)
@@ -644,7 +665,14 @@ public:
         /// Queued): a phase the agent was already in when the client subscribed.
         uint initialPhase = 4;
         int operationDelayMs = 5; ///< delay before an op fires its result/finished
-        uint finalStatus = 0;     ///< 0 Ok / 1 Cancelled / 2 Error
+        /// Every operation stays open -- no Result, no Finished -- until the
+        /// test calls releaseOperations(), whatever operationDelayMs says. A
+        /// test that tells an operation that started from one refused at
+        /// entry, or that issues a request while another is still running,
+        /// then runs in the order it states and not in the order a timer and
+        /// the machine's load decide.
+        bool holdOperations = false;
+        uint finalStatus = 0; ///< 0 Ok / 1 Cancelled / 2 Error
         /// Terminal status for the ListCredentials operation ALONE, scripted apart
         /// from `finalStatus` above — which usually scripts the MUTATION a test is
         /// after (a wrong PIN finishes Error). The agent caches a snapshot only for
@@ -658,6 +686,9 @@ public:
         bool lostSignalRecoverable = false; ///< finish Ok, SUPPRESS the Result signal, but RETAIN the payload so
                                             ///< GetResult recovers it — the DETERMINISTIC lost-signal race (all kinds)
         FakeCertList certScript;            ///< certs ReadCertificates emits on its Certificates1.Result
+        /// aa{sv} key records the same Result carries beside the certificates
+        /// (snake_case keys, as the agent's Certificates1.xml lists them).
+        LibreSCRS::AgentClient::KeyRecordsWire keyRecords;
         bool failMethodEntry =
             false; ///< ReadIdentity/GetPhoto/ReadCertificates/Sign send a D-Bus error at entry (no Operation minted)
         /// Card1.ReadCertificates accepts the call and then NEVER replies —
@@ -931,6 +962,13 @@ public:
     [[nodiscard]] QString lastManagePinId() const;
     [[nodiscard]] QString lastManagePinVerb() const;
     [[nodiscard]] QVariantMap lastManagePinOptions() const;
+    /// The key identity the last ActivateSigningKey call named, as it crossed
+    /// the wire; empty before one.
+    [[nodiscard]] QByteArray lastActivateSigningKey() const;
+    void captureActivateSigningKey(const QByteArray& keyIdentity);
+    /// @brief Finish every operation Config::holdOperations kept open, in the
+    ///        order they were minted.
+    void releaseOperations();
 
     /// @brief Insert/remove the card live (emits InterfacesAdded/Removed plus
     ///        a Reader1 HasCard PropertiesChanged, mirroring the real agent).
@@ -1104,6 +1142,7 @@ private:
     QString m_lastManagePinId;
     QString m_lastManagePinVerb;
     QVariantMap m_lastManagePinOptions;
+    QByteArray m_lastActivateSigningKey;
 };
 
 /// @brief Every `QDBusAbstractAdaptor` this fake defines, across both files.

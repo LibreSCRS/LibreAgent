@@ -246,7 +246,7 @@ private:
 };
 
 // --- Certificates1 adaptor -------------------------------------------------
-// Emits the real wire struct a(sba{sa{s(ssv)}}uasasubaysub); the marshaller below
+// Emits the real wire shape (a(sba{sa{s(ssv)}}uasasubaysubsay), aa{sv}); the marshaller below
 // builds it from the scripted FakeCertList so the client's CertInfoWire
 // demarshaller (the production code under test) parses it exactly as it would
 // a real agent's payload — subject/cn drives the chooser label.
@@ -258,20 +258,25 @@ public:
     explicit FakeCertificatesAdaptor(FakeOperation* op) : QDBusAbstractAdaptor(op), m_op(op) {}
 
 public Q_SLOTS:
-    // GetResult()->a(sba{sa{s(ssv)}}uasasubaysub): re-serve the retained certificate
-    // list (the late-subscriber recovery pull). NoResult is a D-Bus error,
-    // mirroring the frozen contract + FakeSignAdaptor.
-    LibreSCRS::AgentClient::CertListWire GetResult()
+    // GetResult()->(certificates, keys): re-serve the retained certificate
+    // list and key records (the late-subscriber recovery pull). The key
+    // records are the trailing reference out-arg, as Credentials1's records
+    // are. NoResult is a D-Bus error, mirroring the frozen contract +
+    // FakeSignAdaptor.
+    LibreSCRS::AgentClient::CertListWire GetResult(LibreSCRS::AgentClient::KeyRecordsWire& keys)
     {
         if (!m_op->m_resultRetained) {
             m_op->replyNoResult();
+            keys = {};
             return {};
         }
+        keys = m_op->m_keyRecords;
         return m_op->buildCertificateList();
     }
 
 Q_SIGNALS:
-    void Result(const LibreSCRS::AgentClient::CertListWire& certificates);
+    void Result(const LibreSCRS::AgentClient::CertListWire& certificates,
+                const LibreSCRS::AgentClient::KeyRecordsWire& keys);
 
 private:
     FakeOperation* m_op;
@@ -399,11 +404,23 @@ void FakeOperation::start()
     if (m_announceConsentPhase) {
         QTimer::singleShot(50, this, [this]() { emitPhase(2u /* OperationPhase::AwaitingConsent */); });
     }
+    if (m_held) {
+        return;
+    }
     if (m_delayMs <= 0) {
         fire();
     } else {
         QTimer::singleShot(m_delayMs, this, [this]() { fire(); });
     }
+}
+
+void FakeOperation::release()
+{
+    if (!m_held) {
+        return;
+    }
+    m_held = false;
+    fire();
 }
 
 void FakeOperation::emitPhase(uint phase)
@@ -485,7 +502,7 @@ void FakeOperation::fire()
                         emitRawCertResult();
                     } else {
                         Q_EMIT static_cast<FakeCertificatesAdaptor*>(m_resultAdaptor.get())
-                            ->Result(buildCertificateList());
+                            ->Result(buildCertificateList(), m_keyRecords);
                     }
                 }
             } else if (m_kind == Kind::Photo) {
@@ -532,7 +549,7 @@ void FakeOperation::fire()
 
 void FakeOperation::emitRawCertResult()
 {
-    // Hand-build a(sba{sa{s(ssv)}}uasasubaysub) with raw beginStructure/beginMap calls
+    // Hand-build a(sba{sa{s(ssv)}}uasasubaysubsay) with raw beginStructure/beginMap calls
     // — deliberately NOT the client's operator<<, so operator>> is exercised
     // against a foreign-marshalled payload. Sent over the real bus so Qt's
     // marshaller produces a genuine demarshalable message (a standalone
@@ -578,7 +595,7 @@ void FakeOperation::emitRawCertResult()
     QDBusArgument arg;
     arg.beginArray(qMetaTypeId<LibreSCRS::AgentClient::CertInfoWire>());
     for (const FakeCert& fc : m_certScript) {
-        arg.beginStructure(); // ( s b a{sa{s(ssv)}} u as as u b )
+        arg.beginStructure(); // ( s b a{sa{s(ssv)}} u as as u b ay s u b s ay )
         arg << fc.certId;
         arg << fc.signingCapable;
 
@@ -630,14 +647,15 @@ void FakeOperation::emitRawCertResult()
         arg << fc.trustStatus;
         arg << false; // alwaysAuthenticate
         arg << QByteArrayLiteral("\x01") << QStringLiteral("RSA") << uint{2048}
-            << false; // keyId keyType keyBits canDerive
+            << false;                        // keyId keyType keyBits canDerive
+        arg << fc.pairing << fc.keyIdentity; // pairing keyIdentity
         arg.endStructure();
     }
     arg.endArray();
 
     QDBusMessage sig = QDBusMessage::createSignal(m_path, QStringLiteral("org.librescrs.Agent.Operation.Certificates1"),
                                                   QStringLiteral("Result"));
-    sig << QVariant::fromValue(arg);
+    sig << QVariant::fromValue(arg) << QVariant::fromValue(m_keyRecords);
     m_connection.send(sig);
 }
 
@@ -727,6 +745,8 @@ LibreSCRS::AgentClient::CertListWire FakeOperation::buildCertificateList() const
         ci.keyId = QByteArrayLiteral("\x01"); // never empty on the wire
         ci.keyType = QStringLiteral("RSA");
         ci.keyBits = 2048;
+        ci.pairing = fc.pairing;
+        ci.keyIdentity = fc.keyIdentity;
         ci.securityStatus = fc.securityStatus;
         // The scripted groups go in FIRST; operator<< then overlays the four
         // cells it derives from the typed members above, so a script that
@@ -1409,8 +1429,10 @@ QDBusObjectPath CredentialsAdaptor::ManagePin(const QString& pinId, const QStrin
     // resolution — the request shape is judged first, and a refusal never
     // reaches the card, so the listing cache survives):
     //   - verb is the CLOSED set change | unblock | activate_pin;
-    //   - options is the CLOSED key set {activateKey: bool}, legal only with
-    //     activate_pin (there is no open options container on this wire).
+    //   - options is the CLOSED key set {activateKey: ay}, legal only with
+    //     activate_pin (there is no open options container on this wire); a
+    //     `b` here is the shape a client older than key identities sent, and
+    //     the agent refuses it like any other mistyped value.
     // A client that misspells a verb, invents an option, or mistypes a value
     // fails the suite here instead of passing against a permissive double.
     static const QStringList kVerbs = {QStringLiteral("change"), QStringLiteral("unblock"),
@@ -1420,7 +1442,7 @@ QDBusObjectPath CredentialsAdaptor::ManagePin(const QString& pinId, const QStrin
     }
     for (auto it = options.constBegin(); it != options.constEnd(); ++it) {
         const bool knownKey = it.key() == QLatin1StringView("activateKey");
-        const bool wellTyped = it.value().typeId() == QMetaType::Bool;
+        const bool wellTyped = it.value().typeId() == QMetaType::QByteArray;
         const bool legalHere = verb == QLatin1StringView("activate_pin");
         if (!knownKey || !wellTyped || !legalHere) {
             return sendEntryError(QStringLiteral("org.librescrs.Agent.Error.InvalidRequest"));
@@ -1440,17 +1462,24 @@ QDBusObjectPath CredentialsAdaptor::ManagePin(const QString& pinId, const QStrin
     // A mutation Result carries only the a{sv} outcome — never records.
     return m_agent->mintOperation(FakeOperation::Kind::Credentials, /*withCredRecords=*/false);
 }
-QDBusObjectPath CredentialsAdaptor::ActivateSigningKey()
+QDBusObjectPath CredentialsAdaptor::ActivateSigningKey(const QByteArray& keyIdentity)
 {
+    m_agent->captureActivateSigningKey(keyIdentity);
     if (lacksPinManagement()) {
         return sendEntryError(QStringLiteral("org.librescrs.Agent.Error.UnsupportedOnThisCard"));
+    }
+    if (keyIdentity.size() != 32) {
+        // The agent's entry check: an identity is 32 bytes, refused before
+        // any operation exists. Twin of FakeSocketAgent's.
+        return sendEntryError(QStringLiteral("org.librescrs.Agent.Error.InvalidRequest"));
     }
     if (m_agent->config().credEntryError) {
         return sendEntryError(m_agent->config().credEntryErrorName);
     }
-    // Id-less: per the XML it can never draw UnknownCredential (a call with no
-    // activatable key is a VALID call answered via outcome=unsupported), so no
-    // listing gate — but it IS a mutation, so it drops the listing cache.
+    // Keyed by identity, not by a listed id: per the XML it can never draw
+    // UnknownCredential (a key the listing does not offer is a VALID call
+    // answered via outcome=unsupported), so no listing gate — but it IS a
+    // mutation, so it drops the listing cache.
     m_agent->invalidateListing();
     // A mutation Result carries only the a{sv} outcome — never records.
     return m_agent->mintOperation(FakeOperation::Kind::Credentials, /*withCredRecords=*/false);
@@ -1809,6 +1838,20 @@ QVariantMap FakeAgent::lastManagePinOptions() const
 {
     return m_lastManagePinOptions;
 }
+void FakeAgent::captureActivateSigningKey(const QByteArray& keyIdentity)
+{
+    m_lastActivateSigningKey = keyIdentity;
+}
+QByteArray FakeAgent::lastActivateSigningKey() const
+{
+    return m_lastActivateSigningKey;
+}
+void FakeAgent::releaseOperations()
+{
+    for (FakeOperation* op : std::as_const(m_operations)) {
+        op->release();
+    }
+}
 
 QDBusObjectPath FakeAgent::mintOperation(FakeOperation::Kind kind, bool withCredRecords, QStringList batchDisplayNames)
 {
@@ -1838,6 +1881,10 @@ QDBusObjectPath FakeAgent::mintOperation(FakeOperation::Kind kind, bool withCred
                                  /*marksListingCurrent=*/isCredentialListing);
     op->setInitialPhase(m_config.initialPhase);
     op->setGroupsOnStateRead(m_config.groupsOnStateRead);
+    op->setKeyRecords(m_config.keyRecords);
+    if (m_config.holdOperations) {
+        op->hold();
+    }
     m_operations.append(op);
     // When raceResultBeforeReturn is set, delay is 0 so start() fires Result +
     // Finished synchronously here, BEFORE we return the path — the client

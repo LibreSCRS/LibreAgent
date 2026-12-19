@@ -7,12 +7,17 @@
   the raw key primitives (RSA sign/decrypt, ECDSA, ECDH) the PKCS#11 module
   (librescrs-pkcs11-agent.so) consumes.
 
-  All methods take a 'reader' object path (an exported Reader1) + 'certId' (a
-  Certificates1 certId, == sha256hex of the cert DER) to address the exact card +
-  key. The caller is resolved via pidfd peer creds (CallerIdentity); SignRaw,
-  Decrypt and Derive are polkit-gated (org.librescrs.agent.pkcs11.login) and
-  lease-scoped. PIN/CAN are NEVER passed here — they are collected by the agent
-  prompter (CKF_PROTECTED_AUTHENTICATION_PATH on the module side).
+  Every method takes a 'reader' object path (an exported Reader1) to address
+  the card. The key methods (PublicKey, EcPublicKey, SignRaw, Decrypt, Derive)
+  address the key by 'keyIdentity' (ay, 32 bytes: the SHA-256 of the key's
+  canonical SubjectPublicKeyInfo, as Operation.Certificates1 carries it);
+  CertDer addresses the certificate by 'certId' (a Certificates1 certId, ==
+  sha256hex of the cert DER). A keyIdentity of any other length is
+  Error.InvalidRequest, before the card is read. The caller is resolved via
+  pidfd peer creds (CallerIdentity); SignRaw, Decrypt and Derive are
+  polkit-gated (org.librescrs.agent.pkcs11.login) and lease-scoped. PIN/CAN are
+  NEVER passed here — they are collected by the agent prompter
+  (CKF_PROTECTED_AUTHENTICATION_PATH on the module side).
 
   ASYNC HANDOFF: every card-touching method (CertDer, PublicKey, EcPublicKey,
   Login, SignRaw, Decrypt, Derive) is annotated
@@ -27,11 +32,11 @@
   and touch no card.
 
   CertDer:     return the cert DER for certId (public data; no consent, no lease).
-  PublicKey:   return the RSA public key (modulus + public exponent) for certId,
-               extracted from the cert's SubjectPublicKeyInfo (public data; the
+  PublicKey:   return the RSA public key (modulus + public exponent) of the
+               key (public data; the
                crypto-free module serves CKA_MODULUS / CKA_PUBLIC_EXPONENT from
                these, which ssh-pkcs11 needs to build the public key).
-  EcPublicKey: return the EC point (curve name, x, y) of certId's key on a NIST
+  EcPublicKey: return the EC point (curve name, x, y) of the key on a NIST
                curve (public data; the module serves CKA_EC_PARAMS /
                CKA_EC_POINT from these).
   SignRaw:     sign with the key, by the mechanism the caller names (RSA PKCS#1
@@ -62,34 +67,33 @@
       <arg name="der"    type="ay" direction="out"/>
     </method>
 
-    <!-- RSA public key (modulus + public exponent) for certId, extracted from
-         the cert's SubjectPublicKeyInfo. Public data: no consent, no lease. The
-         crypto-free PKCS#11 module serves CKA_MODULUS / CKA_PUBLIC_EXPONENT from
-         these (ssh-pkcs11 builds the pubkey from them). Both are unpadded
-         big-endian (PKCS#11 CKA_* convention: no leading zero byte). Error.
-         KeyNotFound if certId is unknown; Error.NotSupported if the key is not
-         RSA. -->
+    <!-- RSA public key (modulus + public exponent) of the key keyIdentity.
+         Public data: no consent, no lease. The crypto-free PKCS#11 module
+         serves CKA_MODULUS / CKA_PUBLIC_EXPONENT from these (ssh-pkcs11 builds
+         the pubkey from them). Both are unpadded big-endian (PKCS#11 CKA_*
+         convention: no leading zero byte). Error.KeyNotFound if no key of the
+         card has that identity; Error.NotSupported if the key is not RSA. -->
     <method name="PublicKey">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
-      <arg name="reader"   type="o"  direction="in"/>
-      <arg name="certId"   type="s"  direction="in"/>
-      <arg name="modulus"  type="ay" direction="out"/>
-      <arg name="exponent" type="ay" direction="out"/>
+      <arg name="reader"      type="o"  direction="in"/>
+      <arg name="keyIdentity" type="ay" direction="in"/>
+      <arg name="modulus"     type="ay" direction="out"/>
+      <arg name="exponent"    type="ay" direction="out"/>
     </method>
 
-    <!-- EcPublicKey: the EC point of the certificate's key on a NIST curve.
+    <!-- EcPublicKey: the EC point of the key keyIdentity on a NIST curve.
          crv is "P-256", "P-384" or "P-521"; x and y are each ceil(bits/8)
          bytes, left-padded. Public data: no consent, no lease.
-         Error.KeyNotFound for no such certificate, Error.NotSupported for a key
-         that is not EC on a NIST curve. A client knows which method to call
-         from Certificates1's keyType. -->
+         Error.KeyNotFound for no such key, Error.NotSupported for a key that
+         is not EC on a NIST curve. A client knows which method to call from
+         the key record's key_type (Operation.Certificates1). -->
     <method name="EcPublicKey">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
-      <arg name="reader" type="o"  direction="in"/>
-      <arg name="certId" type="s"  direction="in"/>
-      <arg name="crv"    type="s"  direction="out"/>
-      <arg name="x"      type="ay" direction="out"/>
-      <arg name="y"      type="ay" direction="out"/>
+      <arg name="reader"      type="o"  direction="in"/>
+      <arg name="keyIdentity" type="ay" direction="in"/>
+      <arg name="crv"         type="s"  direction="out"/>
+      <arg name="x"           type="ay" direction="out"/>
+      <arg name="y"           type="ay" direction="out"/>
     </method>
 
     <!-- Establish/refresh the login lease for (caller, card). Optimistic and
@@ -97,11 +101,11 @@
          (PIN, and CAN if PACE) is raised on the first SignRaw/Decrypt/Derive
          of a cold lease, not here. Returns the lease's idle-timeout seconds so the
          module can mirror it. The lease is (caller, card)-scoped, not per-cert
-         (C_Login is per-token), so no certId is taken. -->
+         (C_Login is per-token), so no key is named. -->
     <method name="Login">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
-      <arg name="reader"           type="o" direction="in"/>
-      <arg name="idleTimeoutSecs"  type="u" direction="out"/>
+      <arg name="reader"          type="o" direction="in"/>
+      <arg name="idleTimeoutSecs" type="u" direction="out"/>
     </method>
 
     <!-- Drop the lease for (caller, card). Idempotent. -->
@@ -118,23 +122,6 @@
       <arg name="active" type="b" direction="out"/>
     </method>
 
-    <!-- The certIds of the card in 'reader' whose key the agent signs
-         "rsa-pss-sha256", "rsa-pss-sha384" and "rsa-pss-sha512" with (SignRaw):
-         a subset of what Operation.Certificates1 lists for that card, whose
-         structure is unchanged. Answered at once from the agent's record of
-         the last completed read of the card; the card is never read for it.
-         Public data: no lease, no authorization, no PIN prompt.
-         An empty list is a verdict: the card was read and has no such key.
-         Error.UnknownCard: the reader has no card. Error.CommunicationError:
-         no read of this card has completed yet (or its record was dropped by
-         a PIN change or a key activation) - not a verdict; read the
-         certificates and ask again. An agent older than this method answers
-         org.freedesktop.DBus.Error.UnknownMethod: it signs RSA-PSS with no key. -->
-    <method name="PssCertificates">
-      <arg name="reader"  type="o"  direction="in"/>
-      <arg name="certIds" type="as" direction="out"/>
-    </method>
-
     <!-- Raw sign with the key, by the mechanism the caller names. mech:
          "rsa-pkcs" (a complete PKCS#1 v1.5 block the caller built, CKM_RSA_PKCS),
          "sha256-rsa-pkcs" (the raw message, hashed on the card,
@@ -146,16 +133,17 @@
          parameters). The agent runs exactly the mechanism named and checks it
          against the key before any PIN prompt. An unknown token, a mechanism of
          the other family for the key, an RSA-PSS mechanism for a key the
-         agent does not sign RSA-PSS with or whose modulus is too short for
+         agent does not sign RSA-PSS with (its key record's can_sign_pss is
+         false, Operation.Certificates1) or whose modulus is too short for
          the hash, an input of the wrong length -> Error.InvalidRequest, before
          any PIN prompt. Requires a live lease; else Error.UserNotLoggedIn. -->
     <method name="SignRaw">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
-      <arg name="reader"    type="o"  direction="in"/>
-      <arg name="certId"    type="s"  direction="in"/>
-      <arg name="mech"      type="s"  direction="in"/>
-      <arg name="input"     type="ay" direction="in"/>
-      <arg name="signature" type="ay" direction="out"/>
+      <arg name="reader"      type="o"  direction="in"/>
+      <arg name="keyIdentity" type="ay" direction="in"/>
+      <arg name="mech"        type="s"  direction="in"/>
+      <arg name="input"       type="ay" direction="in"/>
+      <arg name="signature"   type="ay" direction="out"/>
     </method>
 
     <!-- Raw decrypt of an RSA block, by the mechanism the caller names. mech:
@@ -166,11 +154,11 @@
          Every call audited. -->
     <method name="Decrypt">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
-      <arg name="reader"     type="o"  direction="in"/>
-      <arg name="certId"     type="s"  direction="in"/>
-      <arg name="mech"       type="s"  direction="in"/>
-      <arg name="ciphertext" type="ay" direction="in"/>
-      <arg name="plaintext"  type="ay" direction="out"/>
+      <arg name="reader"      type="o"  direction="in"/>
+      <arg name="keyIdentity" type="ay" direction="in"/>
+      <arg name="mech"        type="s"  direction="in"/>
+      <arg name="ciphertext"  type="ay" direction="in"/>
+      <arg name="plaintext"   type="ay" direction="out"/>
     </method>
 
     <!-- Derive: ECDH with the card's key against the peer's uncompressed point
@@ -182,10 +170,10 @@
          decided before any PIN prompt; otherwise the errors of SignRaw. -->
     <method name="Derive">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
-      <arg name="reader" type="o"  direction="in"/>
-      <arg name="certId" type="s"  direction="in"/>
-      <arg name="point"  type="ay" direction="in"/>
-      <arg name="z"      type="ay" direction="out"/>
+      <arg name="reader"      type="o"  direction="in"/>
+      <arg name="keyIdentity" type="ay" direction="in"/>
+      <arg name="point"       type="ay" direction="in"/>
+      <arg name="z"           type="ay" direction="out"/>
     </method>
   </interface>
 </node>

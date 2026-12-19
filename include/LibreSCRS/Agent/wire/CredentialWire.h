@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include <LibreSCRS/Agent/KeyIdentity.h> // KeyIdentityBytes
 #include <optional>
 #include <string>
+#include <vector>
 
 // Std-only mirror of the credential wire shapes Messages.h serializes:
 // LibreSCRS::Agent::CredentialOutcome, ::CredentialRecord and
@@ -57,21 +59,26 @@ struct CredentialRecord
     std::string state;
     std::optional<int> retriesLeft, retriesMax, usesLeft, usesMax, unblocksLeft;
     bool canChange = false, unblockable = false;
-    bool activatable = false, keyActivationPending = false, keyActivatable = false;
+    bool activatable = false;
     std::string recovery;
+    // The keys this PIN protects, by identity; always written, maybe empty.
+    std::vector<KeyIdentityBytes> protects;
+    // The PIN that unblocks this one; present iff unblockable.
+    std::optional<std::string> unblockedBy;
     std::optional<std::string> blockedGuidanceKey, blockedGuidanceFallback;
-    std::optional<std::string> keyActivationGuidanceKey, keyActivationGuidanceFallback;
     [[nodiscard]] bool operator==(const CredentialRecord&) const = default;
 };
 
 // Mirror of LibreSCRS::Agent::CredentialOpResult. Wire shape (see
 // Messages.cpp's encodeCredResult()):
-// cred-result = { outcome, ? retriesLeft, blocked }.
+// cred-result = { outcome, ? retriesLeft, blocked, ? pinStateAfter }.
 struct CredentialOpResult
 {
     CredentialOutcome outcome = CredentialOutcome::Unspecified;
     std::optional<int> retriesLeft;
     bool blocked = false;
+    // The PIN's cred-state once the operation is over, when the agent knows it.
+    std::optional<std::string> pinStateAfter;
     [[nodiscard]] bool operator==(const CredentialOpResult&) const = default;
 };
 

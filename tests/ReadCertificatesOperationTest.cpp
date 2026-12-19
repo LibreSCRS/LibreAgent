@@ -5,7 +5,6 @@
 // session or running the cert reader (mirrors GetPhotoOperation's cache-hit
 // contract).
 
-#include "AllowAllAuthorizer.h"
 #include "TestCertMint.h"
 #include "util/Sha256Hex.h"
 #include <LibreSCRS/Agent/cache/CardReadCache.h>
@@ -15,8 +14,6 @@
 #include <LibreSCRS/Agent/operations/ReadCertificatesOperation.h>
 
 #include "fakes/FakeCardViewSource.h"
-#include <LibreSCRS/Agent/pkcs11/LeaseManager.h>
-#include <LibreSCRS/Agent/pkcs11/Pkcs11Broker.h>
 
 #include <LibreSCRS/Auth/ErrorKeys.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
@@ -65,8 +62,9 @@ public:
     void emitPropertiesChanged() noexcept override {}
     bool emitResult(const ResultPayload& result) noexcept override
     {
-        if (const auto* certs = std::get_if<std::vector<CertSnapshot>>(&result)) {
-            captured = *certs;
+        if (const auto* listing = std::get_if<CertificateListing>(&result)) {
+            captured = listing->certs;
+            capturedKeys = listing->keys;
         }
         if (onResult) {
             onResult();
@@ -77,6 +75,7 @@ public:
     std::function<void()> onResult; ///< runs as the result is emitted, before Finished
     std::vector<EmittedFinish> finishes;
     std::optional<std::vector<CertSnapshot>> captured;
+    std::optional<std::vector<KeyRecord>> capturedKeys;
 };
 
 std::vector<CertSnapshot> certsFixture()
@@ -422,96 +421,7 @@ EmittedFinish readCertificatesThrough(const std::shared_ptr<CountingCertPlugin>&
     return raw->finishes.empty() ? EmittedFinish{~0u, ~0u} : raw->finishes.front();
 }
 
-// The broker as the agent wires it for this question: the card in the reader,
-// and that card's entry in @p readCache. Nothing else of it is used here.
-Pkcs11Broker brokerOver(CardReadCache& readCache, AllowAllAuthorizer& authorizer)
-{
-    return Pkcs11Broker{Pkcs11Broker::Deps{
-        .lease = std::make_shared<Pkcs11::LeaseManager>(Pkcs11::LeaseConfig{}),
-        .authorizer = authorizer,
-        .certDer = {},
-        .publicKey = {},
-        .login = {},
-        .signRaw = {},
-        .decrypt = {},
-        .derive = {},
-        .resolveCardKey = [](const std::string&) { return std::optional<ObjectId>{ObjectId{7}}; },
-        .cachedCertificates = [&readCache](const std::string&) { return readCache.getCertificates("card-A"); },
-    }};
-}
-
-const Pkcs11Broker::Caller kModule{.busName = CallerToken{":1.42"}, .label = "pkcs11-module"};
-
 } // namespace
-
-// After a read, the question is answered from what the read left in the cache:
-// the plugin is not asked again -- not once, and not when it could no longer
-// answer.
-TEST(ReadCertificatesOperation, TheRsaPssAnswerComesFromTheReadNeverFromTheCard)
-{
-    namespace T = LibreSCRS::Agent::Test;
-    LibreSCRS::Plugin::CertificateData signsPss;
-    signsPss.derBytes = T::selfSignedCert(T::rsaKey().get(), "Pss", "critical,digitalSignature");
-    LibreSCRS::Plugin::KeyData signsPssKey = keyOnTheCardFor(signsPss, 0x9A);
-    signsPssKey.canSignPss = true;
-    LibreSCRS::Plugin::CertificateData ec;
-    ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "Ec", "critical,digitalSignature");
-    LibreSCRS::Plugin::KeyData ecKey = keyOnTheCardFor(ec, 0x47);
-    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{signsPss, ec}, std::vector{signsPssKey, ecKey});
-
-    CardReadCache readCache;
-    AllowAllAuthorizer authorizer;
-    auto broker = brokerOver(readCache, authorizer);
-    const auto before = broker.pssCertificates("reader", kModule);
-    ASSERT_FALSE(before.has_value());
-    EXPECT_EQ(before.error(), Pkcs11Broker::CryptoOutcome::CardError) << "no read has completed yet";
-    EXPECT_EQ(plugin->m_readCalls, 0) << "asking does not read the card";
-
-    ASSERT_EQ(readCertificatesThrough(plugin, readCache).status, static_cast<std::uint32_t>(OperationStatus::Ok));
-    const int readsOfTheOperation = plugin->m_readCalls;
-    ASSERT_GE(readsOfTheOperation, 1);
-    const int keyReadsOfTheOperation = plugin->m_keyReadCalls;
-    ASSERT_GE(keyReadsOfTheOperation, 1) << "the RSA-PSS capability is the key's, read with the certificates";
-
-    const std::vector<std::string> want{LibreSCRS::Agent::sha256Hex(signsPss.derBytes)};
-    for (int i = 0; i < 3; ++i) {
-        const auto ids = broker.pssCertificates("reader", kModule);
-        ASSERT_TRUE(ids.has_value());
-        EXPECT_EQ(*ids, want);
-    }
-    EXPECT_EQ(plugin->m_readCalls, readsOfTheOperation) << "the answer must not cost a read of the card";
-    EXPECT_EQ(plugin->m_keyReadCalls, keyReadsOfTheOperation) << "nor a read of its keys";
-
-    plugin->m_throwFromRead = readsOfTheOperation + 1; // the card would fail any further read
-    const auto ids = broker.pssCertificates("reader", kModule);
-    ASSERT_TRUE(ids.has_value());
-    EXPECT_EQ(*ids, want);
-    EXPECT_EQ(plugin->m_readCalls, readsOfTheOperation);
-}
-
-// A read the plugin fails ends as a read of a card with no certificate, and
-// the question is answered the same way: an empty answer.
-TEST(ReadCertificatesOperation, ARsaPssAnswerAfterAReadThePluginFailsIsEmpty)
-{
-    namespace T = LibreSCRS::Agent::Test;
-    LibreSCRS::Plugin::CertificateData signsPss;
-    signsPss.derBytes = T::selfSignedCert(T::rsaKey().get(), "Pss", "critical,digitalSignature");
-    LibreSCRS::Plugin::KeyData signsPssKey = keyOnTheCardFor(signsPss, 0x9A);
-    signsPssKey.canSignPss = true;
-    auto plugin = std::make_shared<CountingCertPlugin>(std::vector{signsPss}, std::vector{signsPssKey});
-    plugin->m_throwFromRead = 1;
-
-    CardReadCache readCache;
-    AllowAllAuthorizer authorizer;
-    auto broker = brokerOver(readCache, authorizer);
-    ASSERT_EQ(readCertificatesThrough(plugin, readCache).status, static_cast<std::uint32_t>(OperationStatus::Ok));
-    const auto cached = readCache.getCertificates("card-A");
-    ASSERT_TRUE(cached.has_value()) << "the completed read left its (empty) answer";
-    EXPECT_TRUE(cached->empty());
-    const auto ids = broker.pssCertificates("reader", kModule);
-    ASSERT_TRUE(ids.has_value());
-    EXPECT_TRUE(ids->empty());
-}
 
 // The read leaves each certificate's DER in the cache, found by its certId, and
 // it is there by the time the client sees the result: a client that asks for a

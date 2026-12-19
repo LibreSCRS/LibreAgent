@@ -52,6 +52,13 @@
 //                         BOTH wires identically, and only for ActivatePin —
 //                         the parity companion to Sign's own tsaUrl/
 //                         visualSignature scenario above)
+//   key identity        CertificateCarriesPairingAndKeyIdentity,
+//                         KeysArriveOnBothTransports (the key records beside
+//                         the certificates), CredentialRecordCarriesProtects,
+//                         PinResultCarriesPinStateAfter,
+//                         ActivateSigningKeyTakesKeyIdentity and
+//                         ManagePinActivateKeyIsBytes (a key is named by its
+//                         32-byte identity on both wires)
 //   cancel              CancelStopsAnInFlightOperation
 //   refusal             MethodEntryRefusalProducesFailedOperation
 //   agent-loss mid-op   AgentLossMidOperationTerminalizesLoudly
@@ -226,6 +233,8 @@
 // wire-keyed options AND identical artifact/meta on both transports — rather
 // than pinning a divergence.
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
+#include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/AgentClient/AgentCapabilities.h>
 #include <LibreSCRS/AgentClient/AgentCard.h>
 #include <LibreSCRS/AgentClient/AgentClient.h>
@@ -262,6 +271,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 
@@ -306,6 +316,32 @@ struct ParityCert
     /// a CBOR map of 3-element arrays on the other), which is the only way a
     /// scenario can assert the two decodes agree on the shape they surface.
     Fakes::FakeCertFieldGroups extraFields;
+    // How the certificate is tied to a key, as its wire token, and the key it
+    // offers (empty: none named).
+    QString pairing = QStringLiteral("noKey");
+    QByteArray keyIdentity;
+};
+
+// One key record of a certificate listing, transport-neutral; each Env
+// re-encodes it into its own wire form.
+struct ParityKey
+{
+    QByteArray keyIdentity;
+    QString label;
+    QString keyType = QStringLiteral("RSA");
+    quint32 keyBits = 2048;
+    bool canSign = false;
+    bool canDecipher = false;
+    bool canDerive = false;
+    bool canSignPss = false;
+    bool alwaysAuthenticate = false;
+    QString protection = QStringLiteral("unknown");
+    std::optional<QString> pinId;
+    bool activationPending = false;
+    bool activatable = false;
+    std::optional<QString> activationGuidanceKey;
+    std::optional<QString> activationGuidanceFallback;
+    QByteArray cardId;
 };
 
 struct ParityCredRecord
@@ -313,6 +349,10 @@ struct ParityCredRecord
     QString id;
     QString label;
     bool canChange = true;
+    QString state = QStringLiteral("operational");
+    bool unblockable = false;
+    QList<QByteArray> protects;
+    std::optional<QString> unblockedBy;
 };
 
 // One scripted progressive field, transport-neutral (each Env::toConfig
@@ -380,7 +420,11 @@ struct ParityConfig
     quint32 finalErrorCode = 0; // Finished errorCode when finalStatus == Error (may be a future/raw value)
     QByteArray photoBytes;
     QList<ParityCert> certScript;
+    QList<ParityKey> keys;
     QList<ParityCredRecord> credRecords;
+    // The PIN's state once a mutation is over, as its wire token; absent when
+    // the agent does not know it.
+    std::optional<QString> pinStateAfter;
     // Sign scenario only: scripted identically on both fakes so the artifact
     // fd content hash and signMeta can be asserted byte-for-byte /
     // field-for-field equal across transports (see the file header — neither
@@ -416,6 +460,32 @@ struct ParityConfig
     int batchHaltAtIndex = -1;
     quint32 batchHaltErrorCode = 0;
 };
+
+// A scripted key identity in the socket wire's own type: nothing for an empty
+// one, as the wire leaves an unnamed key out.
+std::optional<LibreSCRS::Agent::KeyIdentityBytes> toIdentity(const QByteArray& bytes)
+{
+    if (bytes.isEmpty()) {
+        return std::nullopt;
+    }
+    return LibreSCRS::Agent::keyIdentityFrom(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(bytes.constData()), static_cast<std::size_t>(bytes.size())));
+}
+
+// A scripted key identity for the socket fake, which can hold only 32 bytes:
+// a 31-byte one is scripted as itself plus one byte, and the fake cuts that
+// byte off on the wire (FakeSocketAgent::Config::truncateOnWire) — the bytes
+// that cross are the scripted 31, as on the bus.
+std::optional<LibreSCRS::Agent::KeyIdentityBytes> toWireIdentity(const QByteArray& bytes,
+                                                                 std::vector<LibreSCRS::Agent::KeyIdentityBytes>& cut)
+{
+    if (bytes.size() != 31) {
+        return toIdentity(bytes);
+    }
+    const auto padded = toIdentity(bytes + QByteArray(1, '\xff'));
+    cut.push_back(*padded);
+    return padded;
+}
 
 LibreSCRS::Agent::Wire::SignMeta toWireSignMeta(const QVariantMap& meta)
 {
@@ -504,6 +574,10 @@ public:
     {
         return m_harness.lastManagePinOptions();
     }
+    [[nodiscard]] QByteArray lastActivateSigningKey()
+    {
+        return m_harness.lastActivateSigningKey();
+    }
     [[nodiscard]] QByteArray lastSignInputBytes()
     {
         return m_harness.lastSignInputBytes();
@@ -576,20 +650,56 @@ private:
             fc.extendedKeyUsageOids = c.extendedKeyUsageOids;
             fc.chainSubjectCns = c.chainSubjectCns;
             fc.extraFields = c.extraFields;
+            fc.pairing = c.pairing;
+            fc.keyIdentity = c.keyIdentity;
             out.certScript.append(fc);
         }
+        for (const ParityKey& k : cfg.keys) {
+            QVariantMap record{{QStringLiteral("key_identity"), k.keyIdentity},
+                               {QStringLiteral("label"), k.label},
+                               {QStringLiteral("key_type"), k.keyType},
+                               {QStringLiteral("key_bits"), k.keyBits},
+                               {QStringLiteral("can_sign"), k.canSign},
+                               {QStringLiteral("can_decipher"), k.canDecipher},
+                               {QStringLiteral("can_derive"), k.canDerive},
+                               {QStringLiteral("can_sign_pss"), k.canSignPss},
+                               {QStringLiteral("always_authenticate"), k.alwaysAuthenticate},
+                               {QStringLiteral("protection"), k.protection},
+                               {QStringLiteral("activation_pending"), k.activationPending},
+                               {QStringLiteral("activatable"), k.activatable},
+                               {QStringLiteral("card_id"), k.cardId}};
+            if (k.pinId) {
+                record.insert(QStringLiteral("pin_id"), *k.pinId);
+            }
+            if (k.activationGuidanceKey) {
+                record.insert(QStringLiteral("activation_guidance_key"), *k.activationGuidanceKey);
+            }
+            if (k.activationGuidanceFallback) {
+                record.insert(QStringLiteral("activation_guidance_fallback"), *k.activationGuidanceFallback);
+            }
+            out.keyRecords.append(record);
+        }
         for (const ParityCredRecord& r : cfg.credRecords) {
-            out.credRecords.append(QVariantMap{{QStringLiteral("id"), r.id},
-                                               {QStringLiteral("label"), r.label},
-                                               {QStringLiteral("kind"), QStringLiteral("user")},
-                                               {QStringLiteral("state"), QStringLiteral("operational")},
-                                               {QStringLiteral("can_change"), r.canChange}});
+            QVariantMap record{{QStringLiteral("id"), r.id},
+                               {QStringLiteral("label"), r.label},
+                               {QStringLiteral("kind"), QStringLiteral("user")},
+                               {QStringLiteral("state"), r.state},
+                               {QStringLiteral("can_change"), r.canChange},
+                               {QStringLiteral("unblockable"), r.unblockable},
+                               {QStringLiteral("protects"), QVariant::fromValue(r.protects)}};
+            if (r.unblockedBy) {
+                record.insert(QStringLiteral("unblocked_by"), *r.unblockedBy);
+            }
+            out.credRecords.append(record);
         }
         // Unconditional: only read for a Credentials-kind result, delivered
         // for every completed manage attempt (Ok here — every credentials
         // scenario in this corpus scripts a successful mutation).
         out.credResult =
             QVariantMap{{QStringLiteral("outcome"), QStringLiteral("ok")}, {QStringLiteral("blocked"), false}};
+        if (cfg.pinStateAfter) {
+            out.credResult.insert(QStringLiteral("pin_state_after"), *cfg.pinStateAfter);
+        }
         out.signArtifactBytes = cfg.signArtifactBytes;
         out.signMeta = cfg.signMeta;
         out.layoutFontSize = cfg.layoutFontSize;
@@ -757,6 +867,12 @@ public:
         runOnThread(m_context, [this, &out]() { out = m_agent->lastManagePinOptions(); });
         return out;
     }
+    [[nodiscard]] QByteArray lastActivateSigningKey()
+    {
+        QByteArray out;
+        runOnThread(m_context, [this, &out]() { out = m_agent->lastActivateSigningKey(); });
+        return out;
+    }
     [[nodiscard]] QByteArray lastSignInputBytes()
     {
         QByteArray out;
@@ -844,14 +960,54 @@ private:
             fc.extendedKeyUsageOids = c.extendedKeyUsageOids;
             fc.chainSubjectCns = c.chainSubjectCns;
             fc.extraFields = c.extraFields;
+            fc.pairing = LibreSCRS::Agent::certPairingFromToken(c.pairing.toStdString())
+                             .value_or(LibreSCRS::Agent::CertPairing::NoKey);
+            fc.keyIdentity = toWireIdentity(c.keyIdentity, out.truncateOnWire);
             out.certScript.append(fc);
+        }
+        for (const ParityKey& k : cfg.keys) {
+            LibreSCRS::Agent::Wire::KeyInfo key;
+            key.keyIdentity = toIdentity(k.keyIdentity).value_or(LibreSCRS::Agent::KeyIdentityBytes{});
+            key.label = k.label.toStdString();
+            key.keyType = LibreSCRS::Agent::keyTypeFromToken(k.keyType.toStdString());
+            key.keyBits = k.keyBits;
+            key.canSign = k.canSign;
+            key.canDecipher = k.canDecipher;
+            key.canDerive = k.canDerive;
+            key.canSignPss = k.canSignPss;
+            key.alwaysAuthenticate = k.alwaysAuthenticate;
+            key.protection = LibreSCRS::Agent::keyProtectionFromToken(k.protection.toStdString())
+                                 .value_or(LibreSCRS::Agent::KeyProtectionKind::Unknown);
+            if (k.pinId) {
+                key.pinId = k.pinId->toStdString();
+            }
+            key.activationPending = k.activationPending;
+            key.activatable = k.activatable;
+            if (k.activationGuidanceKey) {
+                key.activationGuidanceKey = k.activationGuidanceKey->toStdString();
+            }
+            if (k.activationGuidanceFallback) {
+                key.activationGuidanceFallback = k.activationGuidanceFallback->toStdString();
+            }
+            key.cardId.assign(k.cardId.cbegin(), k.cardId.cend());
+            out.keys.push_back(std::move(key));
         }
         for (const ParityCredRecord& r : cfg.credRecords) {
             FakeSocketCredRecord record;
             record.id = r.id;
             record.label = r.label;
             record.canChange = r.canChange;
+            record.state = r.state;
+            record.unblockable = r.unblockable;
+            for (const QByteArray& key : r.protects) {
+                record.protects.push_back(
+                    toWireIdentity(key, out.truncateOnWire).value_or(LibreSCRS::Agent::KeyIdentityBytes{}));
+            }
+            record.unblockedBy = r.unblockedBy;
             out.credRecords.append(record);
+        }
+        if (cfg.pinStateAfter) {
+            out.credPinStateAfter = cfg.pinStateAfter->toStdString();
         }
         // credOutcome/credBlocked default to Ok/false already — matches the
         // D-Bus side's explicit credResult set above.
@@ -1913,21 +2069,22 @@ TYPED_TEST(TransportParity, ManagePinActivatePinForwardsActivateKeyIdenticallyAc
     AgentCard* card = env.card();
     ASSERT_NE(card, nullptr);
 
-    // 1) list, then activate with activateKey=true.
+    // 1) list, then activate naming the key.
     AgentOperation* listOp = card->listCredentials();
     ASSERT_NE(listOp, nullptr);
     ASSERT_TRUE(waitFor([&]() { return listOp->isFinished(); }));
     EXPECT_EQ(listOp->status(), OperationStatus::Ok);
 
+    const QByteArray key(32, '\x5a');
     AgentOperation* activateOp =
-        card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{true});
+        card->managePin(QStringLiteral("sign:0x87"), PinVerb::ActivatePin, ManagePinOptions{key});
     ASSERT_NE(activateOp, nullptr);
     ASSERT_TRUE(waitFor([&]() { return activateOp->isFinished(); }));
     EXPECT_EQ(activateOp->status(), OperationStatus::Ok);
     const QVariantMap afterActivate = env.lastManagePinOptions();
     ASSERT_TRUE(afterActivate.contains(QStringLiteral("activateKey")))
-        << "activateKey=true must reach the wire identically on both transports";
-    EXPECT_TRUE(afterActivate.value(QStringLiteral("activateKey")).toBool());
+        << "the key to activate must reach the wire identically on both transports";
+    EXPECT_EQ(afterActivate.value(QStringLiteral("activateKey")).toByteArray(), key);
 
     // 2) re-list (the mutation above dropped the listing cache), then Change
     // on the SAME id: activateKey must NOT be present on either wire at all --
@@ -1942,6 +2099,511 @@ TYPED_TEST(TransportParity, ManagePinActivatePinForwardsActivateKeyIdenticallyAc
     EXPECT_EQ(changeOp->status(), OperationStatus::Ok);
     EXPECT_FALSE(env.lastManagePinOptions().contains(QStringLiteral("activateKey")))
         << "Change must not carry activateKey on either transport";
+}
+
+// ---- key identity: pairing, key records, protects, PIN state -----------------
+
+// How each certificate is tied to a key, and the key it offers, arrive
+// identically on both wires: on the bus a certificate that names no key
+// carries an empty `ay`, on the socket the key is left out, and both read as
+// an empty keyIdentity. Only a pairing that offers a key names one.
+TYPED_TEST(TransportParity, CertificateCarriesPairingAndKeyIdentity)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::Pki;
+    const QByteArray proven(32, '\x11');
+    const QByteArray declared(32, '\x22');
+    const auto cert = [](const char* id, const char* pairing, const QByteArray& key) {
+        ParityCert pc;
+        pc.certId = QLatin1String(id);
+        pc.subjectCn = QLatin1String(id);
+        pc.pairing = QLatin1String(pairing);
+        pc.keyIdentity = key;
+        return pc;
+    };
+    cfg.certScript = {cert("c-proven", "proven", proven), cert("c-declared", "cardDeclared", declared),
+                      cert("c-mismatch", "keyMismatch", {}), cert("c-none", "noKey", {})};
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* op = card->readCertificates();
+    ASSERT_NE(op, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
+    ASSERT_EQ(op->status(), OperationStatus::Ok);
+
+    const QList<CertificateInfo> certs = op->certificatesResult();
+    ASSERT_EQ(certs.size(), 4);
+    EXPECT_EQ(certs.at(0).pairing, CertificatePairing::Proven);
+    EXPECT_EQ(certs.at(0).keyIdentity, proven);
+    EXPECT_EQ(certs.at(1).pairing, CertificatePairing::CardDeclared);
+    EXPECT_EQ(certs.at(1).keyIdentity, declared);
+    EXPECT_EQ(certs.at(2).pairing, CertificatePairing::KeyMismatch);
+    EXPECT_TRUE(certs.at(2).keyIdentity.isEmpty()) << "a mismatched pair offers no key";
+    EXPECT_EQ(certs.at(3).pairing, CertificatePairing::NoKey);
+    EXPECT_TRUE(certs.at(3).keyIdentity.isEmpty());
+    for (const CertificateInfo& c : certs) {
+        EXPECT_FALSE(c.extra.contains(QStringLiteral("pairing"))) << "one source of truth: the typed member";
+    }
+}
+
+// The key records of a certificate listing arrive field for field on both
+// wires: the bus `aa{sv}` beside the certificate array and the socket `keys`
+// array decode into the same KeyInfo values, optional members included.
+TYPED_TEST(TransportParity, KeysArriveOnBothTransports)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::Pki;
+    ParityCert pc;
+    pc.certId = QStringLiteral("c-sign");
+    pc.subjectCn = QStringLiteral("Signer");
+    pc.pairing = QStringLiteral("proven");
+    pc.keyIdentity = QByteArray(32, '\x31');
+    cfg.certScript = {pc};
+    ParityKey signing;
+    signing.keyIdentity = QByteArray(32, '\x31');
+    signing.label = QStringLiteral("Signing key");
+    signing.keyType = QStringLiteral("RSA");
+    signing.keyBits = 3072;
+    signing.canSign = true;
+    signing.canSignPss = true;
+    signing.alwaysAuthenticate = true;
+    signing.protection = QStringLiteral("pin");
+    signing.pinId = QStringLiteral("0x92@0df5");
+    signing.activationPending = true;
+    signing.activatable = false;
+    signing.activationGuidanceKey = QStringLiteral("librescrs.key.activation.issuer");
+    signing.activationGuidanceFallback = QStringLiteral("Ask the issuer to activate the key.");
+    signing.cardId = QByteArrayLiteral("\x45\x01");
+    ParityKey agreement;
+    agreement.keyIdentity = QByteArray(32, '\x32');
+    agreement.label = QStringLiteral("Agreement key");
+    agreement.keyType = QStringLiteral("EC");
+    agreement.keyBits = 384;
+    agreement.canDecipher = true;
+    agreement.canDerive = true;
+    agreement.protection = QStringLiteral("none");
+    agreement.cardId = QByteArrayLiteral("\x46");
+    cfg.keys = {signing, agreement};
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* op = card->readCertificates();
+    ASSERT_NE(op, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
+    ASSERT_EQ(op->status(), OperationStatus::Ok);
+
+    const QList<KeyInfo> keys = op->keysResult();
+    ASSERT_EQ(keys.size(), 2);
+    const KeyInfo& s = keys.at(0);
+    EXPECT_EQ(s.keyIdentity, QByteArray(32, '\x31'));
+    EXPECT_EQ(s.label, QStringLiteral("Signing key"));
+    EXPECT_EQ(s.keyType, KeyAlgorithm::Rsa);
+    EXPECT_EQ(s.keyBits, 3072u);
+    EXPECT_TRUE(s.canSign);
+    EXPECT_FALSE(s.canDecipher);
+    EXPECT_FALSE(s.canDerive);
+    EXPECT_TRUE(s.canSignPss);
+    EXPECT_TRUE(s.alwaysAuthenticate);
+    EXPECT_EQ(s.protection, KeyProtection::Pin);
+    EXPECT_EQ(s.pinId, std::optional<QString>(QStringLiteral("0x92@0df5")));
+    EXPECT_TRUE(s.activationPending);
+    EXPECT_FALSE(s.activatable);
+    EXPECT_EQ(s.activationGuidanceKey, std::optional<QString>(QStringLiteral("librescrs.key.activation.issuer")));
+    EXPECT_EQ(s.activationGuidanceFallback,
+              std::optional<QString>(QStringLiteral("Ask the issuer to activate the key.")));
+    EXPECT_EQ(s.cardId, QByteArrayLiteral("\x45\x01"));
+    EXPECT_TRUE(s.extra.isEmpty()) << "every key of the record lands in a typed member";
+
+    const KeyInfo& a = keys.at(1);
+    EXPECT_EQ(a.keyIdentity, QByteArray(32, '\x32'));
+    EXPECT_EQ(a.keyType, KeyAlgorithm::Ec);
+    EXPECT_EQ(a.keyBits, 384u);
+    EXPECT_FALSE(a.canSign);
+    EXPECT_TRUE(a.canDecipher);
+    EXPECT_TRUE(a.canDerive);
+    EXPECT_EQ(a.protection, KeyProtection::None);
+    EXPECT_FALSE(a.pinId.has_value());
+    EXPECT_FALSE(a.activationGuidanceKey.has_value());
+    EXPECT_FALSE(a.activationGuidanceFallback.has_value());
+    EXPECT_EQ(a.cardId, QByteArrayLiteral("\x46"));
+}
+
+// A PIN record names the keys it protects by identity and the PIN that
+// unblocks it, identically on both wires; the key-activation members it used
+// to carry are gone from the record (they live on the key record now).
+TYPED_TEST(TransportParity, CredentialRecordCarriesProtects)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::PinManagement;
+    ParityCredRecord record;
+    record.id = QStringLiteral("0x92@0df5");
+    record.label = QStringLiteral("Signing PIN");
+    record.unblockable = true;
+    record.protects = {QByteArray(32, '\x41'), QByteArray(32, '\x42')};
+    record.unblockedBy = QStringLiteral("0x93@0df5");
+    ParityCredRecord bare;
+    bare.id = QStringLiteral("0x81");
+    bare.label = QStringLiteral("User PIN");
+    cfg.credRecords = {record, bare};
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* listOp = card->listCredentials();
+    ASSERT_NE(listOp, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return listOp->isFinished(); }));
+    ASSERT_EQ(listOp->status(), OperationStatus::Ok);
+
+    const CredentialList records = listOp->credentialsResult();
+    ASSERT_EQ(records.size(), 2);
+    EXPECT_EQ(records.at(0).protects, (QList<QByteArray>{QByteArray(32, '\x41'), QByteArray(32, '\x42')}));
+    EXPECT_EQ(records.at(0).unblockedBy, std::optional<QString>(QStringLiteral("0x93@0df5")));
+    EXPECT_TRUE(records.at(0).unblockable);
+    EXPECT_TRUE(records.at(1).protects.isEmpty());
+    EXPECT_FALSE(records.at(1).unblockedBy.has_value());
+    for (const CredentialRecord& r : records) {
+        EXPECT_FALSE(r.extra.contains(QStringLiteral("protects"))) << "one source of truth: the typed member";
+        EXPECT_FALSE(r.extra.contains(QStringLiteral("unblocked_by")));
+    }
+}
+
+// The PIN's state after a mutation rides the mutation result on both wires.
+TYPED_TEST(TransportParity, PinResultCarriesPinStateAfter)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::PinManagement;
+    ParityCredRecord record;
+    record.id = QStringLiteral("0x92@0df5");
+    record.label = QStringLiteral("Signing PIN");
+    record.state = QStringLiteral("transport");
+    cfg.credRecords = {record};
+    cfg.pinStateAfter = QStringLiteral("operational");
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* listOp = card->listCredentials();
+    ASSERT_NE(listOp, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return listOp->isFinished(); }));
+
+    AgentOperation* op = card->managePin(QStringLiteral("0x92@0df5"), PinVerb::ActivatePin);
+    ASSERT_NE(op, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
+    EXPECT_EQ(op->status(), OperationStatus::Ok);
+    EXPECT_EQ(op->pinResult().outcome, CredentialOutcome::Ok);
+    EXPECT_EQ(op->pinResult().pinStateAfter, std::optional<CredentialState>(CredentialState::Operational));
+    EXPECT_FALSE(op->pinResult().extra.contains(QStringLiteral("pin_state_after")));
+}
+
+// activateSigningKey() names its key: the 32 bytes reach both wires verbatim.
+TYPED_TEST(TransportParity, ActivateSigningKeyTakesKeyIdentity)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::PinManagement;
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    const QByteArray key(32, '\x61');
+    AgentOperation* op = card->activateSigningKey(key);
+    ASSERT_NE(op, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
+    EXPECT_EQ(op->status(), OperationStatus::Ok);
+    EXPECT_EQ(env.lastActivateSigningKey(), key);
+}
+
+// ManagePin's activateKey is the key's identity as bytes on both wires (an
+// `ay` on the bus, a byte string on the socket), never a flag; a caller that
+// names no key sends no activateKey at all.
+TYPED_TEST(TransportParity, ManagePinActivateKeyIsBytes)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::PinManagement;
+    ParityCredRecord record;
+    record.id = QStringLiteral("0x92@0df5");
+    record.label = QStringLiteral("Signing PIN");
+    record.state = QStringLiteral("transport");
+    cfg.credRecords = {record};
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    const auto listAndWait = [card]() {
+        AgentOperation* listOp = card->listCredentials();
+        return listOp != nullptr && waitFor([&]() { return listOp->isFinished(); });
+    };
+
+    ASSERT_TRUE(listAndWait());
+    QByteArray key(32, '\0');
+    for (int i = 0; i < key.size(); ++i) {
+        key[i] = static_cast<char>(i * 7 + 1);
+    }
+    AgentOperation* named = card->managePin(QStringLiteral("0x92@0df5"), PinVerb::ActivatePin, ManagePinOptions{key});
+    ASSERT_NE(named, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return named->isFinished(); }));
+    EXPECT_EQ(named->status(), OperationStatus::Ok);
+    const QVariant sent = env.lastManagePinOptions().value(QStringLiteral("activateKey"));
+    EXPECT_EQ(sent.typeId(), QMetaType::QByteArray) << "the key crosses as bytes, not as a flag";
+    EXPECT_EQ(sent.toByteArray(), key);
+
+    ASSERT_TRUE(listAndWait());
+    AgentOperation* unnamed = card->managePin(QStringLiteral("0x92@0df5"), PinVerb::ActivatePin);
+    ASSERT_NE(unnamed, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return unnamed->isFinished(); }));
+    EXPECT_EQ(unnamed->status(), OperationStatus::Ok);
+    EXPECT_FALSE(env.lastManagePinOptions().contains(QStringLiteral("activateKey")))
+        << "no key named, no activateKey sent";
+}
+
+// ---- a malformed result is refused whole, on both wires -----------------------
+//
+// What the socket codec refuses a frame for, the bus decode refuses the whole
+// result for. The socket transport fails a malformed frame closed with its
+// connection; the bus transport keeps its connection and finds no usable
+// result. The verdict a caller acts on is the same: no Ok, the communication
+// error, and nothing of the malformed payload in the result getters. What
+// differs, and is not asserted, is the status bucket the two take there
+// (the socket's agent-lost sweep cancels, the bus's terminal errors).
+
+namespace {
+
+struct ResultVerdict
+{
+    bool finished = false;
+    OperationStatus status = OperationStatus::Ok;
+    ErrorCode code = ErrorCode::None;
+    qsizetype certificates = -1;
+    qsizetype keys = -1;
+    qsizetype records = -1;
+};
+
+// Read at finished(), not after: the socket's agent-lost sweep deletes the
+// card, and the operation with it, right after terminating it.
+ResultVerdict awaitVerdict(AgentOperation* op)
+{
+    auto verdict = std::make_shared<ResultVerdict>();
+    QObject::connect(op, &AgentOperation::finished, op, [op, verdict]() {
+        verdict->finished = true;
+        verdict->status = op->status();
+        verdict->code = op->errorCode();
+        verdict->certificates = op->certificatesResult().size();
+        verdict->keys = op->keysResult().size();
+        verdict->records = op->credentialsResult().size();
+    });
+    (void)waitFor([&]() { return verdict->finished; });
+    return *verdict;
+}
+
+void expectRefusedWhole(const ResultVerdict& v)
+{
+    ASSERT_TRUE(v.finished);
+    EXPECT_NE(v.status, OperationStatus::Ok) << "a malformed result is never an Ok one";
+    EXPECT_EQ(v.code, ErrorCode::CommunicationError);
+    EXPECT_EQ(v.certificates, 0);
+    EXPECT_EQ(v.keys, 0);
+    EXPECT_EQ(v.records, 0);
+}
+
+ParityCert wellFormedCert()
+{
+    ParityCert pc;
+    pc.certId = QStringLiteral("c-sign");
+    pc.subjectCn = QStringLiteral("c-sign");
+    pc.pairing = QStringLiteral("proven");
+    pc.keyIdentity = QByteArray(32, '\x51');
+    return pc;
+}
+
+ParityKey wellFormedKey()
+{
+    ParityKey k;
+    k.keyIdentity = QByteArray(32, '\x51');
+    k.label = QStringLiteral("Signing key");
+    k.canSign = true;
+    k.protection = QStringLiteral("pin");
+    k.pinId = QStringLiteral("0x92@0df5");
+    k.cardId = QByteArrayLiteral("\x01");
+    return k;
+}
+
+} // namespace
+
+// (a) A key record whose PIN is named when no PIN protects it, or not named
+// when one does.
+TYPED_TEST(TransportParity, AKeyRecordWhoseProtectionAndPinDisagreeIsRefusedWhole)
+{
+    using Env = typename TypeParam::Env;
+    for (const bool pinWithoutId : {true, false}) {
+        SCOPED_TRACE(pinWithoutId ? "protection pin, no pin id" : "protection none, a pin id");
+        ParityConfig cfg;
+        cfg.capabilities = Cap::Pki;
+        cfg.certScript = {wellFormedCert()};
+        ParityKey bad = wellFormedKey();
+        bad.keyIdentity = QByteArray(32, '\x52');
+        if (pinWithoutId) {
+            bad.pinId.reset();
+        } else {
+            bad.protection = QStringLiteral("none");
+        }
+        cfg.keys = {wellFormedKey(), bad};
+        Env env(cfg);
+        AgentCard* card = env.card();
+        ASSERT_NE(card, nullptr);
+        AgentOperation* op = card->readCertificates();
+        ASSERT_NE(op, nullptr);
+        expectRefusedWhole(awaitVerdict(op));
+    }
+}
+
+// (a2) A key record whose protection is the known token "unknown" but which
+// names a PIN: the token is known, so the PIN it names is a contradiction,
+// not a newer agent's addition.
+TYPED_TEST(TransportParity, AKeyRecordOfUnknownProtectionThatNamesAPinIsRefusedWhole)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::Pki;
+    cfg.certScript = {wellFormedCert()};
+    ParityKey bad = wellFormedKey();
+    bad.keyIdentity = QByteArray(32, '\x54');
+    bad.protection = QStringLiteral("unknown");
+    cfg.keys = {wellFormedKey(), bad};
+    Env env(cfg);
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* op = card->readCertificates();
+    ASSERT_NE(op, nullptr);
+    expectRefusedWhole(awaitVerdict(op));
+}
+
+// (b) A PIN record that protects something that is not a key identity.
+TYPED_TEST(TransportParity, AProtectsEntryThatIsNotAKeyIdentityIsRefusedWhole)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::PinManagement;
+    ParityCredRecord record;
+    record.id = QStringLiteral("0x92@0df5");
+    record.label = QStringLiteral("Signing PIN");
+    record.protects = {QByteArray(32, '\x41'), QByteArray(31, '\x43')};
+    ParityCredRecord bare;
+    bare.id = QStringLiteral("0x81");
+    bare.label = QStringLiteral("User PIN");
+    cfg.credRecords = {bare, record};
+    Env env(cfg);
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* op = card->listCredentials();
+    ASSERT_NE(op, nullptr);
+    expectRefusedWhole(awaitVerdict(op));
+}
+
+// (c) A PIN record that names an unblocking PIN when it cannot be unblocked,
+// or names none when it can.
+TYPED_TEST(TransportParity, AnUnblockingPinThatDisagreesWithUnblockableIsRefusedWhole)
+{
+    using Env = typename TypeParam::Env;
+    for (const bool unblockable : {true, false}) {
+        SCOPED_TRACE(unblockable ? "unblockable, no unblocking PIN" : "not unblockable, an unblocking PIN");
+        ParityConfig cfg;
+        cfg.capabilities = Cap::PinManagement;
+        ParityCredRecord record;
+        record.id = QStringLiteral("0x92@0df5");
+        record.label = QStringLiteral("Signing PIN");
+        record.unblockable = unblockable;
+        if (!unblockable) {
+            record.unblockedBy = QStringLiteral("0x93@0df5");
+        }
+        cfg.credRecords = {record};
+        Env env(cfg);
+        AgentCard* card = env.card();
+        ASSERT_NE(card, nullptr);
+        AgentOperation* op = card->listCredentials();
+        ASSERT_NE(op, nullptr);
+        expectRefusedWhole(awaitVerdict(op));
+    }
+}
+
+// (d) A certificate whose pairing offers a key, naming one that is not a key
+// identity.
+TYPED_TEST(TransportParity, AnOfferedKeyThatIsNotAKeyIdentityIsRefusedWhole)
+{
+    using Env = typename TypeParam::Env;
+    for (const char* pairing : {"proven", "cardDeclared"}) {
+        SCOPED_TRACE(pairing);
+        ParityConfig cfg;
+        cfg.capabilities = Cap::Pki;
+        ParityCert bad = wellFormedCert();
+        bad.certId = QStringLiteral("c-short");
+        bad.pairing = QLatin1String(pairing);
+        bad.keyIdentity = QByteArray(31, '\x53');
+        cfg.certScript = {wellFormedCert(), bad};
+        cfg.keys = {wellFormedKey()};
+        Env env(cfg);
+        AgentCard* card = env.card();
+        ASSERT_NE(card, nullptr);
+        AgentOperation* op = card->readCertificates();
+        ASSERT_NE(op, nullptr);
+        expectRefusedWhole(awaitVerdict(op));
+    }
+}
+
+// The control for (a)-(d): the same well-formed pieces, on their own, are an
+// Ok result on both wires — so the refusals above are the malformed entry's.
+TYPED_TEST(TransportParity, TheWellFormedPiecesOfTheRefusalCasesAreAccepted)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::Pki | Cap::PinManagement;
+    cfg.certScript = {wellFormedCert()};
+    cfg.keys = {wellFormedKey()};
+    ParityCredRecord record;
+    record.id = QStringLiteral("0x92@0df5");
+    record.label = QStringLiteral("Signing PIN");
+    record.unblockable = true;
+    record.unblockedBy = QStringLiteral("0x93@0df5");
+    record.protects = {QByteArray(32, '\x51')};
+    cfg.credRecords = {record};
+    Env env(cfg);
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    const ResultVerdict certs = awaitVerdict(card->readCertificates());
+    ASSERT_TRUE(certs.finished);
+    EXPECT_EQ(certs.status, OperationStatus::Ok);
+    EXPECT_EQ(certs.certificates, 1);
+    EXPECT_EQ(certs.keys, 1);
+    const ResultVerdict records = awaitVerdict(card->listCredentials());
+    ASSERT_TRUE(records.finished);
+    EXPECT_EQ(records.status, OperationStatus::Ok);
+    EXPECT_EQ(records.records, 1);
+}
+
+// activateSigningKey() with no key reaches the agent, which refuses it at
+// entry by name on both wires: the client does not decide for it.
+TYPED_TEST(TransportParity, ActivateSigningKeyWithoutAKeyIsRefusedAtEntry)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::PinManagement;
+    Env env(cfg);
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* op = card->activateSigningKey(QByteArray());
+    ASSERT_NE(op, nullptr) << "a refused entry mints a failed operation, never nullptr";
+    ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
+    EXPECT_EQ(op->status(), OperationStatus::Error);
+    EXPECT_EQ(op->callError(), CallError::InvalidArguments);
+    ASSERT_TRUE(op->syncError().has_value());
+    EXPECT_EQ(*op->syncError(), SyncError::InvalidRequest);
+    EXPECT_TRUE(env.lastActivateSigningKey().isEmpty()) << "the empty identity is what crossed the wire";
 }
 
 // ---- cancel -------------------------------------------------------------------

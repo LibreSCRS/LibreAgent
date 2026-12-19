@@ -42,6 +42,8 @@ public:
         // The card's refusal generation as read when the operation was published,
         // not when it started: it seeds this operation's AttemptContext.
         PublishedRefusalGeneration refusalGenerationAtPublish;
+        // The key the request names.
+        LibreSCRS::Plugin::KeyId key{};
     };
 
     ActivateSigningKeyOperation(std::unique_ptr<OperationChannel> channel, Deps deps,

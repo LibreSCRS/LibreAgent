@@ -4,6 +4,7 @@
 #include <LibreSCRS/Agent/operations/FlowOutcome.h>
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/value/CertSnapshot.h>
+#include <LibreSCRS/Agent/value/KeyRecord.h>
 #include <LibreSCRS/Agent/value/ErrorTaxonomy.h>
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
@@ -76,6 +77,8 @@ public:
         // a later request for a cert's DER does not read the card again; never
         // the wire.
         std::vector<std::vector<std::uint8_t>> derBytes;
+        // The keys of the card the same read lists.
+        std::vector<KeyRecord> keys;
         // Candidate plugin list resolved for the held session. Threaded for
         // capability-aware routing; not consumed by the current single-seam read.
         CandidateList candidates;

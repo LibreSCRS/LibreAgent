@@ -45,4 +45,13 @@ FailureCopy describeFailure(ErrorCode code, CallError call, const QString& messa
     return copy;
 }
 
+QString errorCodeSentence(ErrorCode code)
+{
+    if (code == ErrorCode::KeyNotActive) {
+        return QStringLiteral("The key cannot be used until a step that this software does not offer for it has "
+                              "been completed.");
+    }
+    return {};
+}
+
 } // namespace LibreSCRS::AgentClient

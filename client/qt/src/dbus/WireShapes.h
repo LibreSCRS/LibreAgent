@@ -65,7 +65,7 @@ using CertFieldGroupsWire = QMap<QString, CertFieldGroupWire>;
 QDBusArgument& operator<<(QDBusArgument& arg, const CertFieldWire& f);
 const QDBusArgument& operator>>(const QDBusArgument& arg, CertFieldWire& f);
 
-/// One Certificates1 entry — the wire struct `(s b a{sa{s(ssv)}} u as as u b ay s u b)`.
+/// One Certificates1 entry — the wire struct `(s b a{sa{s(ssv)}} u as as u b ay s u b s ay)`.
 /// No DER crosses the wire: the agent parses X.509 and the client renders
 /// only.
 struct CertInfoWire
@@ -85,6 +85,13 @@ struct CertInfoWire
     QString keyType = QStringLiteral("OTHER"); ///< `s` "RSA" / "EC" / "OTHER".
     quint32 keyBits = 0;                       ///< `u` modulus bits or 256/384/521.
     bool canDerive = false;                    ///< `b` the agent derives with this key.
+    /// `s` how the certificate is tied to a key: "noKey" / "proven" /
+    /// "cardDeclared" / "keyMismatch", carried as the token; the public decode
+    /// reads a token it does not know as noKey.
+    QString pairing = QStringLiteral("noKey");
+    /// `ay` the key the certificate offers, by identity (32 bytes); EMPTY when
+    /// the certificate names no key.
+    QByteArray keyIdentity;
     /// Closed-vocabulary tokens mirroring trustStatus ("trusted",
     /// "untrusted-root", "broken-chain", "invalid", "expired", "revoked",
     /// "offline-unverified"). NOT its own struct member on the wire — carried
@@ -107,6 +114,14 @@ struct CertInfoWire
 };
 
 using CertListWire = QList<CertInfoWire>;
+
+/// The `aa{sv}` key records beside the certificate array on the
+/// Certificates1 Result signal / GetResult: one snake_case `a{sv}` per key the
+/// card describes. The same C++ type as `CredentialRecordsWire`, so it shares
+/// that type's D-Bus registration; `ensureDBusMetatypes()` registers this
+/// spelling as a name too, which a reference out-parameter spelled with it
+/// needs.
+using KeyRecordsWire = QList<QVariantMap>;
 
 QDBusArgument& operator<<(QDBusArgument& arg, const CertInfoWire& c);
 const QDBusArgument& operator>>(const QDBusArgument& arg, CertInfoWire& c);

@@ -5,7 +5,9 @@
 // over, with no transport in it. It enumerates readers/cards, drives the
 // per-card certificate read to learn the signing certs + their capabilities,
 // and brokers the low-level primitives (CertDer / PublicKey / Login / Logout /
-// SignRaw / Decrypt / Derive).
+// SignRaw / Decrypt / Derive). A certificate is named by its certId; every
+// call about a key names the key by its identity (CertEntry::keyIdentity), the
+// one name a key has on every transport.
 //
 // Every type here is a value type — strings, spans, vectors, an outcome enum —
 // so an implementation over a bus and one over a socket answer the same
@@ -15,6 +17,7 @@
 
 #pragma once
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include <LibreSCRS/Agent/operations/PromptPolicy.h> // std-only: the agent's own prompt budget
@@ -123,15 +126,16 @@ public:
     /// @brief Public cert DER for (reader, certId). No consent, no lease.
     [[nodiscard]] virtual BytesResult certDer(const std::string& reader, const std::string& certId) = 0;
 
-    /// @brief The public key of (reader, certId), of the family the snapshot
-    ///        reported for it. Public data (no consent, no lease). A key of
-    ///        another family than @p keyType answers NotSupported.
-    [[nodiscard]] virtual PublicKeyResult publicKey(const std::string& reader, const std::string& certId,
+    /// @brief The public key of @p key on the card in @p reader, of the family
+    ///        the snapshot reported for it. Public data (no consent, no lease).
+    ///        A key of another family than @p keyType answers NotSupported.
+    [[nodiscard]] virtual PublicKeyResult publicKey(const std::string& reader,
+                                                    const LibreSCRS::Agent::KeyIdentityBytes& key,
                                                     LibreSCRS::Agent::KeyType keyType) = 0;
 
     /// @brief Establish/refresh the login lease (raises the agent prompter).
     ///        The lease is (caller, card)-scoped (C_Login is per-token), so no
-    ///        certId is passed.
+    ///        key is passed.
     [[nodiscard]] virtual LoginResult login(const std::string& reader) = 0;
 
     /// @brief Drop the lease for (caller, card). Idempotent.
@@ -148,18 +152,18 @@ public:
     ///        PKCS#1 v1.5 block), Sha256RsaPkcs1Sign (the raw message, hashed on
     ///        the card), EcdsaSign (the digest; answered r||s) or one of the
     ///        three RsaPss*Sign (the digest of that mechanism's hash).
-    [[nodiscard]] virtual BytesResult signRaw(const std::string& reader, const std::string& certId,
+    [[nodiscard]] virtual BytesResult signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                               LibreSCRS::Agent::Mechanism mechanism,
                                               std::span<const std::uint8_t> input) = 0;
 
-    /// @brief Raw RSA PKCS#1 v1.5 decrypt of @p ciphertext.
-    [[nodiscard]] virtual BytesResult decrypt(const std::string& reader, const std::string& certId,
+    /// @brief Raw RSA PKCS#1 v1.5 decrypt of @p ciphertext with @p key.
+    [[nodiscard]] virtual BytesResult decrypt(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                               std::span<const std::uint8_t> ciphertext) = 0;
 
     /// @brief ECDH with the card's key against @p peerPoint (uncompressed
     ///        04||X||Y), CKD_NULL: the raw secret Z. Lease-gated like a
     ///        signature. Z is a secret -- the caller wipes BytesResult::bytes.
-    [[nodiscard]] virtual BytesResult derive(const std::string& reader, const std::string& certId,
+    [[nodiscard]] virtual BytesResult derive(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                              std::span<const std::uint8_t> peerPoint) = 0;
 
     /// @brief Let go of this process's copy of the transport descriptor the

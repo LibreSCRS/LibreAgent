@@ -5,8 +5,11 @@
 #include <LibreSCRS/Agent/value/CredentialRecord.h> // CredentialSnapshot, CredentialOpResult, EntryError
 #include <LibreSCRS/Agent/operations/Seams.h>       // CredentialManager, OperationPhaseSink, PrompterClientBase
 #include <LibreSCRS/CancelToken.h>
+#include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace LibreSCRS::Agent {
 class CredentialCache;
@@ -27,7 +30,10 @@ struct PinManageRequest
     std::string cardKey;
     std::string pinId; // CredentialRecord.id from the latest snapshot
     std::string verb;  // "change" | "unblock" | "activate_pin"
-    bool activateKey = false;
+    // The identity of the key to activate with the PIN, as the client sent it;
+    // legal only with "activate_pin", 32 bytes, and only for a key the
+    // record protects (validatePinManageRequest).
+    std::optional<std::vector<std::uint8_t>> activateKey;
 };
 
 // References-only dependency bundle, mirroring CertReadFlowDeps. `snapshot` is

@@ -315,8 +315,9 @@ TEST(CredentialListFlow, PinWithoutANameIsLeftOutOfTheSnapshot)
     EXPECT_EQ(cached->records.size(), 2u) << "the cached snapshot leaves it out too";
 }
 
-// The state of the key a PIN protects comes from the keys the listing plugin
-// describes, and reaches the snapshot with the key it belongs to.
+// The keys a PIN protects come from the keys the listing plugin describes:
+// the record names them by identity, and whether each can be activated
+// reaches the snapshot with the key it belongs to.
 TEST(CredentialListFlow, KeyActivationOfTheProtectedKeyReachesTheSnapshot)
 {
     using LibreSCRS::Plugin::PinKind;
@@ -337,11 +338,12 @@ TEST(CredentialListFlow, KeyActivationOfTheProtectedKeyReachesTheSnapshot)
     auto result = h.make().run();
     ASSERT_EQ(result.outcome, CredentialListFlow::Outcome::Ok);
     ASSERT_EQ(result.snapshot.records.size(), 2u);
-    EXPECT_FALSE(result.snapshot.records[0].keyActivationPending) << "the user PIN protects no key";
-    EXPECT_FALSE(result.snapshot.records[0].keyActivatable);
-    EXPECT_TRUE(result.snapshot.records[1].keyActivationPending);
-    EXPECT_TRUE(result.snapshot.records[1].keyActivatable);
-    EXPECT_EQ(result.snapshot.records[1].activationKey, key.id);
+    EXPECT_TRUE(result.snapshot.records[0].protects.empty()) << "the user PIN protects no key";
+    ASSERT_EQ(result.snapshot.records[1].protects.size(), 1u);
+    EXPECT_EQ(result.snapshot.records[1].protects.front(), key.id.bytes);
+    ASSERT_EQ(result.snapshot.keys.size(), 1u);
+    EXPECT_EQ(result.snapshot.keys.front().id, key.id);
+    EXPECT_TRUE(result.snapshot.keys.front().activatable);
 }
 
 TEST(CredentialListFlow, PreAuthPathInstallsCredentialProvider)

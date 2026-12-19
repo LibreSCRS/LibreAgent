@@ -335,6 +335,7 @@ foreach(_detached IN ITEMS
         CardResolutionPolicyTest
         CardSessionHolderTest
         CardViewTest
+        CertDerExportTest
         CertReadFlowTest
         CredentialListFlowTest
         CredentialOperationContractTest
@@ -371,6 +372,7 @@ foreach(_scripted IN ITEMS
         BatchSignFlowTest
         CardResolutionPolicyTest
         CardViewTest
+        CertDerExportTest
         CertReadFlowTest
         CredentialListFlowTest
         CredentialOperationContractTest

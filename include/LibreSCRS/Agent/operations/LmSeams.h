@@ -3,6 +3,8 @@
 #pragma once
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h> // ListingKey
+#include <LibreSCRS/Agent/value/KeyRecord.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/KeyData.h>
 #include <cstdint>
@@ -184,6 +186,24 @@ struct CertKeyClass
     std::uint32_t bits{0};
 };
 [[nodiscard]] CertKeyClass classifyCertKey(const LibreSCRS::Certificate::ParsedCertificate& cert);
+// The same rule over a public key on its own (a key record's KeyData::keyInfo).
+[[nodiscard]] CertKeyClass classifyPublicKey(const LibreSCRS::Certificate::PublicKeyInfo& key);
+
+// The keys @p view lists for a listing of PINs, each with whether the listing
+// offers it and the plugin that decides for it. Outside secure messaging a
+// key is on offer when a certificate of the view offers it; under those rules
+// a listing of PINs reads no certificate, and a key is on offer when a plugin
+// of the card decides for it.
+[[nodiscard]] std::vector<ListingKey> listingKeysOf(const CardView& view);
+
+// The keys @p view lists for a listing of certificates: a key is on offer
+// when a certificate of the same listing offers it, under the rules of
+// secure messaging too.
+[[nodiscard]] std::vector<ListingKey> certificateListingKeysOf(const CardView& view);
+
+// The key records of a listing, in its order: what the wire's key-info
+// carries. activatable follows activatableOnListing.
+[[nodiscard]] std::vector<KeyRecord> keyRecordsOf(std::span<const ListingKey> keys);
 
 // --- Card-independent visual-signature layout preview --------------------
 //

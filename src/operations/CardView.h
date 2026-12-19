@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -280,6 +281,29 @@ private:
 [[nodiscard]] std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSession& session,
                                                               const CandidateList& candidates, CardViewPurpose purpose,
                                                               const LibreSCRS::CancelToken& token);
+
+// What a visit to one plugin found: whether the list that decides for the
+// plugin had data, and whether the walk is over.
+struct PluginVisit
+{
+    bool primaryHasData = false;
+    bool done = false;
+};
+
+// The walk every read of the card's plugins takes, resolveCardView's and the
+// certificate exports' alike. Only a plugin that handles a key or a PIN is
+// visited. Under the rules of secure messaging -- decided before the first
+// visit (startsUnderSecureMessaging), asked again after every visit and kept
+// once they hold -- a plugin without @p primary is passed over without a
+// call, and the first plugin whose primary list has data is the last one
+// visited. @p visit is handed whether the rules hold, and sets it when a call
+// it makes raises a channel. A cancelled @p token ends the walk between two
+// plugins. Returns whether the rules held at the end.
+using PluginVisitor = std::function<PluginVisit(const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& plugin,
+                                                bool& underSecureMessaging)>;
+bool walkCardPlugins(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
+                     LibreSCRS::Plugin::CardCapabilities primary, const LibreSCRS::CancelToken& token,
+                     const PluginVisitor& visit);
 
 // Whether a read of the card would start under the rules of secure messaging,
 // decided without reading any list: one of the plugins resolveCardView asks

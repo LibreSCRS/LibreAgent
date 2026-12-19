@@ -79,6 +79,10 @@ enum class ErrorCode : std::uint32_t {
     /// remove. Distinct from WatchdogTimeout too — that one is the agent's own
     /// per-operation budget, not the human's time to type.
     EntryExpired = 20,
+    /// The key cannot be used until a step this software does not offer for
+    /// it is completed. Only the outcome of an asynchronous operation (Sign,
+    /// SignBatch), decided before any prompt.
+    KeyNotActive = 21,
 };
 
 } // namespace LibreSCRS::Agent

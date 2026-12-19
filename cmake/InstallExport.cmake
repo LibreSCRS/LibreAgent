@@ -134,6 +134,8 @@ if(NOT LIBREAGENT_BUILD_CORE)
     install(FILES
             include/LibreSCRS/Agent/OperationPhase.h
             include/LibreSCRS/Agent/FeatureTokens.h
+            include/LibreSCRS/Agent/KeyIdentity.h
+            include/LibreSCRS/Agent/KeyType.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/LibreSCRS/Agent)
     install(DIRECTORY include/LibreSCRS/Agent/wire
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/LibreSCRS/Agent

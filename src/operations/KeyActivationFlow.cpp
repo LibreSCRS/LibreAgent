@@ -13,6 +13,7 @@
 #include <LibreSCRS/Agent/operations/OperationBase.h> // OperationPhase enum
 #include "operations/SerializingPrompter.h"
 #include <LibreSCRS/Plugin/PluginTypes.h> // PINResult
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -32,9 +33,33 @@ CredentialOpResult nonSeamResult(CredentialOutcome outcome)
     return result;
 }
 
-// Map the LM PINResult onto the wire-facing CredentialOpResult. Every LM outcome — including KeyActivationFailed, where
-// VERIFY succeeded but the card-side ACTIVATE step failed — is preserved verbatim
-// (its wire ErrorCode mapping is not yet implemented). retriesLeft rides the
+// What the listing says of the key a request names: the key, and the PIN
+// record that protects it. Both null when the listing does not know the key.
+struct ListedActivation
+{
+    const CredentialKey* key = nullptr;
+    const CredentialRecord* pin = nullptr;
+};
+
+ListedActivation findListed(const std::optional<CredentialSnapshot>& snapshot, const LibreSCRS::Plugin::KeyId& key)
+{
+    if (!snapshot) {
+        return {};
+    }
+    const auto listedKey = std::ranges::find(snapshot->keys, key, &CredentialKey::id);
+    const auto record = std::ranges::find_if(snapshot->records, [&](const CredentialRecord& r) {
+        return std::ranges::find(r.protects, key.bytes) != r.protects.end();
+    });
+    if (listedKey == snapshot->keys.end() || record == snapshot->records.end()) {
+        return {};
+    }
+    return ListedActivation{.key = &*listedKey, .pin = &*record};
+}
+
+// Map the LM PINResult onto the wire-facing CredentialOpResult. Every LM
+// outcome — including KeyActivationFailed, where VERIFY succeeded but the
+// card-side ACTIVATE step failed — is preserved verbatim (its wire ErrorCode
+// mapping is not yet implemented). retriesLeft rides the
 // payload and describes the PIN that was presented — here the SIGN PIN, the only
 // PIN this flow prompts.
 CredentialOpResult mapSeamResult(const LibreSCRS::Plugin::PINResult& pin)
@@ -62,17 +87,19 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // requester when it is reached, but the capability short-circuit returns
         // before any prompt, so without this line a not-activatable request would
         // leave no journald trace.
+        const ListedActivation listed = findListed(deps.snapshot, deps.key);
         log::infof("signing-key activation requested: requester={} reader=\"{}\" card={} credential={}",
-                   deps.requester.empty() ? "unknown" : deps.requester, deps.reader, deps.cardKey, deps.record.id);
+                   deps.requester.empty() ? "unknown" : deps.requester, deps.reader, deps.cardKey,
+                   listed.pin != nullptr ? listed.pin->id : std::string{"none"});
 
-        // Capability gate, BEFORE any session or prompt: a card that cannot activate
-        // its signing key answers Unsupported without ever raising a PIN dialog
-        // (prompt-before-capability is forbidden).
-        // The key is named by the record: a record that says "activatable"
-        // and names no key has nothing to activate, and none is picked for it.
-        if (!deps.record.keyActivatable || !deps.record.activationKey) {
+        // Capability gate, BEFORE any session or prompt: a key the listing
+        // does not know, or says cannot be activated, answers Unsupported
+        // without ever raising a PIN dialog (prompt-before-capability is
+        // forbidden) and without reading the card.
+        if (listed.key == nullptr || !listed.key->activatable) {
             return nonSeamResult(CredentialOutcome::Unsupported);
         }
+        const CredentialRecord& record = *listed.pin;
 
         if (deps.token.isCancelled()) {
             return nonSeamResult(CredentialOutcome::UserCancelled);
@@ -120,8 +147,8 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // a key the card no longer offers -- not listed, read apart by two
         // plugins, or with no plugin able to run it -- is activated by none.
         CandidateList decidingPlugin;
-        if (deps.record.listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates)) {
-            auto plugin = candidateNamed(opened.candidates, deps.record.keyPluginId);
+        if (record.listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates)) {
+            auto plugin = candidateNamed(opened.candidates, listed.key->pluginId);
             if (!plugin) {
                 return nonSeamResult(CredentialOutcome::Unsupported);
             }
@@ -131,7 +158,7 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
             if (deps.token.isCancelled()) {
                 return nonSeamResult(CredentialOutcome::UserCancelled);
             }
-            const auto decided = view->resolveByKey(*deps.record.activationKey);
+            const auto decided = view->resolveByKey(deps.key);
             if (!decided) {
                 return nonSeamResult(CredentialOutcome::Unsupported);
             }
@@ -145,10 +172,10 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         PromptOptions opts;
         opts.requester = deps.requester;
         opts.artifact = deps.artifact;
-        if (const auto mn = deps.record.minLength; mn && *mn > 0) {
+        if (const auto mn = record.minLength; mn && *mn > 0) {
             opts.minLength = static_cast<std::uint32_t>(*mn);
         }
-        if (const auto mx = deps.record.maxLength; mx && *mx > 0) {
+        if (const auto mx = record.maxLength; mx && *mx > 0) {
             opts.maxLength = static_cast<std::uint32_t>(*mx);
         }
         SerializingPrompter gated{deps.serializer, deps.prompter, deps.token, deps.cardKey};
@@ -172,8 +199,7 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // SIGN PIN collected: arm the watchdog and verify+activate on the card.
         deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
         reachedCard = true; // ground truth: the card is now being contacted
-        const auto pin =
-            deps.credentials.activateSigningKey(*session, decidingPlugin, *deps.record.activationKey, *prompt.secret);
+        const auto pin = deps.credentials.activateSigningKey(*session, decidingPlugin, deps.key, *prompt.secret);
         return mapSeamResult(pin);
     }();
 

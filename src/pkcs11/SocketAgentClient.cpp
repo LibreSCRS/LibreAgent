@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,7 +98,17 @@ struct SocketAgentClient::Impl
     // Public-key results are immutable for the life of a card and the loader
     // asks for them per attribute read, so they are cached exactly as the bus
     // client caches them.
-    std::map<std::string, LibreSCRS::Agent::Operations::CertPublicKey> keyCache;
+    // Keyed by the key's identity, the argument every such call names.
+    std::map<LibreSCRS::Agent::KeyIdentityBytes, LibreSCRS::Agent::Operations::CertPublicKey> keyCache;
+    // The keys the certificates of the last listing offer, rebuilt from every
+    // listing the agent answered. A key not among them is one no certificate
+    // offers: the client answers KeyNotFound without asking the agent.
+    std::set<LibreSCRS::Agent::KeyIdentityBytes> offeredKeys;
+
+    [[nodiscard]] bool offers(const LibreSCRS::Agent::KeyIdentityBytes& key) const
+    {
+        return offeredKeys.contains(key);
+    }
 
     // One connection, so one call at a time -- and that is exactly why a
     // presence read must not queue behind one. The module deliberately drops
@@ -196,13 +207,13 @@ struct SocketAgentClient::Impl
         return true;
     }
 
-    std::vector<W::CertInfo> readCertificates(const std::string& card)
+    W::CertListResult readCertificates(const std::string& card)
     {
         // ReadCertificates is an OPERATION, not a call: OpStarted names an op id,
         // the list arrives as an OpResultReady event for that id, and OpFinished
         // closes it. Reading only the first frame would leave two frames in the
         // socket for the next call to mistake for its own.
-        std::vector<W::CertInfo> out;
+        W::CertListResult out;
         const auto started = call(W::ReadCertificates{card}, budgets.publicDataSecs);
         if (!started.has_value())
             return out;
@@ -234,7 +245,7 @@ struct SocketAgentClient::Impl
                 if (ready->op != opId)
                     continue;
                 if (const auto* list = std::get_if<W::CertListResult>(&ready->result))
-                    out = list->certs;
+                    out = *list;
                 continue;
             }
             if (const auto* fin = std::get_if<W::OpFinished>(&decoded->event)) {
@@ -365,6 +376,8 @@ AgentSnapshot SocketAgentClient::snapshot()
     std::map<std::string, const W::CardState*> cardsByHandle;
     for (const auto& c : state->cards)
         cardsByHandle.emplace(c.handle, &c);
+    // This listing replaces what the last one said about every key.
+    std::set<LibreSCRS::Agent::KeyIdentityBytes> offeredKeys;
 
     for (const auto& r : state->readers) {
         ReaderState reader;
@@ -378,16 +391,28 @@ AgentSnapshot SocketAgentClient::snapshot()
         const auto it = cardsByHandle.find(*r.card);
         const W::PreReadAuth preAuth = (it == cardsByHandle.end()) ? W::PreReadAuth::None : it->second->preAuth;
 
-        const auto certs = m_impl->readCertificates(*r.card);
-        for (const auto& e : certs) {
+        const auto listing = m_impl->readCertificates(*r.card);
+        for (const auto& e : listing.certs) {
             NeutralCert cert;
             cert.certId = e.certId;
             cert.keyId = e.keyId;
+            // The key the certificate offers, as the listing's record of it
+            // describes it. cert-info's own canSignPss is not read: the key
+            // record is where that fact lives.
+            if (e.keyIdentity) {
+                const auto record = std::ranges::find(listing.keys, *e.keyIdentity, &W::KeyInfo::keyIdentity);
+                if (record != listing.keys.end()) {
+                    cert.key = NeutralKey{.identity = record->keyIdentity,
+                                          .activationPending = record->activationPending,
+                                          .activatable = record->activatable,
+                                          .canSignPss = record->canSignPss};
+                    offeredKeys.insert(record->keyIdentity);
+                }
+            }
             cert.keyType = e.keyType;
             cert.keyBits = e.keyBits;
             cert.signingCapable = e.signingCapable;
             cert.canDerive = e.canDerive;
-            cert.canSignPss = e.canSignPss;
             cert.keyUsageBits = e.keyUsageBits;
             cert.alwaysAuthenticate = e.alwaysAuthenticate;
             if (const auto sg = e.fields.find("subject"); sg != e.fields.end()) {
@@ -404,6 +429,7 @@ AgentSnapshot SocketAgentClient::snapshot()
         reader.tokenSerial = tokenSerialFor(*r.card);
         snap.readers.push_back(std::move(reader));
     }
+    m_impl->offeredKeys = std::move(offeredKeys);
     {
         const std::lock_guard cache{m_impl->cacheMutex};
         m_impl->cachedSnapshot = snap;
@@ -437,13 +463,18 @@ BytesResult SocketAgentClient::certDer(const std::string& reader, const std::str
     return out;
 }
 
-PublicKeyResult SocketAgentClient::publicKey(const std::string& reader, const std::string& certId,
+PublicKeyResult SocketAgentClient::publicKey(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                              LibreSCRS::Agent::KeyType keyType)
 {
     using LibreSCRS::Agent::KeyType;
     namespace Ops = LibreSCRS::Agent::Operations;
     const std::lock_guard<std::mutex> lock{m_impl->callMutex};
-    if (const auto hit = m_impl->keyCache.find(certId); hit != m_impl->keyCache.end()) {
+    // A key the last listing does not offer: answered here, without asking
+    // the agent -- unless there is no agent to reach at all.
+    if (!m_impl->offers(key)) {
+        return std::unexpected(m_impl->connect() ? Status::KeyNotFound : Status::DeviceRemoved);
+    }
+    if (const auto hit = m_impl->keyCache.find(key); hit != m_impl->keyCache.end()) {
         // The cache holds the key the agent served; a request for another
         // family is answered as an uncached one would be.
         const auto cached = std::holds_alternative<Ops::EcPublicKey>(hit->second) ? KeyType::Ec : KeyType::Rsa;
@@ -454,7 +485,7 @@ PublicKeyResult SocketAgentClient::publicKey(const std::string& reader, const st
 
     if (!m_impl->connect())
         return std::unexpected(Status::DeviceRemoved);
-    const auto reply = m_impl->call(W::PkPublicKey{reader, certId}, m_impl->budgets.publicDataSecs);
+    const auto reply = m_impl->call(W::PkPublicKey{reader, {key.begin(), key.end()}}, m_impl->budgets.publicDataSecs);
     if (!reply.has_value())
         return std::unexpected(Status::DeviceRemoved);
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply))
@@ -462,18 +493,18 @@ PublicKeyResult SocketAgentClient::publicKey(const std::string& reader, const st
     const auto* pk = std::get_if<W::PublicKeyReply>(&*reply);
     if (pk == nullptr)
         return std::unexpected(Status::GeneralError);
-    Ops::CertPublicKey key;
+    Ops::CertPublicKey value;
     if (const auto* rsa = std::get_if<W::RsaPublicKey>(pk); rsa != nullptr && keyType == KeyType::Rsa) {
-        key = Ops::RsaPublicKey{.modulus = rsa->n, .exponent = rsa->e};
+        value = Ops::RsaPublicKey{.modulus = rsa->n, .exponent = rsa->e};
     } else if (const auto* ec = std::get_if<W::EcPublicKey>(pk); ec != nullptr && keyType == KeyType::Ec) {
         // The wire decoder already refused any other curve or width.
-        key = Ops::EcPublicKey{.crv = ec->crv, .x = ec->x, .y = ec->y};
+        value = Ops::EcPublicKey{.crv = ec->crv, .x = ec->x, .y = ec->y};
     } else {
         // The agent's key is not of the family the snapshot reported.
         return std::unexpected(Status::NotSupported);
     }
-    m_impl->keyCache.emplace(certId, key);
-    return key;
+    m_impl->keyCache.emplace(key, value);
+    return value;
 }
 
 LoginResult SocketAgentClient::login(const std::string& reader)
@@ -532,7 +563,7 @@ std::optional<bool> SocketAgentClient::loginActive(const std::string& reader)
     return std::nullopt;
 }
 
-BytesResult SocketAgentClient::signRaw(const std::string& reader, const std::string& certId,
+BytesResult SocketAgentClient::signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                        LibreSCRS::Agent::Mechanism mechanism, std::span<const std::uint8_t> input)
 {
     const std::string_view token = LibreSCRS::Agent::mechanismToken(mechanism);
@@ -545,7 +576,14 @@ BytesResult SocketAgentClient::signRaw(const std::string& reader, const std::str
         out.status = Status::DeviceRemoved;
         return out;
     }
-    auto reply = m_impl->call(W::PkSignRaw{reader, certId, std::string{token}, {input.begin(), input.end()}},
+    // A key the last listing does not offer: answered here, without asking
+    // the agent.
+    if (!m_impl->offers(key)) {
+        out.status = Status::KeyNotFound;
+        return out;
+    }
+    const std::vector<std::uint8_t> keyBytes(key.begin(), key.end());
+    auto reply = m_impl->call(W::PkSignRaw{reader, keyBytes, std::string{token}, {input.begin(), input.end()}},
                               m_impl->budgets.interactiveSecs);
     if (!reply.has_value()) {
         out.status = Status::DeviceRemoved;
@@ -567,7 +605,7 @@ BytesResult SocketAgentClient::signRaw(const std::string& reader, const std::str
     return out;
 }
 
-BytesResult SocketAgentClient::decrypt(const std::string& reader, const std::string& certId,
+BytesResult SocketAgentClient::decrypt(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                        std::span<const std::uint8_t> ciphertext)
 {
     const std::lock_guard<std::mutex> lock{m_impl->callMutex};
@@ -576,9 +614,16 @@ BytesResult SocketAgentClient::decrypt(const std::string& reader, const std::str
         out.status = Status::DeviceRemoved;
         return out;
     }
+    // A key the last listing does not offer: answered here, without asking
+    // the agent.
+    if (!m_impl->offers(key)) {
+        out.status = Status::KeyNotFound;
+        return out;
+    }
+    const std::vector<std::uint8_t> keyBytes(key.begin(), key.end());
     auto reply = m_impl->call(
         W::PkDecrypt{reader,
-                     certId,
+                     keyBytes,
                      std::string{LibreSCRS::Agent::mechanismToken(LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt)},
                      {ciphertext.begin(), ciphertext.end()}},
         m_impl->budgets.interactiveSecs);
@@ -603,7 +648,7 @@ BytesResult SocketAgentClient::decrypt(const std::string& reader, const std::str
     return out;
 }
 
-BytesResult SocketAgentClient::derive(const std::string& reader, const std::string& certId,
+BytesResult SocketAgentClient::derive(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                       std::span<const std::uint8_t> peerPoint)
 {
     const std::lock_guard<std::mutex> lock{m_impl->callMutex};
@@ -612,7 +657,14 @@ BytesResult SocketAgentClient::derive(const std::string& reader, const std::stri
         out.status = Status::DeviceRemoved;
         return out;
     }
-    auto reply = m_impl->call(W::PkDerive{reader, certId, {peerPoint.begin(), peerPoint.end()}},
+    // A key the last listing does not offer: answered here, without asking
+    // the agent.
+    if (!m_impl->offers(key)) {
+        out.status = Status::KeyNotFound;
+        return out;
+    }
+    const std::vector<std::uint8_t> keyBytes(key.begin(), key.end());
+    auto reply = m_impl->call(W::PkDerive{reader, keyBytes, {peerPoint.begin(), peerPoint.end()}},
                               m_impl->budgets.interactiveSecs);
     if (!reply.has_value()) {
         out.status = Status::DeviceRemoved;

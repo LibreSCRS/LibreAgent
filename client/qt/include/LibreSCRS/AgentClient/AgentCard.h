@@ -145,12 +145,17 @@ public:
     ///        @p options carries the wire's only structural mutation option,
     ///        `activateKey` (see `ManagePinOptions`'s doc comment for the
     ///        closed vocabulary and why it has no `extra` pass-through). It
-    ///        is sent ONLY alongside `PinVerb::ActivatePin`; every other verb
-    ///        sends no options at all, regardless of @p options' value.
+    ///        is sent ONLY alongside `PinVerb::ActivatePin` and only when it
+    ///        names a key; every other verb sends no options at all,
+    ///        regardless of @p options' value.
     [[nodiscard]] AgentOperation* managePin(const QString& pinId, PinVerb verb, const ManagePinOptions& options = {});
-    /// @brief Start activating the pending signing key (typed result:
-    ///        `pinResult()`).
-    [[nodiscard]] AgentOperation* activateSigningKey();
+    /// @brief Start activating the signing key @p keyIdentity
+    ///        (`KeyInfo::keyIdentity`, 32 bytes) with the PIN that protects
+    ///        it (typed result: `pinResult()`). A key the card's last listing
+    ///        does not offer, or one the agent cannot activate, is still a
+    ///        valid call: its outcome is `CredentialOutcome::Unsupported`,
+    ///        reached without a prompt.
+    [[nodiscard]] AgentOperation* activateSigningKey(const QByteArray& keyIdentity);
 
 Q_SIGNALS:
     /// @brief A tracked card property changed (capabilities, pre-read auth,

@@ -364,6 +364,13 @@ public:
         return out;
     }
 
+    /// @brief Finish every operation Config::holdOperations kept open
+    ///        (marshaled onto the server thread, where the FakeAgent lives).
+    void releaseOperations()
+    {
+        runOnThread(m_context, [this]() { m_agent->releaseOperations(); });
+    }
+
     /// @brief Read the verbatim Credentials1.ManagePin() verb the fake captured
     ///        (marshaled off the server thread, where the FakeAgent lives). The
     ///        verb is captured before the fake's request-side vocabulary gate
@@ -383,6 +390,13 @@ public:
     {
         QVariantMap out;
         runOnThread(m_context, [this, &out]() { out = m_agent->lastManagePinOptions(); });
+        return out;
+    }
+    /// @brief The key identity the last Credentials1.ActivateSigningKey named.
+    [[nodiscard]] QByteArray lastActivateSigningKey()
+    {
+        QByteArray out;
+        runOnThread(m_context, [this, &out]() { out = m_agent->lastActivateSigningKey(); });
         return out;
     }
 

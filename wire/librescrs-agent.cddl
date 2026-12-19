@@ -51,9 +51,13 @@ pre-read-auth  = &( None: 0, Mrz: 1, Can: 2 )
 op-phase  = &( Created: 0, Connecting: 1, AwaitingConsent: 2, Authenticating: 3,
                Reading: 4, Signing: 5, Timestamping: 6, Done: 7, Queued: 8 )
 op-status = &( Ok: 0, Cancelled: 1, Error: 2 )
-; 21 stable, append-only values — MUST match LibreAgent's
+; 22 stable, append-only values — MUST match LibreAgent's
 ; include/LibreSCRS/Agent/wire/ErrorCode.h.
-; Tolerance (client decode): a value past EntryExpired=20 -- a code a newer
+; KeyNotActive: the key cannot be used until a step this software does not
+; offer for it is completed. It is only the outcome of an asynchronous
+; operation (Sign, SignBatch), decided before any prompt; the synchronous raw
+; operations name their errors in sync-error instead.
+; Tolerance (client decode): a value past KeyNotActive=21 -- a code a newer
 ; agent appended -- decodes through raw (the ORIGINAL tolerance this wire
 ; shipped with; every other numeric enum above/below now follows the same
 ; rule). The client treats it as opaque display/log data and never branches
@@ -63,7 +67,7 @@ error-code = &( None: 0, CardRemoved: 1, CredentialWrong: 2, CredentialBlocked: 
   PrompterError: 8, CapabilityMissing: 9, WatchdogTimeout: 10, KeyNotFound: 11,
   KeyAmbiguous: 12, CertExpiredBlocked: 13, ChainIncomplete: 14, TsaUnreachable: 15,
   SigningEngineError: 16, RateLimited: 17, EngineUnavailable: 18, InvalidDocument: 19,
-  EntryExpired: 20 )
+  EntryExpired: 20, KeyNotActive: 21 )
 
 ; ---- requests (client -> agent) ----
 request  = { req: uint, req-body }
@@ -112,8 +116,11 @@ sign              = ( t: "Sign", card: handle, cert: cert-id, in: fd-index, opts
 sign-batch        = ( t: "SignBatch", card: handle, cert: cert-id, docs: [* batch-document], opts: sign-opts )
 batch-document    = { name: tstr, fdIndex: fd-index }
 ; Pkcs11_1 seam — ALL methods reader-addressed (the canonical Pkcs11_1 interface takes
-; a reader object path + certId; the resolution seams are reader-path-keyed and
-; the login lease is per-token/per-reader-slot). NO PIN args (protected-auth);
+; a reader object path + the key's identity, or the certId to fetch a
+; certificate; the resolution seams are reader-path-keyed and the login lease is
+; per-token/per-reader-slot). A key is named by its key-identity, as the
+; certificate listing reports it; an identity that is not 32 bytes is refused
+; as InvalidRequest before the card is read. NO PIN args (protected-auth);
 ; Login raises the agent prompter on the first cold-lease SignRaw/Decrypt,
 ; and on every SignRaw/Decrypt with a key the card marks for consent per op.
 get-cert-der      = ( t: "GetCertDer", reader: handle, cert: cert-id )   ; public, no consent/lease
@@ -162,9 +169,9 @@ pk-logout         = ( t: "Pkcs11.Logout",    reader: handle )                   
 ; Whether this caller's login on the card in the reader still holds; asking
 ; does not extend it. Sent only to an agent that serves "login-state".
 pk-login-state    = ( t: "Pkcs11.LoginState", reader: handle )                      ; reader-addressed
-pk-public-key     = ( t: "Pkcs11.PublicKey", reader: handle, cert: cert-id )        ; reader-addressed; RSA n/e or EC crv/x/y by the key's type
-pk-sign-raw       = ( t: "Pkcs11.SignRaw",   reader: handle, cert: cert-id, mech: pk-sign-mech, data: bstr )    ; reader-addressed
-pk-decrypt        = ( t: "Pkcs11.Decrypt",   reader: handle, cert: cert-id, mech: pk-decrypt-mech, data: bstr ) ; reader-addressed
+pk-public-key     = ( t: "Pkcs11.PublicKey", reader: handle, key: key-identity )    ; reader-addressed; RSA n/e or EC crv/x/y by the key's type
+pk-sign-raw       = ( t: "Pkcs11.SignRaw",   reader: handle, key: key-identity, mech: pk-sign-mech, data: bstr )    ; reader-addressed
+pk-decrypt        = ( t: "Pkcs11.Decrypt",   reader: handle, key: key-identity, mech: pk-decrypt-mech, data: bstr ) ; reader-addressed
 ; mech names the exact primitive and is required: a tolerant decoder skips
 ; keys it does not know, so a mechanism added later would otherwise run on an
 ; older agent as whatever it ran before. rsa-pkcs: the caller's complete
@@ -183,7 +190,7 @@ pk-decrypt        = ( t: "Pkcs11.Decrypt",   reader: handle, cert: cert-id, mech
 ; 48 or 64 bytes -- with MGF1 over the same hash and a salt as long as the
 ; digest (CKM_RSA_PKCS_PSS with those parameters). Each is refused
 ; (InvalidRequest, before any prompt) for a key that is not RSA, for a key
-; whose cert-info canSignPss is false, for an input of any other length, and
+; whose key-info canSignPss is false, for an input of any other length, and
 ; for a modulus too short for the hash (fewer than 2 * digest + 2 bytes).
 pk-sign-mech    = "rsa-pkcs" / "sha256-rsa-pkcs" / "ecdsa" / "rsa-pss-sha256" / "rsa-pss-sha384" / "rsa-pss-sha512"
 pk-decrypt-mech = "rsa-pkcs"
@@ -196,7 +203,7 @@ pk-decrypt-mech = "rsa-pkcs"
 ; drops the connection on this unknown tag. A key-derivation variant arrives
 ; as a request tag of its own behind a token of its own -- never as an extra
 ; key here, which an older agent would skip and answer raw Z.
-pk-derive         = ( t: "Pkcs11.Derive",    reader: handle, cert: cert-id, data: bstr )   ; reader-addressed
+pk-derive         = ( t: "Pkcs11.Derive",    reader: handle, key: key-identity, data: bstr )   ; reader-addressed
 ; Credentials1 seam — PIN/signing-key lifecycle. Gated behind the "credentials"
 ; hello-ack feature token (see hello-ack) and the PinManagement capability bit.
 list-credentials     = ( t: "ListCredentials",    card: handle )
@@ -204,12 +211,19 @@ list-credentials     = ( t: "ListCredentials",    card: handle )
 ; from the most recent listing of this card; ids resolve against the
 ; agent's per-card snapshot regardless of which connection produced
 ; it. The agent never lists implicitly inside a mutation. activateKey
-; is legal only with verb "activate_pin" (InvalidRequest otherwise);
-; the closed option set is structural here (no open options container);
-; unrecognized EXTRA map keys follow the wire-wide tolerant decode.
+; names the key to activate with the PIN's new value, by its identity; it is
+; legal only with verb "activate_pin" and only for a key in the addressed
+; record's `protects`, and must be 32 bytes (InvalidRequest otherwise, decided
+; on the snapshot of the last listing without reading the card; an unknown
+; pinId is UnknownCredential). A bool here is a malformed frame: the
+; connection is closed without a reply. The closed option set is structural
+; here (no open options container); unrecognized EXTRA map keys follow the
+; wire-wide tolerant decode.
+; activate-signing-key names its key the same way. A key the last listing does
+; not know is still a valid call: its outcome is "unsupported", with no prompt.
 manage-pin           = ( t: "ManagePin",          card: handle, pinId: tstr,
-                         verb: cred-verb, ? activateKey: bool )
-activate-signing-key = ( t: "ActivateSigningKey", card: handle )
+                         verb: cred-verb, ? activateKey: key-identity )
+activate-signing-key = ( t: "ActivateSigningKey", card: handle, key: key-identity )
 cred-verb = "change" / "unblock" / "activate_pin"
 ; Card-independent, synchronous visible-signature layout preview -- no
 ; card, no Operation object (unlike every request above). x/y/width/height
@@ -384,7 +398,12 @@ reply-ok = ( hello-ack // op-started // state // cert-list // cert-der // public
 ; lockstep, so an append to one without the other fails closed. The token
 ; ec-keys means EC keys end to end: cert-info key facts, the EC public-key arm,
 ; the required mech on raw sign and decrypt, and Pkcs11.Derive. The token
-; login-state means Pkcs11.LoginState is served.
+; login-state means Pkcs11.LoginState is served. The token key-identity means
+; keys are addressed by their identity: cert-info pairing and keyIdentity, the
+; keys part of the certificate listing, the raw operations and key activation
+; by key-identity, and a pinId derived from the PIN's identity on the card. A
+; client that does not see it knows, before its first call, that the agent was
+; not built from the client's pinned release.
 ;   "credentials"
 ;   "card-type"
 ;   "token-info"
@@ -394,11 +413,12 @@ reply-ok = ( hello-ack // op-started // state // cert-list // cert-der // public
 ;   "batch-sign"
 ;   "ec-keys"
 ;   "login-state"
+;   "key-identity"
 hello-ack     = ( kind: "HelloAck", agentVer: tstr, features: [* tstr] )   ; agentVer<->Manager1.Version; features<->Manager1.Features
 op-started    = ( op: uint )    ; async op id (ReadIdentity/GetPhoto/ReadCertificates/ReadTokenInfo/Sign/SignBatch/
                                 ;   ListCredentials/ManagePin/ActivateSigningKey)
 state         = ( readers: [* reader-state], cards: [* card-state] )
-cert-list     = ( certs: [* cert-info] )
+cert-list     = ( certs: [* cert-info], keys: [* key-info] )
 cert-der      = ( der: bstr )
 public-key    = ( kty: "RSA", n: bstr, e: bstr //             ; RSA: modulus + public exponent (served)
                   kty: "EC",  crv: tstr, x: bstr, y: bstr )   ; EC: "P-256"/"P-384"/"P-521", x and y ceil(bits/8) bytes each, left-padded; a client refuses any other curve or width
@@ -492,12 +512,13 @@ reader-interface = "unknown" / "contact" / "contactless"
 ; both degrade to empty strings, never a decode failure.
 card-state   = { handle: handle, reader: handle, caps: capabilities, preAuth: pre-read-auth,
                  ? cardType: tstr, ? atr: tstr }
-; Mirror the canonical Certificates1.Result a(sba{sa{s(ssv)}}uasasubaysub) grouped
+; Mirror the canonical Certificates1.Result a(sba{sa{s(ssv)}}uasasubaysubsay) grouped
 ; shape — grouped fields (group -> field -> [labelKey, labelFallback, value]) plus
 ; keyUsageBits, ekus, chainSubjectCns, trustStatus, alwaysAuthenticate, keyId,
-; keyType, keyBits, canDerive. No DER on the wire. canSignPss is this wire's
-; alone: the bus leaves that structure as it is and answers the same question
-; through Pkcs11_1.PssCertificates.
+; keyType, keyBits, canDerive, pairing, keyIdentity. No DER on the wire.
+; canSignPss exists on this wire only; the bus carries no counterpart. The
+; bus carries a certificate that names no key as an empty keyIdentity `ay`,
+; where this wire leaves the key out.
 ; `fields` group keys (dict-key growth is lawful and append-only on this
 ; map): subject | issuer | validity | publicKey | cert | ext |
 ; basicConstraints | san | ian | crlDp | aia | certificatePolicies | eku |
@@ -572,13 +593,48 @@ card-state   = { handle: handle, reader: handle, caps: capabilities, preAuth: pr
 ; (pk-sign-mech) with this key -- an RSA key on a card whose plugin pads the
 ; block; false for every other key. Required, like every key of this map: a
 ; client refuses an entry without it rather than reading "absent" as false.
+; For a certificate that names no key, keyType and keyBits come from the
+; certificate's own public key, canDerive, canSignPss and alwaysAuthenticate
+; are false, and keyId is derived as above.
+; pairing: how the certificate is tied to a key on the card -- "proven" (a
+; public key the card gives independently equals the certificate's),
+; "cardDeclared" (the card has no independent public key; the pair is the one
+; the card declares), "keyMismatch" (an independent public key exists and
+; differs; for display only, no key on offer) or "noKey". Only "proven" and
+; "cardDeclared" offer a key. Required. Tolerance (client decode): a token
+; this client does not know reads as "noKey" -- never as a key on offer.
+; keyIdentity: present if and only if the pairing offers a key and the agent
+; resolved exactly one agreeing key for the certificate; a client names the
+; certificate's key only when it is present.
 cert-info    = { certId: cert-id, signingCapable: bool,
                  fields: { * tstr => { * tstr => cert-field } },
                  keyUsageBits: uint, ekus: [* tstr], chainSubjectCns: [* tstr], trustStatus: uint,
                  alwaysAuthenticate: bool,
                  keyId: bstr, keyType: key-type, keyBits: uint, canDerive: bool,
-                 canSignPss: bool }
+                 canSignPss: bool,
+                 pairing: cert-pairing, ? keyIdentity: key-identity }
 key-type     = "RSA" / "EC" / "OTHER"
+key-identity   = bstr .size 32            ; SHA-256 of the key's canonical SubjectPublicKeyInfo
+cert-pairing   = "noKey" / "proven" / "cardDeclared" / "keyMismatch"
+; Tolerance (client decode): a key-protection token this client does not know
+; reads as "unknown".
+key-protection = "unknown" / "none" / "pin"
+; One record per key the card describes, in `keys` next to the certificates.
+; protection says what guards the key; pinId, present if and only if
+; protection is "pin", names its PIN as a cred-record id. activationPending:
+; the card reports the key is not yet usable (true is what the card said;
+; false is not proof). activatable: the agent can activate the key, and some
+; certificate of the same listing names it -- a key no certificate names is
+; still described, with activatable false. The guidance pair, when present,
+; says what the holder must do to activate a key the agent cannot. cardId: the
+; card's own iD of the key -- never an identity: two cards, or two objects,
+; may share it.
+key-info = { keyIdentity: key-identity, label: tstr, keyType: key-type, keyBits: uint,
+             canSign: bool, canDecipher: bool, canDerive: bool, canSignPss: bool,
+             alwaysAuthenticate: bool, protection: key-protection, ? pinId: tstr,
+             activationPending: bool, activatable: bool,
+             ? activationGuidanceKey: tstr, ? activationGuidanceFallback: tstr,
+             cardId: bstr }
 cert-field   = [ labelKey: tstr, labelFallback: tstr, value: tstr ]   ; (ssv): value is UTF-8
 
 ; ---- events (agent -> client, unsolicited) ----
@@ -673,7 +729,7 @@ op-result = identity-result / photo-result / cert-list-result / sign-result / si
 identity-result  = { kind: "Identity",     fields: { * tstr => { * tstr => id-field } } }
 id-field         = [ labelKey: tstr, labelFallback: tstr, type: tstr, value: tstr / bstr ]
 photo-result     = { kind: "Photo",        photos: [* { key: tstr, fd: fd-index }] }  ; key = "group:field"
-cert-list-result = { kind: "Certificates", certs: [* cert-info] }
+cert-list-result = { kind: "Certificates", certs: [* cert-info], keys: [* key-info] }
 sign-result      = { kind: "Sign",         artifact: fd-index, meta: sign-meta }
 ; The RESOLVED forms, never the requested ones: a result reports what was
 ; actually produced, so "auto" can never appear here.
@@ -703,7 +759,10 @@ sign-batch-row    = { displayName: tstr, artifact: fd-index, meta: sign-meta, er
 ; above removes the D-Bus late-subscribe race that justifies it.
 credentials-result = { kind: "Credentials", result: cred-result,
                        records: [* cred-record] }
-cred-result = { outcome: cred-outcome, ? retriesLeft: uint, blocked: bool }
+; pinStateAfter: the PIN's state once the attempt is over, when the agent
+; knows it.
+cred-result = { outcome: cred-outcome, ? retriesLeft: uint, blocked: bool,
+                ? pinStateAfter: cred-state }
 ; Tolerance (client decode): cred-outcome is a TEXT-token enum, exactly like
 ; sync-error above -- an unrecognised token DEGRADES AT DECODE to
 ; "unspecified" instead of failing the cred-result (and thus the whole
@@ -711,15 +770,17 @@ cred-result = { outcome: cred-outcome, ? retriesLeft: uint, blocked: bool }
 cred-outcome = "unspecified" / "ok" / "userCancelled" / "missingFields" /
                "invalidPin" / "blocked" / "pluginError" / "unsupported" /
                "keyActivationFailed" / "cardRemoved" / "entryExpired"
+; id: the pinId, derived from the PIN's identity on the card. protects: the
+; keys of `keys` this PIN guards, by identity. activatable: the agent can
+; activate the PIN and at least one key it protects is on offer. unblockedBy:
+; the pinId of the PIN that unblocks this one, present if and only if
+; unblockable. A key's own activation state is on its key-info.
 cred-record = { id: tstr, label: tstr, kind: cred-kind, state: cred-state,
                 ? retriesLeft: uint, ? retriesMax: uint, ? usesLeft: uint,
                 ? usesMax: uint, ? unblocksLeft: uint,
-                canChange: bool, unblockable: bool,
-                activatable: bool, keyActivationPending: bool,
-                keyActivatable: bool, recovery: cred-recovery,
-                ? blockedGuidanceKey: tstr, ? blockedGuidanceFallback: tstr,
-                ? keyActivationGuidanceKey: tstr,
-                ? keyActivationGuidanceFallback: tstr }
+                canChange: bool, unblockable: bool, activatable: bool,
+                recovery: cred-recovery, protects: [* key-identity], ? unblockedBy: tstr,
+                ? blockedGuidanceKey: tstr, ? blockedGuidanceFallback: tstr }
 cred-kind      = "user" / "sign" / "puk" / "can" / "unknown"
 cred-state     = "unknown" / "transport" / "operational" / "needsChange" / "blocked"
 cred-recovery  = "unknown" / "holderViaPuk" / "issuerProcess" / "none"

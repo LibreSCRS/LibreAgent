@@ -537,7 +537,8 @@ TEST_F(OperationLauncherTest, AManagePinGetsEveryDependency)
     auto deps = launcher->depsFor(
         holder.get(), target,
         OperationLauncher::ManagePin{
-            .request = PinManageRequest{.cardKey = kCardKey, .pinId = "pin-1", .verb = "change", .activateKey = false},
+            .request =
+                PinManageRequest{.cardKey = kCardKey, .pinId = "pin-1", .verb = "change", .activateKey = std::nullopt},
             .snapshot = snapshot,
         });
     auto& [dHolder, dCardViews, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey,
@@ -564,9 +565,11 @@ TEST_F(OperationLauncherTest, AnActivateSigningKeyGetsEveryDependency)
 {
     auto holder = makeHolder();
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
-    auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ActivateSigningKey{});
+    LibreSCRS::Plugin::KeyId key;
+    key.bytes.fill(0x4B);
+    auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ActivateSigningKey{.key = key});
     auto& [dHolder, dCardViews, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey,
-           dReaderName, dRequester, dArtifact, dRefusalGeneration] = deps;
+           dReaderName, dRequester, dArtifact, dRefusalGeneration, dKey] = deps;
     EXPECT_EQ(dHolder, holder.get());
     EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dCredentials, credentials.get());
@@ -580,6 +583,7 @@ TEST_F(OperationLauncherTest, AnActivateSigningKeyGetsEveryDependency)
     EXPECT_EQ(dReaderName, kReader);
     EXPECT_EQ(dRequester, "firefox");
     EXPECT_EQ(dArtifact, Artifact::kCredentials);
+    EXPECT_EQ(dKey, key) << "the key the request names";
 }
 
 // --- seams -------------------------------------------------------------------

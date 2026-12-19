@@ -49,7 +49,12 @@ struct FakeCredentialManager final : CredentialManager
     [[nodiscard]] CredentialListing list(const CardView&) override
     {
         calls.push_back(Call::List);
-        return {listResult, listKeys};
+        // Every scripted key is on offer, decided by no plugin.
+        std::vector<ListingKey> keys;
+        for (const auto& key : listKeys) {
+            keys.push_back(ListingKey{.record = key, .offered = true, .pluginId = {}});
+        }
+        return {listResult, std::move(keys)};
     }
     [[nodiscard]] LibreSCRS::Plugin::PINResult
     changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList& plugins, const LibreSCRS::Plugin::PinId& pin,

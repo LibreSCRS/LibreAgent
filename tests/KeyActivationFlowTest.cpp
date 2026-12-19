@@ -85,22 +85,32 @@ public:
     std::vector<std::uint32_t> phases;
 };
 
-// A signing-key credential as the list flow would have produced it. keyActivatable
-// is the capability gate: false means the card cannot activate its signing key, so
-// the flow must answer Unsupported WITHOUT ever raising a PIN prompt.
-CredentialRecord makeSignRecord(const CardScenarios::CardScenario& card, bool keyActivatable)
+// The listing of a card whose PIN protects one key, as the list flow would
+// have produced it. The key's activatable is the capability gate: false means
+// the card cannot activate it, so the flow must answer Unsupported WITHOUT
+// ever raising a PIN prompt.
+CredentialSnapshot makeSignSnapshot(const CardScenarios::CardScenario& card, bool keyActivatable,
+                                    LibreSCRS::Plugin::KeyId key)
 {
     CredentialRecord r;
     r.pin = card.pin;
-    r.activationKey = card.key;
     r.id = "0x92@app";
     r.kind = "sign";
     r.label = "Qualified Signature PIN";
     r.state = "operational";
     r.minLength = 4;
     r.maxLength = 8;
-    r.keyActivatable = keyActivatable;
-    return r;
+    r.protects = {key.bytes};
+    CredentialSnapshot snapshot;
+    snapshot.records.push_back(std::move(r));
+    snapshot.keys.push_back(CredentialKey{.id = key, .activatable = keyActivatable, .pluginId = {}});
+    snapshot.version = 1;
+    return snapshot;
+}
+
+CredentialSnapshot makeSignSnapshot(const CardScenarios::CardScenario& card, bool keyActivatable)
+{
+    return makeSignSnapshot(card, keyActivatable, card.key);
 }
 
 struct Harness
@@ -128,7 +138,9 @@ struct Harness
     LibreSCRS::CancelSource source;
     std::string cardKey = "card-A";
 
-    CredentialRecord record = makeSignRecord(card, /*keyActivatable=*/true);
+    std::optional<CredentialSnapshot> snapshot = makeSignSnapshot(card, /*keyActivatable=*/true);
+    // The key the request names.
+    LibreSCRS::Plugin::KeyId key = card.key;
 
     Harness()
     {
@@ -166,7 +178,8 @@ struct Harness
             .snapshotCache = snapshotCache,
             .cardReadCache = cardReadCache,
             .phaseSink = phaseSink,
-            .record = record,
+            .snapshot = snapshot,
+            .key = key,
             .cardKey = "card-A",
             .requester = "test-client",
             .reader = "FakeReader",
@@ -199,35 +212,43 @@ bool calledSeam(const FakeCredentialManager& c)
 
 } // namespace
 
-// (1) Capability gate: a record that is not keyActivatable answers Unsupported
+// (1) Capability gate: a key the listing says cannot be activated answers Unsupported
 // and NEVER prompts (prompt-before-capability is forbidden) — nor touches the
 // seam.
 TEST(KeyActivationFlow, NotActivatableAnswersUnsupportedWithoutPrompting)
 {
     Harness h;
-    h.record = makeSignRecord(h.card, /*keyActivatable=*/false);
+    h.snapshot = makeSignSnapshot(h.card, /*keyActivatable=*/false);
 
     const auto result = h.run();
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
-    EXPECT_FALSE(promptedForPin(h.prompter)) << "must not prompt when the record is not keyActivatable";
-    EXPECT_FALSE(calledSeam(h.credentials)) << "must not reach the seam when the record is not keyActivatable";
+    EXPECT_FALSE(promptedForPin(h.prompter)) << "must not prompt for a key that cannot be activated";
+    EXPECT_FALSE(calledSeam(h.credentials)) << "must not reach the seam for a key that cannot be activated";
 }
 
-// (1b) A record that names no key has nothing to activate, whatever its flag
-// says: Unsupported, no prompt, and nothing reaches the card.
-TEST(KeyActivationFlow, RecordNamingNoKeyAnswersUnsupportedWithoutPrompting)
+// (1b) A key the last listing does not know is still a valid request: it is
+// answered Unsupported, with no prompt and without reading the card. So is
+// every key when no listing ran at all.
+TEST(KeyActivationFlow, UnknownKeyIsUnsupportedWithoutPrompt)
 {
-    Harness h;
-    h.record.activationKey.reset();
-    h.seedCaches();
+    for (const bool listed : {true, false}) {
+        Harness h;
+        h.key.bytes.fill(0x5A);
+        if (!listed) {
+            h.key = h.card.key;
+            h.snapshot.reset();
+        }
+        h.seedCaches();
 
-    const auto result = h.run();
+        const auto result = h.run();
 
-    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
-    EXPECT_FALSE(promptedForPin(h.prompter)) << "must not prompt for a PIN no key waits for";
-    EXPECT_FALSE(calledSeam(h.credentials));
-    EXPECT_TRUE(h.snapshotPresent()) << "no card contact, so nothing is invalidated";
+        EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported) << "listed=" << listed;
+        EXPECT_FALSE(promptedForPin(h.prompter)) << "must not prompt for a key the listing does not know";
+        EXPECT_FALSE(calledSeam(h.credentials));
+        EXPECT_TRUE(h.cardViews.reads.empty()) << "the card is not read for a key nobody listed";
+        EXPECT_TRUE(h.snapshotPresent()) << "no card contact, so nothing is invalidated";
+    }
 }
 
 // (2) LM base default (no plugin overrides activateSigningKey): keyActivatable,
@@ -247,7 +268,7 @@ TEST(KeyActivationFlow, SeamUnsupportedPassesThrough)
 }
 
 // (3) A plugin that activates: outcome Ok; the collected SIGN PIN is exactly
-// what reached the seam, for the key the record names.
+// what reached the seam, for the key the request names.
 TEST(KeyActivationFlow, SeamOkPassesThrough)
 {
     Harness h;
@@ -260,7 +281,7 @@ TEST(KeyActivationFlow, SeamOkPassesThrough)
     EXPECT_EQ(h.credentials.lastSignPin, LibreSCRS::Secure::String{"1234"})
         << "the prompted SIGN PIN must be the exact secret handed to activateSigningKey";
     EXPECT_EQ(h.credentials.lastKey, std::optional{h.card.key})
-        << "the activation names the key of the record, not one the seam picks";
+        << "the activation names the key of the request, not one the seam picks";
 }
 
 // (4) Wrong SIGN PIN: retriesLeft rides the result and is attributed to the PIN
@@ -364,7 +385,10 @@ TEST(KeyActivationFlow, ReachingTheSeamInvalidatesCaches)
 TEST(KeyActivationFlow, AKeyTheCardDoesNotOfferIsUnsupportedWithoutPrompting)
 {
     Harness h;
-    h.record.activationKey->bytes.fill(0x5A);
+    LibreSCRS::Plugin::KeyId unoffered;
+    unoffered.bytes.fill(0x5A);
+    h.snapshot = makeSignSnapshot(h.card, /*keyActivatable=*/true, unoffered);
+    h.key = unoffered;
     h.seedCaches();
 
     const auto result = h.run();
@@ -386,7 +410,8 @@ TEST(KeyActivationFlow, ActivationGoesOnlyToThePluginThatDecidesForTheKey)
     Harness h;
     h.card = Scenarios::decidingPluginAnswersUnsupported();
     h.candidates = h.card.candidates();
-    h.record = makeSignRecord(h.card, /*keyActivatable=*/true);
+    h.snapshot = makeSignSnapshot(h.card, /*keyActivatable=*/true);
+    h.key = h.card.key;
     h.prompter.pinResult =
         PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kTransportValue}}, ""};
     LmCredentialManager realSeam;
@@ -431,21 +456,40 @@ const std::vector<Scenarios::NamedScenario> kSecureMessagingModes{
     {"channelAnnouncedNeverRaised", &channelAnnouncedNeverRaised},
 };
 
-// The record of the key's PIN as the list flow makes it of @p card.
-CredentialRecord listedRecordOfTheKey(const Scenarios::CardScenario& card)
+// The listing of @p card as the list flow makes it.
+CredentialSnapshot listingOf(const Scenarios::CardScenario& card)
 {
     const auto view =
         resolveCardView(*card.session, card.candidates(), CardViewPurpose::PinManagement, LibreSCRS::CancelToken{});
     const auto listing = LmCredentialManager{}.list(*view);
-    auto records = toCredentialRecords(listing.entries, listing.keys);
-    recordDecisions(records, *view);
-    for (auto& record : records) {
-        if (record.pin == card.pin) {
-            return record;
+    CredentialSnapshot snapshot;
+    snapshot.records = toCredentialRecords(listing.entries, listing.keys);
+    snapshot.keys = toCredentialKeys(listing.keys);
+    recordDecisions(snapshot.records, *view);
+    snapshot.version = 1;
+    return snapshot;
+}
+
+// What the listing says of the key of @p card.
+const CredentialKey* listedKey(const CredentialSnapshot& snapshot, const Scenarios::CardScenario& card)
+{
+    for (const auto& key : snapshot.keys) {
+        if (key.id == card.key) {
+            return &key;
         }
     }
-    ADD_FAILURE() << "the key's PIN is not listed";
-    return {};
+    return nullptr;
+}
+
+// The record of the PIN of the key of @p card in its listing.
+const CredentialRecord* listedPin(const CredentialSnapshot& snapshot, const Scenarios::CardScenario& card)
+{
+    for (const auto& record : snapshot.records) {
+        if (record.pin == card.pin) {
+            return &record;
+        }
+    }
+    return nullptr;
 }
 
 class KeyActivationUnderSecureMessaging : public ::testing::TestWithParam<CardScenarios::NamedScenario>
@@ -459,9 +503,13 @@ TEST_P(KeyActivationUnderSecureMessaging, TheActivationIsTheOnlyCommandAndGoesTo
     h.card = GetParam().make();
     Scenarios::Detail::keyWaitsForActivation(h.card, true);
     h.candidates = h.card.candidates();
-    h.record = listedRecordOfTheKey(h.card);
-    ASSERT_TRUE(h.record.keyActivatable) << "the listing offers the activation it then runs";
-    ASSERT_EQ(h.record.activationKey, std::optional{h.card.key});
+    h.snapshot = listingOf(h.card);
+    h.key = h.card.key;
+    const CredentialKey* key = listedKey(*h.snapshot, h.card);
+    ASSERT_NE(key, nullptr) << "the listing describes the key";
+    ASSERT_TRUE(key->activatable) << "the listing offers the activation it then runs";
+    ASSERT_NE(listedPin(*h.snapshot, h.card), nullptr);
+    ASSERT_EQ(listedPin(*h.snapshot, h.card)->protects, std::vector{h.card.key.bytes});
     h.prompter.pinResult =
         PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kPinValue}}, ""};
     LmCredentialManager realSeam;
@@ -481,9 +529,9 @@ TEST_P(KeyActivationUnderSecureMessaging, TheActivationIsTheOnlyCommandAndGoesTo
     EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1U);
     EXPECT_TRUE(h.card.card->log.calls("scripted-second").empty())
         << describe(h.card.card->log.calls("scripted-second"));
-    const auto key = h.card.publishedKey(h.card.key);
-    ASSERT_TRUE(key.has_value());
-    EXPECT_FALSE(key->activationPending) << "the key of the card is active now";
+    const auto published = h.card.publishedKey(h.card.key);
+    ASSERT_TRUE(published.has_value());
+    EXPECT_FALSE(published->activationPending) << "the key of the card is active now";
 }
 
 INSTANTIATE_TEST_SUITE_P(EveryWay, KeyActivationUnderSecureMessaging, ::testing::ValuesIn(kSecureMessagingModes),
@@ -502,9 +550,12 @@ TEST(KeyActivationFlow, SecureMessagingThatCameUpAfterThePlainListingReadsNoList
         h.card = Scenarios::Detail::twoPluginCard();
         Scenarios::Detail::keyWaitsForActivation(h.card, true);
         h.candidates = h.card.candidates();
-        h.record = listedRecordOfTheKey(h.card);
-        ASSERT_FALSE(h.record.listedUnderSecureMessaging) << "the listing ran in plain";
-        ASSERT_TRUE(h.record.keyActivatable);
+        h.snapshot = listingOf(h.card);
+        h.key = h.card.key;
+        ASSERT_NE(listedPin(*h.snapshot, h.card), nullptr);
+        ASSERT_FALSE(listedPin(*h.snapshot, h.card)->listedUnderSecureMessaging) << "the listing ran in plain";
+        ASSERT_NE(listedKey(*h.snapshot, h.card), nullptr);
+        ASSERT_TRUE(listedKey(*h.snapshot, h.card)->activatable);
         if (standIn) {
             LibreSCRS::SmartCard::Testing::installStandInChannel(
                 *h.card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);

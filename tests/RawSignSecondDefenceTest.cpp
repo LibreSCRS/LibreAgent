@@ -17,13 +17,13 @@
 #include <LibreSCRS/Agent/util/HexEncode.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include <LibreSCRS/Agent/value/SyncErrorTaxonomy.h>
-#include "operations/LmRawCrypto.h" // bindLmRawCrypto
+#include "operations/CardView.h"    // resolveCardView
+#include "operations/LmRawCrypto.h" // bindLmRawCrypto, signRaw
 #include "operations/RawCryptoFlow.h"
 #include "fakes/CardScenarios.h"
 #include "fakes/FakeCardViewSource.h"
 #include "fakes/FakeLogSink.h"
 #include "fakes/ScriptedCardPlugin.h"
-#include "util/Sha256Hex.h"
 
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Logging.h>
@@ -123,7 +123,7 @@ struct SigningRun
             .phaseSink = phaseSink,
             .cardKey = "card-A",
             .requester = "test-client",
-            .certId = sha256Hex(s.certificate),
+            .key = s.key,
             .token = source.token(),
             .anyPinVerified = [this] { return !lease.empty(); },
             .isPinVerified = [this](const std::string& pinId) { return lease.contains(pinId); },
@@ -262,6 +262,46 @@ TEST(RawSignSecondDefence, VerifierKeyMustHashToTheRequestedIdentity)
     EXPECT_FALSE(run.lease.contains(run.keyPinId()));
     EXPECT_EQ(run.cleared, std::vector<std::string>{run.keyPinId()});
     EXPECT_EQ(errorLines(sink).size(), 1U);
+}
+
+// The signature is checked against the key identity the client sent, as it
+// came: the certificate's own record of which key it pairs with plays no part.
+// A certificate that names another key, or none, does not stop the signature
+// of the named key; a request that named another key is refused although the
+// certificate names the card's key.
+TEST(RawSignSecondDefence, RawSignVerifiesAgainstTheKeyIdentityTheClientSent)
+{
+    SigningRun run{S::operationalPinActiveKey()};
+    const auto view =
+        resolveCardView(*run.s.session, run.s.candidates(), CardViewPurpose::KeyUse, LibreSCRS::CancelToken{});
+    ASSERT_NE(view, nullptr);
+    const auto resolved = view->resolveByKey(run.s.key);
+    ASSERT_TRUE(resolved.has_value());
+    const LibreSCRS::Secure::String pin{std::string{S::kPinValue}};
+    LibreSCRS::Plugin::KeyId other;
+    other.bytes.fill(0x77);
+    ASSERT_NE(other, run.s.key);
+
+    ResolvedKey misfiled = *resolved;
+    misfiled.certificate.key = other;
+    EXPECT_EQ(
+        signRaw(run.s.key, misfiled, Mechanism::EcdsaSign, kDigest, &pin, *run.s.session, LibreSCRS::CancelToken{})
+            .status,
+        RawCryptoStatus::Ok)
+        << "a certificate that names another key";
+    misfiled.certificate.key.reset();
+    EXPECT_EQ(
+        signRaw(run.s.key, misfiled, Mechanism::EcdsaSign, kDigest, &pin, *run.s.session, LibreSCRS::CancelToken{})
+            .status,
+        RawCryptoStatus::Ok)
+        << "a certificate that names no key";
+
+    const auto signsBefore = run.signCalls();
+    const auto refused =
+        signRaw(other, *resolved, Mechanism::EcdsaSign, kDigest, &pin, *run.s.session, LibreSCRS::CancelToken{});
+    EXPECT_EQ(refused.status, RawCryptoStatus::KeyMismatch) << "the request named another key";
+    EXPECT_TRUE(refused.bytes.empty());
+    EXPECT_EQ(run.signCalls(), signsBefore + 1) << "the card signed once, and the result was not returned";
 }
 
 // A plugin that notices the mismatch itself and says KeyMismatch gets the

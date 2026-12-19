@@ -30,6 +30,8 @@ namespace {
 constexpr const char* kReader = "/org/librescrs/Agent/reader/0";
 const ObjectId kCard{7}; // the card's opaque per-insertion ObjectId
 constexpr const char* kCertId = "abc123";
+// The key the raw operations name, by its identity (32 bytes).
+const std::vector<std::uint8_t> kKey(32, 0x6B);
 const std::vector<std::uint8_t> kInput{0x01, 0x02, 0x03};
 
 Pkcs11Broker::Caller appCaller()
@@ -57,25 +59,24 @@ struct Harness
                 certDerSeam([](const std::string&, const std::string&) -> std::optional<std::vector<std::uint8_t>> {
                     return std::vector<std::uint8_t>{};
                 }),
-            .publicKey = publicKeySeam([](const std::string&, const std::string&)
+            .publicKey = publicKeySeam([](const std::string&, const KeyIdentityBytes&)
                                            -> std::expected<Pkcs11Broker::PublicKey, Pkcs11Broker::CryptoOutcome> {
                 return Pkcs11Broker::PublicKey{
                     Operations::RsaPublicKey{.modulus = {0xAB}, .exponent = {0x01, 0x00, 0x01}}};
             }),
             .login = loginSeam([](const std::string&) { return Pkcs11Broker::LoginOutcome::Ok; }),
-            .signRaw = cryptoSeam([this](const std::string&, const std::string&, std::span<const std::uint8_t>,
+            .signRaw = cryptoSeam([this](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                          const std::string&, const Pkcs11Broker::LeasePinState& pinState) {
                 if (onSign) {
                     onSign(pinState);
                 }
                 return Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::Ok, {'S'}};
             }),
-            .decrypt = cryptoSeam([](const std::string&, const std::string&, std::span<const std::uint8_t>,
+            .decrypt = cryptoSeam([](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
                                      const std::string&, const Pkcs11Broker::LeasePinState&) {
                 return Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::Ok, {'P'}};
             }),
             .resolveCardKey = [this](const std::string&) { return cardKey; },
-            .cachedCertificates = [](const std::string&) { return std::nullopt; },
             .now = [this]() { return clockNow; },
         }};
     }
@@ -83,7 +84,7 @@ struct Harness
     [[nodiscard]] bool signOk(Pkcs11Broker& obj)
     {
         try {
-            static_cast<void>(callSignRaw(obj, kReader, kCertId, kInput, appCaller()));
+            static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
             return true;
         } catch (Pkcs11Broker::CryptoOutcome&) {
             return false;

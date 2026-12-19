@@ -8,6 +8,7 @@
 // rather than re-implementing canonical encoding.
 #include "wire/ClientCodec.h"
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h> // the NIST curve table
 
 #include <cstddef>
@@ -175,6 +176,19 @@ public:
             return 0.0;
         }
         return *v;
+    }
+    std::optional<Bytes> optBytes(std::string_view k)
+    {
+        const auto it = m_m.find(k);
+        if (it == m_m.end()) {
+            return std::nullopt;
+        }
+        const auto* b = it->second.asBytes();
+        if (b == nullptr) {
+            m_ok = false;
+            return std::nullopt;
+        }
+        return *b;
     }
     Bytes bytes(std::string_view k)
     {
@@ -431,6 +445,39 @@ std::optional<CertField> decodeCertField(const Array& a)
     return CertField{*labelKey, *labelFallback, *value};
 }
 
+// An optional key identity: absent stays absent; present, it must be exactly
+// 32 bytes or the record is malformed (@p ok cleared).
+std::optional<KeyIdentityBytes> optKeyIdentity(const std::optional<Bytes>& raw, bool& ok)
+{
+    if (!raw) {
+        return std::nullopt;
+    }
+    auto id = keyIdentityFrom(*raw);
+    if (!id) {
+        ok = false;
+    }
+    return id;
+}
+
+// An array of key identities, each exactly 32 bytes.
+std::optional<std::vector<KeyIdentityBytes>> keyIdentityArray(const Array& a)
+{
+    std::vector<KeyIdentityBytes> out;
+    out.reserve(a.size());
+    for (const auto& item : a) {
+        const auto* b = item.asBytes();
+        if (b == nullptr) {
+            return std::nullopt;
+        }
+        auto id = keyIdentityFrom(*b);
+        if (!id) {
+            return std::nullopt;
+        }
+        out.push_back(*id);
+    }
+    return out;
+}
+
 std::optional<CertInfo> decodeCertInfo(const Map& m)
 {
     FieldReader r(m);
@@ -448,11 +495,28 @@ std::optional<CertInfo> decodeCertInfo(const Map& m)
     ci.keyBits = r.u32("keyBits");
     ci.canDerive = r.boolean("canDerive");
     ci.canSignPss = r.boolean("canSignPss");
+    const auto pairingToken = r.text("pairing");
+    const auto rawKeyIdentity = r.optBytes("keyIdentity");
     if (!r.ok()) {
         return std::nullopt;
     }
     if (ci.keyId.empty()) {
         return std::nullopt; // never empty on the wire
+    }
+    bool keyIdentityOk = true;
+    ci.keyIdentity = optKeyIdentity(rawKeyIdentity, keyIdentityOk);
+    if (!keyIdentityOk) {
+        return std::nullopt;
+    }
+    if (const auto pairing = certPairingFromToken(pairingToken)) {
+        ci.pairing = *pairing;
+        if (ci.keyIdentity && !offersKey(*pairing)) {
+            return std::nullopt; // a key named for a certificate that offers none
+        }
+    } else {
+        // A pairing a newer agent appended: no key on offer, none named.
+        ci.pairing = CertPairing::NoKey;
+        ci.keyIdentity.reset();
     }
     for (const auto& [group, groupVal] : *fields) {
         const auto* inner = groupVal.asMap();
@@ -484,6 +548,87 @@ std::optional<CertInfo> decodeCertInfo(const Map& m)
     }
     ci.chainSubjectCns = std::move(*cnList);
     return ci;
+}
+
+// key-info: one key the card describes. The identity is required and 32
+// bytes; pinId is present exactly when a PIN protects the key. A protection a
+// newer agent appended reads as Unknown, and the PIN it named is dropped.
+std::optional<KeyInfo> decodeKeyInfo(const Map& m)
+{
+    FieldReader r(m);
+    KeyInfo k;
+    const auto rawIdentity = r.bytes("keyIdentity");
+    k.label = r.text("label");
+    k.keyType = keyTypeFromToken(r.text("keyType"));
+    k.keyBits = r.u32("keyBits");
+    k.canSign = r.boolean("canSign");
+    k.canDecipher = r.boolean("canDecipher");
+    k.canDerive = r.boolean("canDerive");
+    k.canSignPss = r.boolean("canSignPss");
+    k.alwaysAuthenticate = r.boolean("alwaysAuthenticate");
+    const auto protectionToken = r.text("protection");
+    k.pinId = r.optText("pinId");
+    k.activationPending = r.boolean("activationPending");
+    k.activatable = r.boolean("activatable");
+    k.activationGuidanceKey = r.optText("activationGuidanceKey");
+    k.activationGuidanceFallback = r.optText("activationGuidanceFallback");
+    k.cardId = r.bytes("cardId");
+    if (!r.ok()) {
+        return std::nullopt;
+    }
+    const auto identity = keyIdentityFrom(rawIdentity);
+    if (!identity) {
+        return std::nullopt;
+    }
+    k.keyIdentity = *identity;
+    if (const auto protection = keyProtectionFromToken(protectionToken)) {
+        k.protection = *protection;
+        if ((*protection == KeyProtectionKind::Pin) != k.pinId.has_value()) {
+            return std::nullopt; // pinId is present exactly when a PIN protects the key
+        }
+    } else {
+        k.protection = KeyProtectionKind::Unknown;
+        k.pinId.reset();
+    }
+    return k;
+}
+
+// The two arrays of a certificate listing, both required: a listing without
+// `keys` is from an agent older than this client and is refused, not read as
+// a card with no key.
+bool decodeCertListing(const Map& m, std::vector<CertInfo>& certs, std::vector<KeyInfo>& keys)
+{
+    FieldReader r(m);
+    const Array* certsArr = r.array("certs");
+    const Array* keysArr = r.array("keys");
+    if (!r.ok()) {
+        return false;
+    }
+    certs.reserve(certsArr->size());
+    for (const auto& item : *certsArr) {
+        const auto* cm = item.asMap();
+        if (cm == nullptr) {
+            return false;
+        }
+        auto ci = decodeCertInfo(*cm);
+        if (!ci) {
+            return false;
+        }
+        certs.push_back(std::move(*ci));
+    }
+    keys.reserve(keysArr->size());
+    for (const auto& item : *keysArr) {
+        const auto* km = item.asMap();
+        if (km == nullptr) {
+            return false;
+        }
+        auto ki = decodeKeyInfo(*km);
+        if (!ki) {
+            return false;
+        }
+        keys.push_back(std::move(*ki));
+    }
+    return true;
 }
 
 std::optional<SignMeta> decodeSignMeta(const Map& m)
@@ -595,6 +740,7 @@ std::optional<CredentialOpResult> decodeCredOpResult(const Map& m)
     auto outcomeStr = r.text("outcome");
     const auto retriesLeft = r.optInt("retriesLeft");
     const auto blocked = r.boolean("blocked");
+    auto pinStateAfter = r.optText("pinStateAfter");
     if (!r.ok()) {
         return std::nullopt;
     }
@@ -602,6 +748,7 @@ std::optional<CredentialOpResult> decodeCredOpResult(const Map& m)
     cr.outcome = decodeCredOutcome(outcomeStr);
     cr.retriesLeft = retriesLeft;
     cr.blocked = blocked;
+    cr.pinStateAfter = std::move(pinStateAfter);
     return cr;
 }
 
@@ -628,15 +775,21 @@ std::optional<CredentialRecord> decodeCredentialRecord(const Map& m)
     rec.canChange = r.boolean("canChange");
     rec.unblockable = r.boolean("unblockable");
     rec.activatable = r.boolean("activatable");
-    rec.keyActivationPending = r.boolean("keyActivationPending");
-    rec.keyActivatable = r.boolean("keyActivatable");
     rec.recovery = r.text("recovery");
+    const Array* protects = r.array("protects");
+    rec.unblockedBy = r.optText("unblockedBy");
     rec.blockedGuidanceKey = r.optText("blockedGuidanceKey");
     rec.blockedGuidanceFallback = r.optText("blockedGuidanceFallback");
-    rec.keyActivationGuidanceKey = r.optText("keyActivationGuidanceKey");
-    rec.keyActivationGuidanceFallback = r.optText("keyActivationGuidanceFallback");
     if (!r.ok()) {
         return std::nullopt;
+    }
+    auto keys = keyIdentityArray(*protects);
+    if (!keys) {
+        return std::nullopt;
+    }
+    rec.protects = std::move(*keys);
+    if (rec.unblockable != rec.unblockedBy.has_value()) {
+        return std::nullopt; // the unblocking PIN is named exactly when there is one
     }
     return rec;
 }
@@ -706,23 +859,9 @@ std::optional<StateReply> decodeStateReply(const Map& m)
 
 std::optional<CertListReply> decodeCertListReply(const Map& m)
 {
-    FieldReader r(m);
-    const Array* certsArr = r.array("certs");
-    if (!r.ok()) {
-        return std::nullopt;
-    }
     CertListReply out;
-    out.certs.reserve(certsArr->size());
-    for (const auto& item : *certsArr) {
-        const auto* cm = item.asMap();
-        if (cm == nullptr) {
-            return std::nullopt;
-        }
-        auto ci = decodeCertInfo(*cm);
-        if (!ci) {
-            return std::nullopt;
-        }
-        out.certs.push_back(std::move(*ci));
+    if (!decodeCertListing(m, out.certs, out.keys)) {
+        return std::nullopt;
     }
     return out;
 }
@@ -1005,23 +1144,9 @@ std::optional<OpResult> decodeOpResult(const Map& m, std::span<const int> fds)
         return OpResult{std::move(out)};
     }
     if (kind == "Certificates") {
-        FieldReader r(m);
-        const Array* certs = r.array("certs");
-        if (!r.ok()) {
-            return std::nullopt;
-        }
         CertListResult out;
-        out.certs.reserve(certs->size());
-        for (const auto& item : *certs) {
-            const auto* cm = item.asMap();
-            if (cm == nullptr) {
-                return std::nullopt;
-            }
-            auto ci = decodeCertInfo(*cm);
-            if (!ci) {
-                return std::nullopt;
-            }
-            out.certs.push_back(std::move(*ci));
+        if (!decodeCertListing(m, out.certs, out.keys)) {
+            return std::nullopt;
         }
         return OpResult{std::move(out)};
     }

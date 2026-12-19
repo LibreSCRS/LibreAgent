@@ -180,20 +180,18 @@ RawCryptoResult underTheOperationsPin(LibreSCRS::Plugin::CardPlugin& plugin, Lib
     }
 }
 
-// Whether @p signature is the signature of the key the request named, over
-// @p input by @p mechanism -- the same mechanism and input the plugin was
-// given. Two checks, in this order: the key record's public key has the
-// identity the request named (the key the certificate names), so the check
-// is tied to what the caller asked for and not to the plugin's bookkeeping;
-// then the signature verifies under that public key.
-[[nodiscard]] bool isTheNamedKeysSignature(const ResolvedKey& key, LibreSCRS::Plugin::SignMechanism mechanism,
+// Whether @p signature is the signature of the key the request named
+// (@p named), over @p input by @p mechanism -- the same mechanism and input the
+// plugin was given. Two checks, in this order: the key record's public key has
+// the identity the request named, so the check is tied to what the caller
+// asked for and not to the plugin's or the certificate's bookkeeping; then the
+// signature verifies under that public key.
+[[nodiscard]] bool isTheNamedKeysSignature(const LibreSCRS::Plugin::KeyId& named, const ResolvedKey& key,
+                                           LibreSCRS::Plugin::SignMechanism mechanism,
                                            std::span<const std::uint8_t> input, std::span<const std::uint8_t> signature)
 {
-    if (!key.certificate.key) {
-        return false;
-    }
     const auto publicKey = LibreSCRS::Plugin::CanonicalPublicKey::fromSpki(key.record.publicKey);
-    if (!publicKey || publicKey->id != *key.certificate.key) {
+    if (!publicKey || publicKey->id != named) {
         return false;
     }
     return LibreSCRS::Plugin::signatureVerifies(publicKey->spki, mechanism, input, signature);
@@ -215,7 +213,11 @@ LibreSCRS::Plugin::CardPlugin& depositPlugin(const ResolvedKey& selection)
 void bindLmRawCrypto(RawCryptoFlowDeps& deps)
 {
     deps.preflight = preflight;
-    deps.signOp = signRaw;
+    deps.signOp = [named = deps.key](const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
+                                     const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
+                                     LibreSCRS::CancelToken token) {
+        return signRaw(named, key, mechanism, input, pin, session, token);
+    };
     deps.decryptOp = decryptRaw;
     deps.deriveOp = deriveRaw;
 }
@@ -356,11 +358,11 @@ RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std:
     return RawCryptoStatus::Ok;
 }
 
-RawCryptoResult signRaw(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
-                        const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
-                        LibreSCRS::CancelToken token)
+RawCryptoResult signRaw(const LibreSCRS::Plugin::KeyId& named, const ResolvedKey& key, Mechanism mechanism,
+                        std::span<const std::uint8_t> input, const LibreSCRS::Secure::String* pin,
+                        LibreSCRS::SmartCard::CardSession& session, LibreSCRS::CancelToken token)
 {
-    if (!key.plugin || !key.certificate.key.has_value() || pinIsNotNamed(key.record)) {
+    if (!key.plugin || pinIsNotNamed(key.record)) {
         return err(RawCryptoStatus::KeyNotFound);
     }
     using SM = LibreSCRS::Plugin::SignMechanism;
@@ -405,7 +407,8 @@ RawCryptoResult signRaw(const ResolvedKey& key, Mechanism mechanism, std::span<c
         out.alwaysAuthenticate = perOperation;
         // Checked here, inside the operation: a signature that fails the check
         // also erases the PIN deposited for it.
-        if (out.status == RawCryptoStatus::Ok && !isTheNamedKeysSignature(key, *pluginMechanism, input, sr.signature)) {
+        if (out.status == RawCryptoStatus::Ok &&
+            !isTheNamedKeysSignature(named, key, *pluginMechanism, input, sr.signature)) {
             out.status = RawCryptoStatus::KeyMismatch;
         }
         if (out.status == RawCryptoStatus::Ok) {
@@ -414,7 +417,7 @@ RawCryptoResult signRaw(const ResolvedKey& key, Mechanism mechanism, std::span<c
             LibreSCRS::Agent::secureZero(sr.signature);
             sr.signature.clear();
             log::errorf("rawcrypto: the signature is not one of key {}; it is not returned",
-                        keyIdentityPrefix(key.certificate.key.value_or(key.record.id).bytes));
+                        keyIdentityPrefix(named.bytes));
         } else if (out.status == RawCryptoStatus::NotSupported) {
             log::warn("rawcrypto: the resolving plugin does not implement the requested sign mechanism");
         }

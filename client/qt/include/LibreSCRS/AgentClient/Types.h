@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include <QByteArray>
 #include <QDateTime>
 #include <QList>
 #include <QString>
@@ -8,6 +9,7 @@
 #include <QVariant>
 
 #include <cstdint>
+#include <optional>
 
 /// @file
 /// @brief Transport-neutral Qt value types the `AgentClient` API hands back
@@ -58,6 +60,76 @@ struct FieldGroup
     QVariantMap extra;   ///< Forward-compatible pass-through, as on every result struct.
 };
 
+/// @brief How a certificate is tied to a key of its card (wire `cert-pairing`).
+///
+/// Only `Proven` and `CardDeclared` offer a key; `CertificateInfo::keyIdentity`
+/// is the one sign that a certificate offers one. A pairing this build does
+/// not know reads as `NoKey`, never as a key on offer.
+enum class CertificatePairing : std::uint8_t {
+    NoKey,        ///< No key of the card is tied to the certificate.
+    Proven,       ///< A public key the card gives independently equals the certificate's.
+    CardDeclared, ///< The card has no independent public key; the pair is the one the card declares.
+    KeyMismatch,  ///< The card's own public key differs from the certificate's: for display only, no key on offer.
+};
+
+/// @brief The family of a card key (wire `key-type`). A token this build does
+///        not know reads as `Other`.
+enum class KeyAlgorithm : std::uint8_t {
+    Other, ///< Neither of the two below.
+    Rsa,   ///< RSA.
+    Ec,    ///< EC on NIST P-256, P-384 or P-521.
+};
+
+/// @brief What guards a card key (wire `key-protection`). A token this build
+///        does not know reads as `Unknown`.
+enum class KeyProtection : std::uint8_t {
+    Unknown, ///< The agent cannot say.
+    None,    ///< The key is used without a PIN.
+    Pin,     ///< A PIN guards the key; `KeyInfo::pinId` names it.
+};
+
+/// @brief One key the card describes (wire `key-info`), whether or not a
+///        certificate offers it — `AgentOperation::keysResult()` of a
+///        certificate read.
+///
+/// A key is named by its identity everywhere the API takes one
+/// (`AgentCard::activateSigningKey()`, `ManagePinOptions::activateKey`), and a
+/// PIN record lists the identities it protects (`CredentialRecord::protects`).
+struct KeyInfo
+{
+    /// The key's identity: the SHA-256 of its canonical SubjectPublicKeyInfo,
+    /// 32 bytes. Stable across reads and across the order the card's
+    /// descriptions are read in.
+    QByteArray keyIdentity;
+    QString label;                                     ///< Display label the card gives the key.
+    KeyAlgorithm keyType = KeyAlgorithm::Other;        ///< The key's family.
+    quint32 keyBits = 0;                               ///< RSA modulus bits, or 256/384/521; 0 for `Other`.
+    bool canSign = false;                              ///< The key signs.
+    bool canDecipher = false;                          ///< The key deciphers.
+    bool canDerive = false;                            ///< The agent runs key agreement with the key.
+    bool canSignPss = false;                           ///< The agent signs RSA-PSS with the key.
+    bool alwaysAuthenticate = false;                   ///< The card asks for the PIN before every use of the key.
+    KeyProtection protection = KeyProtection::Unknown; ///< What guards the key.
+    /// The PIN that guards the key, as a `CredentialRecord::id`; present if
+    /// and only if `protection` is `Pin`.
+    std::optional<QString> pinId;
+    /// The card reports the key is not yet usable. True is what the card
+    /// said; false is not proof that it is.
+    bool activationPending = false;
+    /// The agent can activate the key (`AgentCard::activateSigningKey()`),
+    /// and some certificate of the same read names it. A key no certificate
+    /// names is still described, with this false.
+    bool activatable = false;
+    /// What the holder must do to activate a key the agent cannot: an i18n
+    /// key and its English fallback, when the agent supplies them.
+    std::optional<QString> activationGuidanceKey;
+    std::optional<QString> activationGuidanceFallback; ///< English fallback for `activationGuidanceKey`.
+    /// The card's own id of the key, for display. Never an identity: two
+    /// cards, or two objects of one card, may share it.
+    QByteArray cardId;
+    QVariantMap extra; ///< Forward-compatible pass-through, as on every result struct.
+};
+
 /// @brief One signing certificate, parsed agent-side and shipped as
 ///        field-groups plus the stable identifiers a client needs to pick a
 ///        signer and render a trust decision.
@@ -105,6 +177,14 @@ struct CertificateInfo
     ///        `keyUsageBits` for why this is typed rather than an `extra`
     ///        entry.
     QStringList chainSubjectCns;
+    /// @brief How the certificate is tied to a key of its card. See
+    ///        `CertificatePairing`.
+    CertificatePairing pairing = CertificatePairing::NoKey;
+    /// @brief The key the certificate offers, by identity (32 bytes; see
+    ///        `KeyInfo::keyIdentity`): set only when the pairing offers a key
+    ///        and the agent found exactly one that agrees, empty otherwise. A
+    ///        caller names the certificate's key only when this is set.
+    QByteArray keyIdentity;
     /// @brief Forward-compatible pass-through, as on every result struct, plus
     ///        one entry this type always carries.
     ///

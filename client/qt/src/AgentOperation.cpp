@@ -107,6 +107,7 @@ struct AgentOperation::Private final : public OperationListener, public Transpor
 
     QList<FieldGroup> identityResult;
     QList<CertificateInfo> certificatesResult;
+    QList<KeyInfo> keysResult;
     std::vector<PhotoItem> photos;
     FdHandle signedArtifact;
     QVariantMap signMeta;
@@ -221,6 +222,7 @@ struct AgentOperation::Private final : public OperationListener, public Transpor
             break;
         case OperationKind::Certificates:
             certificatesResult = std::move(payload.certificates);
+            keysResult = std::move(payload.keys);
             break;
         case OperationKind::Photo:
             photos = std::move(payload.photos);
@@ -403,6 +405,11 @@ QList<FieldGroup> AgentOperation::identityResult() const
 QList<CertificateInfo> AgentOperation::certificatesResult() const
 {
     return d->certificatesResult;
+}
+
+QList<KeyInfo> AgentOperation::keysResult() const
+{
+    return d->keysResult;
 }
 
 std::vector<PhotoItem> AgentOperation::takePhotos()

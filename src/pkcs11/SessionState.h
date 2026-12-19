@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include "pkcs11/DerivedKeys.h"
@@ -33,7 +34,7 @@ struct SignCursor
 {
     bool active = false;
     std::string reader;
-    std::string certId;
+    LibreSCRS::Agent::KeyIdentityBytes key{}; ///< The key the operation runs with.
     std::uint32_t keyBits = 0;
     CK_MECHANISM_TYPE mechanism = CKM_RSA_PKCS; ///< As C_SignInit admitted it.
     /// What the agent is asked to run, resolved once by C_SignInit: for
@@ -51,7 +52,7 @@ struct DecryptCursor
 {
     bool active = false;
     std::string reader;
-    std::string certId;
+    LibreSCRS::Agent::KeyIdentityBytes key{}; ///< The key the operation runs with.
     std::uint32_t keyBits = 0;
     std::vector<std::uint8_t> accumulated; ///< For the C_DecryptUpdate multi-part path.
 };

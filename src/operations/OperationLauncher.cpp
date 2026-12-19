@@ -336,7 +336,7 @@ ManagePinOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, c
 }
 
 ActivateSigningKeyOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, const OperationTarget& target,
-                                                             ActivateSigningKey /*args*/) const
+                                                             ActivateSigningKey args) const
 {
     return {
         .holder = holder,
@@ -353,6 +353,7 @@ ActivateSigningKeyOperation::Deps OperationLauncher::depsFor(CardSessionHolder* 
         .artifact = std::string{Artifact::kCredentials},
         .refusalGenerationAtPublish =
             PublishedRefusalGeneration{m_core.credentialCache().refusalGenerationFor(target.card.cardKey)},
+        .key = args.key,
     };
 }
 

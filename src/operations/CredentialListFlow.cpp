@@ -144,10 +144,11 @@ CredentialListFlow::Result CredentialListFlow::run()
 
     CredentialSnapshot snapshot;
     try {
-        // Each record is named by its PinId and carries the state of the one
-        // key it protects, from the keys the listing plugin describes. Two
-        // entries under one PinId are listed and offered for no mutation.
+        // Each record is named by its PinId and names the keys of the
+        // listing it protects. Two entries under one PinId are listed and
+        // offered for no mutation.
         snapshot.records = toCredentialRecords(listing.entries, listing.keys);
+        snapshot.keys = toCredentialKeys(listing.keys);
         recordDecisions(snapshot.records, *view);
     } catch (const std::runtime_error&) {
         // A field carried plugin data the wire record cannot represent: an
@@ -186,13 +187,6 @@ void recordDecisions(std::vector<CredentialRecord>& records, const CardView& vie
         record.listedUnderSecureMessaging = view.underSecureMessagingRules();
         if (const auto pin = view.pin(record.pin)) {
             record.pinPluginId = pin->plugin->pluginId();
-        }
-        if (record.activationKey) {
-            const auto key = std::ranges::find_if(
-                view.keys(), [&](const ListedKey& listed) { return listed.record.id == *record.activationKey; });
-            if (key != view.keys().end() && key->plugin) {
-                record.keyPluginId = key->plugin->pluginId();
-            }
         }
     }
 }

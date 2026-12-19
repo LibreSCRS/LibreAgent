@@ -4,11 +4,11 @@
 CborRelocationTest 3
 CborRoundTripTest 14
 CddlVocabularyTest 17
-ClientCodecTest 94
+ClientCodecTest 103
 FdHarvestTest 5
 FeatureTokensGuardTest 3
 FrameReassemblerTest 8
 FramingTest 11
-MessagesRoundTripTest 26
+MessagesRoundTripTest 32
 PropertyChangedVocabGuardTest 2
 WireHeadersTest 7

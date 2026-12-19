@@ -1188,14 +1188,14 @@ CK_RV serveAttribute(const Slot& slot, const Object& obj, CK_ATTRIBUTE& attr)
     // On success @p out holds the key and the helper returns CKR_OK so the caller
     // serves its own field. Shared by the CKA_MODULUS / CKA_PUBLIC_EXPONENT /
     // CKA_EC_POINT arms (each independently served, no extra round-trip — the
-    // AgentClient caches the key per certId).
+    // AgentClient caches the key per key identity).
     auto fetchPubKeyOr = [&](PublicKeyResult& out) -> CK_RV {
         AgentClient* client = clientForCall();
         if (client == nullptr) {
             out = std::unexpected(Status::DeviceRemoved); // exiting: the client is not asked, its cache neither
             return ckrFromStatus(Status::DeviceRemoved);
         }
-        out = client->publicKey(slot.readerPath, obj.certId, obj.keyType);
+        out = client->publicKey(slot.readerPath, obj.keyIdentity, obj.keyType);
         if (out)
             return CKR_OK;
         switch (out.error()) {
@@ -1574,7 +1574,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DecryptInit)
     s->decrypt = DecryptCursor{};
     s->decrypt.active = true;
     s->decrypt.reader = slot->readerPath;
-    s->decrypt.certId = obj->certId;
+    s->decrypt.key = obj->keyIdentity;
     s->decrypt.keyBits = obj->keyBits;
     return CKR_OK;
     PKCS11_CATCH
@@ -1596,9 +1596,9 @@ CK_RV doDecrypt(CK_SESSION_HANDLE hSession, const std::uint8_t* ct, std::size_t 
     if (pulDataLen == NULL_PTR)
         return CKR_ARGUMENTS_BAD;
 
-    // --- under lock: validate + capture (reader, certId), mark in-flight ----
+    // --- under lock: validate + capture (reader, key), mark in-flight -------
     std::string reader;
-    std::string certId;
+    LibreSCRS::Agent::KeyIdentityBytes key{};
     std::uint32_t keyBits = 0;
     std::vector<std::uint8_t> accumulated; // the C_DecryptFinal multi-part buffer
     std::optional<RpcInFlightGuard> guard;
@@ -1615,7 +1615,7 @@ CK_RV doDecrypt(CK_SESSION_HANDLE hSession, const std::uint8_t* ct, std::size_t 
         if (s->rpcInFlight)
             return CKR_OPERATION_ACTIVE;
         reader = s->decrypt.reader;
-        certId = s->decrypt.certId;
+        key = s->decrypt.key;
         keyBits = s->decrypt.keyBits;
         if (useAccumulated)
             accumulated = s->decrypt.accumulated; // snapshot before releasing the lock
@@ -1656,7 +1656,7 @@ CK_RV doDecrypt(CK_SESSION_HANDLE hSession, const std::uint8_t* ct, std::size_t 
         return CKR_OK;
     }
     std::vector<std::uint8_t> ciphertext(ct, ct + ctLen);
-    auto res = client->decrypt(reader, certId, ciphertext);
+    auto res = client->decrypt(reader, key, ciphertext);
     // The plaintext is the caller's once copied out; this copy is wiped on
     // every way out, as a derived secret is.
     const LibreSCRS::Agent::SecureZeroOnExit wipe{res.bytes};
@@ -1846,7 +1846,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_SignInit)(CK_SESSION_HANDLE hSession, CK_MECHANISM_
     s->sign = SignCursor{};
     s->sign.active = true;
     s->sign.reader = slot->readerPath;
-    s->sign.certId = obj->certId;
+    s->sign.key = obj->keyIdentity;
     s->sign.mechanism = mech;
     s->sign.agentMechanism = agentMechanism;
     s->sign.pssDigestLength = pss != nullptr ? pss->saltLength : 0;
@@ -1871,7 +1871,7 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
 
     // --- under lock: validate + capture the cursor, mark in-flight ----------
     std::string reader;
-    std::string certId;
+    LibreSCRS::Agent::KeyIdentityBytes key{};
     CK_MECHANISM_TYPE mech = CKM_RSA_PKCS;
     std::optional<LibreSCRS::Agent::Mechanism> agentMechanism;
     std::size_t pssDigestLength = 0;
@@ -1894,7 +1894,7 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
         if (s->rpcInFlight)
             return CKR_OPERATION_ACTIVE;
         reader = s->sign.reader;
-        certId = s->sign.certId;
+        key = s->sign.key;
         mech = s->sign.mechanism;
         agentMechanism = s->sign.agentMechanism;
         pssDigestLength = s->sign.pssDigestLength;
@@ -1954,7 +1954,7 @@ CK_RV doSign(CK_SESSION_HANDLE hSession, const std::uint8_t* data, std::size_t l
     }
 
     std::vector<std::uint8_t> input = buildSignInput(data, len);
-    auto res = client->signRaw(reader, certId, *agentMechanism, input);
+    auto res = client->signRaw(reader, key, *agentMechanism, input);
     if (res.status != Status::Ok) {
         clearCursorIf(/*clearCursor=*/true);
         dropLoginOnLapsedLease(res.status, hSession);
@@ -2219,7 +2219,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
     //     before any PIN prompt: the mechanism and its parameters, the base key,
     //     the peer's point (its curve is the agent's check), the template. ---
     std::string reader;
-    std::string certId;
+    LibreSCRS::Agent::KeyIdentityBytes baseKey{};
     std::string tokenSerial; // the card the secret is derived with
     std::vector<std::uint8_t> peerPoint;
     DerivedKeyTemplate wanted;
@@ -2271,7 +2271,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
         if (parsed->valueLen && *parsed->valueLen > (static_cast<CK_ULONG>(base->keyBits) + 7) / 8)
             return CKR_TEMPLATE_INCONSISTENT;
         reader = slot->readerPath;
-        certId = base->certId;
+        baseKey = base->keyIdentity;
         tokenSerial = slot->tokenSerial;
         peerPoint = std::move(*point);
         wanted = std::move(*parsed);
@@ -2286,7 +2286,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
     // --- lock RELEASED: the agent may ask for the PIN (human-paced). ---
     // Z and the key's value are wiped on every way out, an exception included;
     // what is kept is moved into the key, which wipes it when it goes.
-    BytesResult res = client->derive(reader, certId, peerPoint);
+    BytesResult res = client->derive(reader, baseKey, peerPoint);
     const LibreSCRS::Agent::SecureZeroOnExit wipeSecret{res.bytes};
     if (res.status != Status::Ok) {
         dropLoginOnLapsedLease(res.status, hSession);

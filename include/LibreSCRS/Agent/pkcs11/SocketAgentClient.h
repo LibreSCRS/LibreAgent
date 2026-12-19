@@ -70,17 +70,17 @@ public:
     [[nodiscard]] bool connected() const noexcept override;
     [[nodiscard]] AgentSnapshot snapshot() override;
     [[nodiscard]] BytesResult certDer(const std::string& reader, const std::string& certId) override;
-    [[nodiscard]] PublicKeyResult publicKey(const std::string& reader, const std::string& certId,
+    [[nodiscard]] PublicKeyResult publicKey(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                             LibreSCRS::Agent::KeyType keyType) override;
     [[nodiscard]] LoginResult login(const std::string& reader) override;
     Status logout(const std::string& reader) override;
     [[nodiscard]] std::optional<bool> loginActive(const std::string& reader) override;
-    [[nodiscard]] BytesResult signRaw(const std::string& reader, const std::string& certId,
+    [[nodiscard]] BytesResult signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                       LibreSCRS::Agent::Mechanism mechanism,
                                       std::span<const std::uint8_t> input) override;
-    [[nodiscard]] BytesResult decrypt(const std::string& reader, const std::string& certId,
+    [[nodiscard]] BytesResult decrypt(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                       std::span<const std::uint8_t> ciphertext) override;
-    [[nodiscard]] BytesResult derive(const std::string& reader, const std::string& certId,
+    [[nodiscard]] BytesResult derive(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                      std::span<const std::uint8_t> peerPoint) override;
     void closeInheritedTransport() noexcept override;
 

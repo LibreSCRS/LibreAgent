@@ -55,6 +55,7 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
             certObj.ckaId = cert.ckaId;
             certObj.label = cert.label;
             certObj.certId = cert.certId;
+            certObj.keyIdentity = cert.keyIdentity;
             slot.objects.push_back(std::move(certObj));
 
             // CKO_PUBLIC_KEY — sharing the cert's CKA_ID.
@@ -63,6 +64,7 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
             pubObj.ckaId = cert.ckaId;
             pubObj.label = cert.label;
             pubObj.certId = cert.certId;
+            pubObj.keyIdentity = cert.keyIdentity;
             pubObj.keyType = cert.keyType;
             pubObj.keyBits = cert.keyBits;
             slot.objects.push_back(std::move(pubObj));
@@ -73,6 +75,7 @@ ObjectModel ObjectModel::build(const AgentSnapshot& snapshot)
             privObj.ckaId = cert.ckaId;
             privObj.label = cert.label;
             privObj.certId = cert.certId;
+            privObj.keyIdentity = cert.keyIdentity;
             privObj.keyType = cert.keyType;
             privObj.keyBits = cert.keyBits;
             privObj.sign = signs;

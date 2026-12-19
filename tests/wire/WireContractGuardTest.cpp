@@ -64,6 +64,7 @@
 #include <array>
 #include <cstdint>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -389,6 +390,8 @@ constexpr const char* wireNameFor(ErrorCode code) noexcept
         return "InvalidDocument";
     case ErrorCode::EntryExpired:
         return "EntryExpired";
+    case ErrorCode::KeyNotActive:
+        return "KeyNotActive";
     }
     return nullptr; // not a taxonomy value (used to probe past the end)
 }
@@ -605,9 +608,9 @@ constexpr std::array<std::string_view, 3> kCredVerbs{"change", "unblock", "activ
 static_assert(kCredVerbs.size() == 3u, "wire contract: cred-verb has 3 tokens");
 
 // --- CDDL `cred-record` map keys (camelCase; == CredentialRecord field names) -
-// The full ordered key set, shared with the codec test's cred-record
-// expectations. NOTE: this is 19 keys.
-constexpr std::array<std::string_view, 19> kCredRecordKeys{"id",
+// The full ordered key set. A PIN names the keys it protects by their
+// identity; the key's own activation state lives on the key's record.
+constexpr std::array<std::string_view, 17> kCredRecordKeys{"id",
                                                            "label",
                                                            "kind",
                                                            "state",
@@ -619,14 +622,45 @@ constexpr std::array<std::string_view, 19> kCredRecordKeys{"id",
                                                            "canChange",
                                                            "unblockable",
                                                            "activatable",
-                                                           "keyActivationPending",
-                                                           "keyActivatable",
                                                            "recovery",
+                                                           "protects",
+                                                           "unblockedBy",
                                                            "blockedGuidanceKey",
-                                                           "blockedGuidanceFallback",
-                                                           "keyActivationGuidanceKey",
-                                                           "keyActivationGuidanceFallback"};
-static_assert(kCredRecordKeys.size() == 19u, "wire contract: cred-record has 19 keys");
+                                                           "blockedGuidanceFallback"};
+static_assert(kCredRecordKeys.size() == 17u, "wire contract: cred-record has 17 keys");
+
+// --- CDDL `cred-result` map keys ----------------------------------------------
+constexpr std::array<std::string_view, 4> kCredResultKeys{"outcome", "retriesLeft", "blocked", "pinStateAfter"};
+
+// --- CDDL `cert-info` / `key-info` map keys (in declaration order) -------------
+// A certificate says how it is paired with a key and, when it names one, the
+// key's identity; the key's own facts ride the key's record.
+constexpr std::array<std::string_view, 15> kCertInfoKeys{
+    "certId",     "signingCapable",  "fields",      "keyUsageBits",
+    "ekus",       "chainSubjectCns", "trustStatus", "alwaysAuthenticate",
+    "keyId",      "keyType",         "keyBits",     "canDerive",
+    "canSignPss", "pairing",         "keyIdentity"};
+constexpr std::array<std::string_view, 16> kKeyInfoKeys{"keyIdentity",
+                                                        "label",
+                                                        "keyType",
+                                                        "keyBits",
+                                                        "canSign",
+                                                        "canDecipher",
+                                                        "canDerive",
+                                                        "canSignPss",
+                                                        "alwaysAuthenticate",
+                                                        "protection",
+                                                        "pinId",
+                                                        "activationPending",
+                                                        "activatable",
+                                                        "activationGuidanceKey",
+                                                        "activationGuidanceFallback",
+                                                        "cardId"};
+
+// --- CDDL `cert-pairing` / `key-protection` string literals, in grammar order ---
+// No agent enum on the wire side yet; the tokens are the contract.
+constexpr std::array<std::string_view, 4> kCertPairings{"noKey", "proven", "cardDeclared", "keyMismatch"};
+constexpr std::array<std::string_view, 3> kKeyProtections{"unknown", "none", "pin"};
 
 // Sorted-set equality of two token lists, with a labeled failure. Order-
 // insensitive: for the record vocab groups (and sync-error) the wire carries the
@@ -730,6 +764,48 @@ TEST(WireContractGuard, CddlErrorCodeMatchesAgentEnumValueForValue)
             << "the CDDL names error-code " << i << " '" << entries[i].second << "' but the agent enum calls it '"
             << wireNameFor(static_cast<ErrorCode>(i)) << "'";
     }
+}
+
+// The exact code set, spelled out: the enum and the grammar agreeing with each
+// other is not enough, both must be THIS list. A code with no producer is never
+// added -- once released it stays forever -- so the absence of one that was
+// considered and left out is held here too.
+TEST(WireContractGuard, CddlErrorCodeIsTheExactContractSet)
+{
+    const std::string cddl = slurp(LIBRESCRS_AGENT_WIRE_CDDL);
+    ASSERT_FALSE(cddl.empty()) << "wire CDDL source path not wired";
+    const std::vector<std::string> expected{"None",
+                                            "CardRemoved",
+                                            "CredentialWrong",
+                                            "CredentialBlocked",
+                                            "CommunicationError",
+                                            "ParseError",
+                                            "UnsupportedCard",
+                                            "AuthFailed",
+                                            "PrompterError",
+                                            "CapabilityMissing",
+                                            "WatchdogTimeout",
+                                            "KeyNotFound",
+                                            "KeyAmbiguous",
+                                            "CertExpiredBlocked",
+                                            "ChainIncomplete",
+                                            "TsaUnreachable",
+                                            "SigningEngineError",
+                                            "RateLimited",
+                                            "EngineUnavailable",
+                                            "InvalidDocument",
+                                            "EntryExpired",
+                                            "KeyNotActive"};
+    const auto entries = parseCddlErrorCode(cddl);
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        EXPECT_EQ(entries[i].first, static_cast<std::uint32_t>(i)) << "error-code entry " << i << " out of place";
+        names.push_back(entries[i].second);
+    }
+    EXPECT_EQ(names, expected);
+    EXPECT_EQ(kTaxonomyCount, expected.size()) << "the agent enum is not the contract's code set";
+    EXPECT_EQ(std::find(names.begin(), names.end(), "KeyMismatch"), names.end())
+        << "a code with no producer in the agent";
 }
 
 // The CDDL `capability-bit` group mirrors CardCapabilities bit for bit. The
@@ -1024,6 +1100,85 @@ TEST(WireContractGuard, CddlCredentialRecordKeysMatchContract)
     }
 }
 
+namespace {
+// The ordered key set of a map rule, against the contract's.
+void expectMapKeys(const std::string& cddl, const std::string& rule, std::span<const std::string_view> expected)
+{
+    const auto keys = cddlMapKeys(cddlRuleRhs(cddl, rule));
+    ASSERT_EQ(keys.size(), expected.size())
+        << "the CDDL `" << rule << "` map has " << keys.size() << " keys but the contract fixes " << expected.size();
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(keys[i], expected[i]) << rule << " key " << i << " drifted";
+    }
+}
+} // namespace
+
+TEST(WireContractGuard, CddlCredentialResultKeysMatchContract)
+{
+    const std::string cddl = slurp(LIBRESCRS_AGENT_WIRE_CDDL);
+    ASSERT_FALSE(cddl.empty()) << "wire CDDL source path not wired";
+    expectMapKeys(cddl, "cred-result", kCredResultKeys);
+}
+
+TEST(WireContractGuard, CddlCertInfoAndKeyInfoKeysMatchContract)
+{
+    const std::string cddl = slurp(LIBRESCRS_AGENT_WIRE_CDDL);
+    ASSERT_FALSE(cddl.empty()) << "wire CDDL source path not wired";
+    expectMapKeys(cddl, "cert-info", kCertInfoKeys);
+    expectMapKeys(cddl, "key-info", kKeyInfoKeys);
+    // Both result shapes carry the keys next to the certificates.
+    for (const auto* rule : {"cert-list", "cert-list-result"}) {
+        const std::string rhs = cddlRuleRhs(cddl, rule);
+        EXPECT_NE(rhs.find("certs: [* cert-info]"), std::string::npos) << rule;
+        EXPECT_NE(rhs.find("keys: [* key-info]"), std::string::npos) << rule << " does not carry the keys";
+    }
+}
+
+// The pairing of a certificate with a key, and how a key is protected: closed
+// sets compared in order, so a reorder shows as well as an addition.
+TEST(WireContractGuard, CddlCertPairingAndKeyProtectionAreTheContractSets)
+{
+    const std::string cddl = slurp(LIBRESCRS_AGENT_WIRE_CDDL);
+    ASSERT_FALSE(cddl.empty()) << "wire CDDL source path not wired";
+    const auto pairing = cddlQuotedTokens(cddlRuleRhs(cddl, "cert-pairing"));
+    ASSERT_EQ(pairing.size(), kCertPairings.size()) << "the CDDL `cert-pairing` group changed size";
+    for (std::size_t i = 0; i < kCertPairings.size(); ++i) {
+        EXPECT_EQ(pairing[i], kCertPairings[i]) << "cert-pairing token " << i << " drifted";
+    }
+    const auto protection = cddlQuotedTokens(cddlRuleRhs(cddl, "key-protection"));
+    ASSERT_EQ(protection.size(), kKeyProtections.size()) << "the CDDL `key-protection` group changed size";
+    for (std::size_t i = 0; i < kKeyProtections.size(); ++i) {
+        EXPECT_EQ(protection[i], kKeyProtections[i]) << "key-protection token " << i << " drifted";
+    }
+}
+
+// A key is addressed by its identity, 32 bytes, everywhere a request names
+// one; no request names a key by its certificate any more.
+TEST(WireContractGuard, CddlKeyAddressedRequestsCarryTheKeyIdentity)
+{
+    const std::string cddl = slurp(LIBRESCRS_AGENT_WIRE_CDDL);
+    ASSERT_FALSE(cddl.empty()) << "wire CDDL source path not wired";
+
+    std::string identity = cddlRuleRhs(cddl, "key-identity");
+    identity.erase(0, identity.find_first_not_of(' '));
+    identity.erase(identity.find_last_not_of(' ') + 1);
+    EXPECT_EQ(identity, "bstr .size 32");
+
+    for (const auto* rule : {"pk-public-key", "pk-sign-raw", "pk-decrypt", "pk-derive", "activate-signing-key"}) {
+        const std::string rhs = cddlRuleRhs(cddl, rule);
+        ASSERT_FALSE(rhs.empty()) << rule << " is not in the grammar";
+        EXPECT_NE(rhs.find("key: key-identity"), std::string::npos) << rule << " does not name the key's identity";
+        const auto keys = cddlMapKeys(rhs);
+        EXPECT_EQ(std::find(keys.begin(), keys.end(), "cert"), keys.end()) << rule << " still names a certificate";
+    }
+    EXPECT_NE(cddlRuleRhs(cddl, "manage-pin").find("? activateKey: key-identity"), std::string::npos)
+        << "manage-pin's activateKey is not an optional key identity";
+    EXPECT_NE(cddlRuleRhs(cddl, "cred-record").find("protects: [* key-identity]"), std::string::npos)
+        << "cred-record does not list the keys its PIN protects by identity";
+    // Fetching a certificate still names the certificate.
+    EXPECT_NE(cddlRuleRhs(cddl, "get-cert-der").find("cert: cert-id"), std::string::npos);
+}
+
 // A vocabulary added to the grammar and NOT mirrored downstream is the failure
 // this whole gate exists to prevent, and the clients mirror it by hand in a
 // repository this test cannot see. Asserting the SET is what makes the addition
@@ -1110,7 +1265,8 @@ TEST(WireContractGuard, ClosedVocabulariesAreTheExpectedSet)
         "cred-verb",      "error-code",       "op-phase",        "op-status",           "packaging-mode",
         "pre-read-auth",  "sign-format",      "sign-level",      "quiesce-reason",      "settable-config-key",
         "sync-error",     "requested-format", "requested-level", "requested-packaging", "config-key",
-        "key-type",       "pk-sign-mech",     "pk-decrypt-mech", "reader-interface",
+        "key-type",       "pk-sign-mech",     "pk-decrypt-mech", "reader-interface",    "cert-pairing",
+        "key-protection",
     };
 
     std::set<std::string> found;

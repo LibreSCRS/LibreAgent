@@ -411,6 +411,17 @@ ResolvedKey resolved(const CandidateList& candidates, const std::string& certId,
     return key.value_or(ResolvedKey{});
 }
 
+// The sign operation as a request runs it: checked against the key the
+// request named -- here the key the certificate names, as a client that read
+// the listing names it.
+RawCryptoResult signRaw(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
+                        const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session,
+                        LibreSCRS::CancelToken token)
+{
+    return LibreSCRS::Agent::Operations::signRaw(key.certificate.key.value_or(key.record.id), key, mechanism, input,
+                                                 pin, session, token);
+}
+
 // What the raw flow does before any prompt: resolve the key on its read of
 // the card, then check the request against it.
 struct Checked

@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include <LibreSCRS/AgentClient/CredentialTypes.h>
 
+#include <QByteArray>
+#include <QList>
+#include <QVariant>
 #include <QVariantMap>
 
 #include <gtest/gtest.h>
@@ -20,9 +23,9 @@ TEST(CredentialTypes, RecordParsesFullRecord)
     m[QStringLiteral("can_change")] = true;
     m[QStringLiteral("unblockable")] = true;
     m[QStringLiteral("activatable")] = false;
-    m[QStringLiteral("key_activation_pending")] = false;
-    m[QStringLiteral("key_activatable")] = false;
     m[QStringLiteral("recovery")] = QStringLiteral("holderViaPuk");
+    m[QStringLiteral("protects")] = QVariant::fromValue(QList<QByteArray>{QByteArray(32, '\x01')});
+    m[QStringLiteral("unblocked_by")] = QStringLiteral("0x93");
     const CredentialRecord r = CredentialRecord::fromVariantMap(m);
     EXPECT_EQ(r.id, QStringLiteral("user:0x86"));
     EXPECT_EQ(r.kind, CredentialKind::User);
@@ -32,6 +35,8 @@ TEST(CredentialTypes, RecordParsesFullRecord)
     EXPECT_TRUE(r.canChange);
     EXPECT_TRUE(r.unblockable);
     EXPECT_EQ(r.recovery, RecoveryPath::HolderViaPuk);
+    EXPECT_EQ(r.protects, QList<QByteArray>{QByteArray(32, '\x01')});
+    EXPECT_EQ(r.unblockedBy, std::optional<QString>(QStringLiteral("0x93")));
     EXPECT_TRUE(r.extra.isEmpty()); // every key above is a consumed, typed key
 }
 
@@ -44,10 +49,11 @@ TEST(CredentialTypes, OmittedIntsStayNullopt)
     m[QStringLiteral("can_change")] = false;
     m[QStringLiteral("unblockable")] = false;
     m[QStringLiteral("activatable")] = false;
-    m[QStringLiteral("key_activation_pending")] = false;
-    m[QStringLiteral("key_activatable")] = false;
+    m[QStringLiteral("protects")] = QVariant::fromValue(QList<QByteArray>{});
     const CredentialRecord r = CredentialRecord::fromVariantMap(m);
     EXPECT_FALSE(r.retriesLeft.has_value());
+    EXPECT_FALSE(r.unblockedBy.has_value());
+    EXPECT_TRUE(r.protects.isEmpty());
     EXPECT_FALSE(r.usesLeft.has_value());
     EXPECT_FALSE(r.usesMax.has_value());
     EXPECT_EQ(r.kind, CredentialKind::Puk);
@@ -76,6 +82,19 @@ TEST(CredentialTypes, PinResultParses)
     ASSERT_TRUE(r.retriesLeft.has_value());
     EXPECT_EQ(*r.retriesLeft, 2);
     EXPECT_FALSE(r.blocked);
+    EXPECT_FALSE(r.pinStateAfter.has_value()) << "an absent state stays absent, never Unknown";
+}
+
+// The key-activation members a PIN record carried before the key record
+// existed are not read into the record any more: a stray one is an unknown
+// key and lands in `extra` like every other.
+TEST(CredentialTypes, KeyActivationLivesOnTheKeyRecord)
+{
+    QVariantMap m;
+    m[QStringLiteral("id")] = QStringLiteral("0x92@0df5");
+    m[QStringLiteral("key_activation_pending")] = true;
+    const CredentialRecord r = CredentialRecord::fromVariantMap(m);
+    EXPECT_TRUE(r.extra.contains(QStringLiteral("key_activation_pending")));
 }
 
 // Wire-key drift guard: the snake_case key strings below are the VERBATIM
@@ -102,13 +121,12 @@ TEST(CredentialTypes, ContractVerbatimRecordKeySetDemarshalsEveryFieldNonDefault
         {QStringLiteral("can_change"), true},
         {QStringLiteral("unblockable"), true},
         {QStringLiteral("activatable"), true},
-        {QStringLiteral("key_activation_pending"), true},
-        {QStringLiteral("key_activatable"), true},
         {QStringLiteral("recovery"), QStringLiteral("holderViaPuk")},
+        {QStringLiteral("protects"),
+         QVariant::fromValue(QList<QByteArray>{QByteArray(32, '\x0a'), QByteArray(32, '\x0b')})},
+        {QStringLiteral("unblocked_by"), QStringLiteral("0x93@0df5")},
         {QStringLiteral("blocked_guidance_key"), QStringLiteral("librescrs.pin.blocked.issuer")},
         {QStringLiteral("blocked_guidance_fallback"), QStringLiteral("Contact the issuer.")},
-        {QStringLiteral("key_activation_guidance_key"), QStringLiteral("librescrs.pin.keyActivation.issuer")},
-        {QStringLiteral("key_activation_guidance_fallback"), QStringLiteral("The issuer activates the key.")},
     };
     const CredentialRecord r = CredentialRecord::fromVariantMap(wire);
     EXPECT_EQ(r.id, QStringLiteral("user:0x86"));
@@ -124,15 +142,12 @@ TEST(CredentialTypes, ContractVerbatimRecordKeySetDemarshalsEveryFieldNonDefault
     EXPECT_TRUE(r.canChange);
     EXPECT_TRUE(r.unblockable);
     EXPECT_TRUE(r.activatable);
-    EXPECT_TRUE(r.keyActivationPending);
-    EXPECT_TRUE(r.keyActivatable);
     EXPECT_EQ(r.recovery, RecoveryPath::HolderViaPuk);
+    EXPECT_EQ(r.protects, (QList<QByteArray>{QByteArray(32, '\x0a'), QByteArray(32, '\x0b')}));
+    EXPECT_EQ(r.unblockedBy, std::optional<QString>(QStringLiteral("0x93@0df5")));
     ASSERT_TRUE(r.blockedGuidanceKey && r.blockedGuidanceFallback);
     EXPECT_EQ(*r.blockedGuidanceKey, QStringLiteral("librescrs.pin.blocked.issuer"));
     EXPECT_EQ(*r.blockedGuidanceFallback, QStringLiteral("Contact the issuer."));
-    ASSERT_TRUE(r.keyActivationGuidanceKey && r.keyActivationGuidanceFallback);
-    EXPECT_EQ(*r.keyActivationGuidanceKey, QStringLiteral("librescrs.pin.keyActivation.issuer"));
-    EXPECT_EQ(*r.keyActivationGuidanceFallback, QStringLiteral("The issuer activates the key."));
     EXPECT_TRUE(r.extra.isEmpty()); // the full consumed key set leaves no leftovers
 }
 
@@ -146,12 +161,14 @@ TEST(CredentialTypes, ContractVerbatimResultKeySetDemarshalsEveryFieldNonDefault
         {QStringLiteral("outcome"), QStringLiteral("invalidPin")},
         {QStringLiteral("retries_left"), 2},
         {QStringLiteral("blocked"), true},
+        {QStringLiteral("pin_state_after"), QStringLiteral("blocked")},
     };
     const PinResult r = PinResult::fromVariantMap(wire);
     EXPECT_EQ(r.outcome, CredentialOutcome::InvalidPin);
     ASSERT_TRUE(r.retriesLeft.has_value());
     EXPECT_EQ(*r.retriesLeft, 2);
     EXPECT_TRUE(r.blocked);
+    EXPECT_EQ(r.pinStateAfter, std::optional<CredentialState>(CredentialState::Blocked));
     EXPECT_TRUE(r.extra.isEmpty()); // the full consumed key set leaves no leftovers
 }
 

@@ -3,7 +3,8 @@
 //
 // Wire-record mapping table for the credential lifecycle types: one test per
 // mapping rule (enum token tables, the id from the PinId, the listing rule for
-// two entries under one PinId, the state of the one key a PIN protects,
+// two entries under one PinId, the keys a PIN protects and the PIN that
+// unblocks it,
 // checked length narrowing, guidance key/fallback split, outcome superset)
 // plus defaults for the snapshot/result/entry-error types.
 #include <LibreSCRS/Agent/value/CredentialRecord.h>
@@ -28,6 +29,8 @@ using LibreSCRS::Agent::CredentialOutcome;
 using LibreSCRS::Agent::CredentialRecord;
 using LibreSCRS::Agent::CredentialSnapshot;
 using LibreSCRS::Agent::EntryError;
+using LibreSCRS::Agent::KeyIdentityBytes;
+using LibreSCRS::Agent::ListingKey;
 using LibreSCRS::Agent::toCredentialOutcome;
 using LibreSCRS::Agent::toCredentialRecords;
 using LibreSCRS::Plugin::KeyData;
@@ -89,14 +92,33 @@ KeyData keyUnder(const PinId& pin, std::uint8_t fill)
     return key;
 }
 
-// A PIN that offers every mutation, so a test can watch each one being closed.
+// A key of the listing, on offer or not.
+ListingKey listed(KeyData key, bool offered = true)
+{
+    return ListingKey{.record = std::move(key), .offered = offered, .pluginId = {}};
+}
+
+// The PUK that unblocks the PINs below, and the key they protect.
+const PinId kPuk{0x81, PinScope::Global, {}};
+constexpr std::uint8_t kProtectedFill = 0x77;
+
+// A PIN that offers every mutation -- including an unblock by a PUK the wire
+// can name, and an activation of a key on offer -- so a test can watch each
+// one being closed. Pass offeredKeys() as the listing's keys.
 PinStatusEntry offeringEverything(PinId id)
 {
     PinStatusEntry e = entryNamed(std::move(id));
     e.canChange = true;
     e.unblockable = true;
+    e.unblockedBy = kPuk;
     e.activatable = true;
+    e.protects = {keyId(kProtectedFill)};
     return e;
+}
+
+std::vector<ListingKey> offeredKeys()
+{
+    return {listed(keyUnder({0x92, PinScope::Application, {}}, kProtectedFill))};
 }
 
 } // namespace
@@ -229,7 +251,7 @@ TEST(CredentialRecordList, TwoEntriesWithTheSamePinIdAreOfferedForNoMutation)
         offeringEverything(alone),
         offeringEverything(shared),
     };
-    const auto records = toCredentialRecords(entries, {});
+    const auto records = toCredentialRecords(entries, offeredKeys());
     ASSERT_EQ(records.size(), 3u) << "both are still listed";
     for (const std::size_t i : {std::size_t{0}, std::size_t{2}}) {
         EXPECT_EQ(records[i].id, "0x92@app") << "index " << i;
@@ -250,7 +272,7 @@ TEST(CredentialRecordList, SameReferenceUnderTwoScopesIsTwoPinsAndBothStayOffere
         offeringEverything({0x92, PinScope::Df, {0x0D, 0xF6}}),
         offeringEverything({0x92, PinScope::Application, {}}),
     };
-    const auto records = toCredentialRecords(entries, {});
+    const auto records = toCredentialRecords(entries, offeredKeys());
     ASSERT_EQ(records.size(), 3u);
     EXPECT_EQ(records[0].id, "0x92@0df5");
     EXPECT_EQ(records[1].id, "0x92@0df6");
@@ -262,115 +284,110 @@ TEST(CredentialRecordList, SameReferenceUnderTwoScopesIsTwoPinsAndBothStayOffere
     }
 }
 
-TEST(CredentialRecordList, KeyActivationOfADuplicatedPinIsNotOfferedEither)
+TEST(CredentialRecordList, DuplicatedPinIsNotUnblockableByAnyPin)
 {
     const PinId shared{0x92, PinScope::Application, {}};
-    KeyData key = keyUnder(shared, 0x11);
-    key.activationPending = true;
-    key.activatable = true;
-    PinStatusEntry entry = offeringEverything(shared);
-    entry.protects = {key.id};
+    const PinStatusEntry entry = offeringEverything(shared);
     const std::vector<PinStatusEntry> entries{entry, entry};
-    const std::vector<KeyData> keys{key};
 
-    const auto records = toCredentialRecords(entries, keys);
+    const auto records = toCredentialRecords(entries, offeredKeys());
     ASSERT_EQ(records.size(), 2u);
     for (const auto& record : records) {
-        EXPECT_TRUE(record.keyActivationPending) << "the state of the key is still told";
-        EXPECT_FALSE(record.keyActivatable);
+        EXPECT_FALSE(record.unblockable);
+        EXPECT_FALSE(record.unblockedBy.has_value()) << "unblockedBy is present iff unblockable";
+        EXPECT_FALSE(record.activatable);
+        EXPECT_EQ(record.protects.size(), 1u) << "which keys it protects is still told";
     }
 }
 
-// --- the state of the key a PIN protects ------------------------------------
+// --- the keys a PIN protects, and the PIN that unblocks it ------------------
 
-TEST(CredentialRecordMap, KeyActivationComesFromTheOneKeyThePinProtects)
+TEST(CredentialRecordMap, ProtectsNamesTheListedKeysByIdentityInThePluginsOrder)
 {
     const PinId pin{0x92, PinScope::Application, {}};
-    KeyData key = keyUnder(pin, 0x11);
-    key.activationPending = true;
-    key.activatable = true;
-    key.activationGuidance = LocalizedText{.key = "core.pin.keyActivationIssuerOnly",
-                                           .defaultText = "The signing key must be activated by the issuer."};
     PinStatusEntry entry = entryNamed(pin);
-    entry.protects = {key.id};
-    const std::vector<KeyData> keys{keyUnder({0x01, PinScope::Global, {}}, 0x22), key};
+    entry.protects = {keyId(0x22), keyId(0x11), keyId(0x33), keyId(0x22)};
+    const std::vector<ListingKey> keys{listed(keyUnder(pin, 0x11)), listed(keyUnder(pin, 0x22), /*offered=*/false)};
 
     const auto r = LibreSCRS::Agent::toCredentialRecord(entry, keys);
     ASSERT_TRUE(r.has_value());
-    EXPECT_TRUE(r->keyActivationPending);
-    EXPECT_TRUE(r->keyActivatable);
-    EXPECT_EQ(r->keyActivationGuidanceKey, "core.pin.keyActivationIssuerOnly");
-    EXPECT_EQ(r->keyActivationGuidanceFallback, "The signing key must be activated by the issuer.");
-    EXPECT_EQ(r->activationKey, key.id) << "the record names the key its activation facts describe";
+    EXPECT_EQ(r->protects, (std::vector<KeyIdentityBytes>{keyId(0x22).bytes, keyId(0x11).bytes}))
+        << "a key the listing does not describe is left out, a repeat is named once, and a key not on offer "
+           "is still one the PIN protects";
 }
 
-TEST(CredentialRecordMap, KeyActivationFollowsTheKeysOwnFlags)
+TEST(CredentialRecordMap, ActivatableNeedsThePluginAndAProtectedKeyOnOffer)
 {
     const PinId pin{0x92, PinScope::Application, {}};
     PinStatusEntry entry = entryNamed(pin);
     entry.protects = {keyId(0x11)};
 
-    KeyData pendingOnly = keyUnder(pin, 0x11);
-    pendingOnly.activationPending = true;
-    auto r = LibreSCRS::Agent::toCredentialRecord(entry, std::vector<KeyData>{pendingOnly});
-    ASSERT_TRUE(r.has_value());
-    EXPECT_TRUE(r->keyActivationPending);
-    EXPECT_FALSE(r->keyActivatable);
-
-    KeyData active = keyUnder(pin, 0x11);
-    r = LibreSCRS::Agent::toCredentialRecord(entry, std::vector<KeyData>{active});
-    ASSERT_TRUE(r.has_value());
-    EXPECT_FALSE(r->keyActivationPending);
-    EXPECT_FALSE(r->keyActivatable);
-    EXPECT_EQ(r->activationKey, active.id);
+    const auto activatable = [&](bool lmActivatable, std::vector<ListingKey> keys) {
+        PinStatusEntry e = entry;
+        e.activatable = lmActivatable;
+        const auto r = LibreSCRS::Agent::toCredentialRecord(e, keys);
+        EXPECT_TRUE(r.has_value());
+        return r && r->activatable;
+    };
+    EXPECT_TRUE(activatable(true, {listed(keyUnder(pin, 0x11))}));
+    EXPECT_FALSE(activatable(false, {listed(keyUnder(pin, 0x11))})) << "the plugin cannot run it";
+    EXPECT_FALSE(activatable(true, {listed(keyUnder(pin, 0x11), /*offered=*/false)})) << "no key on offer";
+    EXPECT_FALSE(activatable(true, {listed(keyUnder(pin, 0x22))})) << "the key on offer is not one it protects";
+    EXPECT_FALSE(activatable(true, {})) << "no key at all";
 }
 
-// A PIN that protects two keys: which key's state would the record tell? None
-// is picked.
-TEST(CredentialRecordMap, PinProtectingTwoKeysTellsNoKeyActivation)
+TEST(CredentialRecordMap, UnblockedByIsTheTextOfTheUnblockingPin)
 {
-    const PinId pin{0x92, PinScope::Application, {}};
-    KeyData first = keyUnder(pin, 0x11);
-    first.activationPending = true;
-    first.activatable = true;
-    first.activationGuidance = LocalizedText{.key = "k", .defaultText = "t"};
-    KeyData second = keyUnder(pin, 0x22);
-    PinStatusEntry entry = entryNamed(pin);
-    entry.protects = {first.id, second.id};
-
-    for (const auto& keys : {std::vector<KeyData>{first, second}, std::vector<KeyData>{second, first}}) {
-        const auto r = LibreSCRS::Agent::toCredentialRecord(entry, keys);
-        ASSERT_TRUE(r.has_value());
-        EXPECT_FALSE(r->keyActivationPending);
-        EXPECT_FALSE(r->keyActivatable);
-        EXPECT_FALSE(r->keyActivationGuidanceKey.has_value());
-        EXPECT_FALSE(r->keyActivationGuidanceFallback.has_value());
-        EXPECT_FALSE(r->activationKey.has_value());
-    }
+    PinStatusEntry entry = entryNamed({0x92, PinScope::Application, {}});
+    entry.unblockable = true;
+    entry.unblockedBy = kPuk;
+    const auto r = toCredentialRecord(entry);
+    EXPECT_TRUE(r.unblockable);
+    EXPECT_EQ(r.unblockedBy, std::optional<std::string>{"0x81"});
 }
 
-TEST(CredentialRecordMap, PinProtectingNoDescribedKeyTellsNoKeyActivation)
+// Unblockable without a PIN the wire can name -- none at all, or one whose
+// PinId has no text -- is not offered for an unblock; a PIN that unblocks
+// one the plugin calls not unblockable names nothing.
+TEST(CredentialRecordMap, UnblockablePresentIffUnblockedByIs)
+{
+    PinStatusEntry none = entryNamed({0x92, PinScope::Application, {}});
+    none.unblockable = true;
+    EXPECT_FALSE(toCredentialRecord(none).unblockable);
+    EXPECT_FALSE(toCredentialRecord(none).unblockedBy.has_value());
+
+    PinStatusEntry nameless = none;
+    nameless.unblockedBy = PinId{0x81, PinScope::Df, {}};
+    EXPECT_FALSE(toCredentialRecord(nameless).unblockable);
+    EXPECT_FALSE(toCredentialRecord(nameless).unblockedBy.has_value());
+
+    PinStatusEntry notUnblockable = none;
+    notUnblockable.unblockable = false;
+    notUnblockable.unblockedBy = kPuk;
+    EXPECT_FALSE(toCredentialRecord(notUnblockable).unblockable);
+    EXPECT_FALSE(toCredentialRecord(notUnblockable).unblockedBy.has_value());
+}
+
+// The snapshot's keys: one per key of the listing, in its order, activatable
+// by the same rule over the key itself.
+TEST(CredentialKeys, EachKeyIsActivatableByTheSameRule)
 {
     const PinId pin{0x92, PinScope::Application, {}};
-    KeyData elsewhere = keyUnder({0x01, PinScope::Global, {}}, 0x22);
-    elsewhere.activationPending = true;
-    elsewhere.activatable = true;
+    KeyData canActivate = keyUnder(pin, 0x11);
+    canActivate.activatable = true;
+    KeyData notOffered = keyUnder(pin, 0x22);
+    notOffered.activatable = true;
+    KeyData cannot = keyUnder(pin, 0x33);
+    std::vector<ListingKey> keys{listed(canActivate), listed(notOffered, /*offered=*/false), listed(cannot)};
+    keys[0].pluginId = "plugin-a";
 
-    // The PIN names no key at all.
-    auto r = LibreSCRS::Agent::toCredentialRecord(entryNamed(pin), std::vector<KeyData>{elsewhere});
-    ASSERT_TRUE(r.has_value());
-    EXPECT_FALSE(r->keyActivationPending);
-    EXPECT_FALSE(r->keyActivatable);
-    EXPECT_FALSE(r->activationKey.has_value());
-
-    // The PIN names a key the card does not describe.
-    PinStatusEntry naming = entryNamed(pin);
-    naming.protects = {keyId(0x11)};
-    r = LibreSCRS::Agent::toCredentialRecord(naming, std::vector<KeyData>{elsewhere});
-    ASSERT_TRUE(r.has_value());
-    EXPECT_FALSE(r->keyActivationPending);
-    EXPECT_FALSE(r->keyActivatable);
-    EXPECT_FALSE(r->activationKey.has_value());
+    const auto out = LibreSCRS::Agent::toCredentialKeys(keys);
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].id, canActivate.id);
+    EXPECT_TRUE(out[0].activatable);
+    EXPECT_EQ(out[0].pluginId, "plugin-a");
+    EXPECT_FALSE(out[1].activatable);
+    EXPECT_FALSE(out[2].activatable);
 }
 
 // --- checked min/max length narrowing ---------------------------------------
@@ -412,16 +429,9 @@ TEST(CredentialRecordMap, GuidanceSplitsIntoKeyAndFallbackVerbatim)
     auto e = entryWith(PinKind::SignPin, 0x92);
     e.blockedGuidance =
         LocalizedText{.key = "core.pin.blockedContactIssuer", .defaultText = "Contact the issuer to recover this PIN."};
-    KeyData key = keyUnder(e.id, 0x11);
-    key.activationGuidance = LocalizedText{.key = "core.pin.keyActivationIssuerOnly",
-                                           .defaultText = "The signing key must be activated by the issuer."};
-    e.protects = {key.id};
-    const auto r = LibreSCRS::Agent::toCredentialRecord(e, std::vector<KeyData>{key});
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r->blockedGuidanceKey, "core.pin.blockedContactIssuer");
-    EXPECT_EQ(r->blockedGuidanceFallback, "Contact the issuer to recover this PIN.");
-    EXPECT_EQ(r->keyActivationGuidanceKey, "core.pin.keyActivationIssuerOnly");
-    EXPECT_EQ(r->keyActivationGuidanceFallback, "The signing key must be activated by the issuer.");
+    const auto r = toCredentialRecord(e);
+    EXPECT_EQ(r.blockedGuidanceKey, "core.pin.blockedContactIssuer");
+    EXPECT_EQ(r.blockedGuidanceFallback, "Contact the issuer to recover this PIN.");
 }
 
 TEST(CredentialRecordMap, AbsentGuidanceStaysDisengaged)
@@ -429,8 +439,6 @@ TEST(CredentialRecordMap, AbsentGuidanceStaysDisengaged)
     const auto r = toCredentialRecord(entryWith(PinKind::SignPin, 0x92));
     EXPECT_FALSE(r.blockedGuidanceKey.has_value());
     EXPECT_FALSE(r.blockedGuidanceFallback.has_value());
-    EXPECT_FALSE(r.keyActivationGuidanceKey.has_value());
-    EXPECT_FALSE(r.keyActivationGuidanceFallback.has_value());
 }
 
 // --- full scalar field carry-over -------------------------------------------
@@ -451,14 +459,13 @@ TEST(CredentialRecordMap, FullyPopulatedEntryMapsFieldForField)
     e.maxLength = std::size_t{12};
     e.canChange = true;
     e.unblockable = true;
+    e.unblockedBy = kPuk;
     e.activatable = true;
     e.recovery = PinRecovery::HolderViaPuk;
     KeyData key = keyUnder(e.id, 0x11);
-    key.activationPending = true;
-    key.activatable = true;
     e.protects = {key.id};
 
-    const auto mapped = LibreSCRS::Agent::toCredentialRecord(e, std::vector<KeyData>{key});
+    const auto mapped = LibreSCRS::Agent::toCredentialRecord(e, std::vector<ListingKey>{listed(key)});
     ASSERT_TRUE(mapped.has_value());
     const auto& r = *mapped;
     EXPECT_EQ(r.id, "0x92@app");
@@ -476,8 +483,8 @@ TEST(CredentialRecordMap, FullyPopulatedEntryMapsFieldForField)
     EXPECT_TRUE(r.canChange);
     EXPECT_TRUE(r.unblockable);
     EXPECT_TRUE(r.activatable);
-    EXPECT_TRUE(r.keyActivationPending);
-    EXPECT_TRUE(r.keyActivatable);
+    EXPECT_EQ(r.unblockedBy, std::optional<std::string>{"0x81"});
+    EXPECT_EQ(r.protects, std::vector<KeyIdentityBytes>{key.id.bytes});
     EXPECT_EQ(r.recovery, "holderViaPuk");
 }
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h> // GroupSnapshot / FieldSnapshot (composed, not re-rolled)
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,11 @@ struct CertSnapshot
     ///        KeyData::canSignPss) and the key is RSA. False for every other
     ///        key, whatever a plugin reported.
     bool canSignPss{false};
+    /// @brief How the certificate is tied to a key of the card.
+    CertPairing pairing{CertPairing::NoKey};
+    /// @brief The key the certificate offers: engaged only when the pairing
+    ///        offers a key and exactly one agreeing key of the card was found.
+    std::optional<KeyIdentityBytes> keyIdentity;
     // Closed-vocabulary tokens mirroring trustStatus (see the CertTrustStatus
     // comment above for the pairing): "trusted", "untrusted-root",
     // "broken-chain", "invalid", "expired", "revoked", "offline-unverified".

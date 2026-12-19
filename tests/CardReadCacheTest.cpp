@@ -262,7 +262,7 @@ TEST(CardReadCache, GettingCertificatesRefreshesTheSharedIdleWindow)
 // A partial entry (certs only, no identity yet) must not be destroyed by an
 // identity miss: get() returns nullopt for the absent half without erasing the
 // cached certs.
-TEST(CardReadCache, IdentityMissDoesNotEraseCachedCertificates)
+TEST(CardReadCache, IdentityMissKeepsTheCertificatesInTheEntry)
 {
     CardReadCache cache(30s);
     cache.putCertificates("card-A", makeCerts("abc123"), {});
@@ -277,7 +277,7 @@ TEST(CardReadCache, IdentityMissDoesNotEraseCachedCertificates)
 // onto an entry that already holds certs must scrub+replace only identity and
 // keep the cert half (an order-dependent contract the coexist test can't cover,
 // since it puts identity first when no certs exist yet).
-TEST(CardReadCache, PutIdentityPreservesCachedCertificates)
+TEST(CardReadCache, PutIdentityKeepsTheCertificatesInTheEntry)
 {
     CardReadCache cache(30s);
     cache.putCertificates("card-A", makeCerts("abc123"), {});

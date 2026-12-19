@@ -80,12 +80,12 @@ using RawCryptoPreflightOp =
 
 // References-only dependency bundle, mirroring SignFlowDeps minus the AdES
 // signer/params (the raw path has no SigningEngineProvider, no document
-// vocabulary — just the certId + the terminal op). Same front-half seams so the
+// vocabulary — just the key identity + the terminal op). Same front-half seams so the
 // shared FlowPrelude + the unified PIN/CAN credential provider are reused.
 struct RawCryptoFlowDeps
 {
     CardSessionHolder& holder;
-    // Reads the card and resolves the key certId names; the key it gives is
+    // Reads the card and resolves the key `key` names; the key it gives is
     // the one checked and the one used.
     CardViewSource& cardViews;
     PrompterClientBase& prompter;
@@ -94,7 +94,9 @@ struct RawCryptoFlowDeps
     OperationPhaseSink& phaseSink;
     std::string cardKey;
     std::string requester;
-    std::string certId; // selects the exact key/cert (SHA-256(DER))
+    // The key the request names, by identity: resolved on the card read, and
+    // the identity a signature is checked against.
+    LibreSCRS::Plugin::KeyId key;
     // Checks the request against the resolved key before any prompt (see
     // LmRawCrypto::preflight).
     // No preflight or no op wired for the request is a refusal (CardError)
