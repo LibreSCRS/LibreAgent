@@ -20,6 +20,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -214,6 +215,18 @@ public:
 private:
     template <class Args>
     Launched launchOperation(const OperationTarget& target, const ChannelFactory& channel, Args args);
+
+    // The client's leave to take a step on the card's PINs from within an
+    // operation it asked for: the authorization of PIN management for that
+    // same client, and a unit of its budget of credential changes.
+    [[nodiscard]] std::function<bool()> manageGateFor(const OperationTarget& target) const;
+    // The same leave for an operation the host already authorized as PIN
+    // management: the unit of the budget of credential changes alone.
+    [[nodiscard]] std::function<bool()> mutationUnitFor(const OperationTarget& target) const;
+    // The card's latest listing, as the agent keeps it when it is asked.
+    [[nodiscard]] std::function<std::optional<CredentialSnapshot>()> listingFor(const std::string& cardKey) const;
+    // Drops what the agent keeps of the card's lists once a step changed it.
+    [[nodiscard]] std::function<void()> cardChangedFor(const std::string& cardKey) const;
 
     AgentCore& m_core;
     std::shared_ptr<OperationSeams> m_seams;

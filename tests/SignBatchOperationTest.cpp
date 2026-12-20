@@ -36,6 +36,7 @@
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <expected>
@@ -52,6 +53,14 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
+
+// The steps before the PIN go through the production seam, as the agent
+// takes them; on the cards here the state calls for none.
+CredentialManager& stepSeam()
+{
+    static LmCredentialManager seam;
+    return seam;
+}
 
 // Stateless beyond its record of reads; shared by every operation here.
 FakeCardViewSource& cardViews()
@@ -228,6 +237,7 @@ FakeOperationChannel* runBatch(CardSessionHolder& holder, FakeSigner& signer, Fa
             .holder = &holder,
             .cardViews = cardViews(),
             .signer = signer,
+            .credentialManager = stepSeam(),
             .prompter = prompter,
             .serializer = serializer,
             .credentials = cache,
@@ -453,6 +463,7 @@ TEST(SignBatchOperation, MemfdSealFailureFinishesErrorClosed)
                               .holder = holder.get(),
                               .cardViews = cardViews(),
                               .signer = signer,
+                              .credentialManager = stepSeam(),
                               .prompter = prompter,
                               .serializer = serializer,
                               .credentials = cache,

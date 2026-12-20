@@ -80,6 +80,51 @@ struct PromptOptions
     // of the offered ones has a budget, which is every prompt but a CAN that
     // opted into the MRZ form.
     std::uint32_t altDeadlineMs = 0;
+
+    // --- what a PIN dialog asks for, and of whom -------------------------
+    //
+    // What the dialog is for. REQUIRED on every single-field PIN request and
+    // every change form, and deliberately without a default: the agent's
+    // prompt gate raises no PIN dialog that leaves it unset, so a flow that
+    // forgot it fails closed instead of showing a bare "Enter PIN". CAN, MRZ
+    // and notices carry none.
+    std::optional<LibreSCRS::PrompterWire::PromptPurpose> purpose = std::nullopt;
+    // The secret typed into the FIRST field: its role as a credential-kind
+    // token ("user"|"sign"|"puk"|"can"|"unknown"), its pinId text, and -- in
+    // pinLabel above -- the card's label for it, which the prompter shows only
+    // when the role is "unknown". The prompter translates the role.
+    std::string pinKind = {};
+    std::string pinId = {};
+    // The card's label of the key the operation or activation uses; empty
+    // when the request involves no key.
+    std::string keyLabel = {};
+    // Attempts of the first field's secret; absent when unknown. A prompter
+    // warns of the last attempt from retriesLeft == 1, in the same dialog.
+    std::optional<std::uint32_t> retriesLeft = std::nullopt;
+    std::optional<std::uint32_t> retriesMax = std::nullopt;
+    // Unblock only: the PIN being unblocked (the first field holds the PUK),
+    // the PUK's remaining uses, and the remaining unblocks of that PIN.
+    std::string targetPinKind = {};
+    std::string targetPinLabel = {};
+    std::optional<std::uint32_t> usesLeft = std::nullopt;
+    std::optional<std::uint32_t> unblocksLeft = std::nullopt;
+    // Change form only: the new PIN may stay unentered. Only a request that
+    // sets this may be answered with "new PIN not entered".
+    bool newPinOptional = false;
+    // PIN activation only: whether the same step also activates keyLabel.
+    std::optional<LibreSCRS::PrompterWire::KeyActivation> keyActivation = std::nullopt;
+    // Notices: guidance from the card plugin, as a catalog key and its English
+    // fallback, and the PIN's recovery as a credential-recovery token.
+    std::string guidanceKey = {};
+    std::string guidanceFallback = {};
+    std::string recovery = {};
+    // Bounds of the SECOND field of the change form (the new PIN and its
+    // confirmation), from the record of the PIN being set. minLength /
+    // maxLength above bound the FIRST field -- the only one of a single-field
+    // prompt -- from the record of the secret typed there; the two differ
+    // whenever the first field is a PUK. 0 means "not set".
+    std::uint32_t newMinLength = 0;
+    std::uint32_t newMaxLength = 0;
 };
 
 enum class PromptStatus : std::uint8_t {
@@ -134,11 +179,30 @@ enum class PromptStatus : std::uint8_t {
         return PromptStatus::Timeout;
     case PromptReplyStatus::OkMrz:
         return mrzAlternativeOffered ? PromptStatus::Ok : PromptStatus::Error;
+    case PromptReplyStatus::OkNoNew:
+        // A single field has no new PIN to leave out.
     case PromptReplyStatus::Error:
     case PromptReplyStatus::Unauthorized:
         break;
     }
     return PromptStatus::Error;
+}
+
+/// What a prompter's reply word means for a change form.
+///
+/// @p newPinOptional says whether THIS request allowed the new PIN to stay
+/// unentered. `OkNoNew` is success only then; the change form never offers the
+/// MRZ, so `OkMrz` is an error here.
+///
+/// @since 5.0
+[[nodiscard]] constexpr PromptStatus pinChangeStatusFor(PrompterWire::PromptReplyStatus reply,
+                                                        bool newPinOptional) noexcept
+{
+    using PrompterWire::PromptReplyStatus;
+    if (reply == PromptReplyStatus::OkNoNew) {
+        return newPinOptional ? PromptStatus::Ok : PromptStatus::Error;
+    }
+    return promptStatusFor(reply, /*mrzAlternativeOffered=*/false);
 }
 
 struct PromptResult
@@ -163,7 +227,7 @@ struct PromptResult
 // captured in ONE modal; the confirm re-entry never leaves the prompter.
 // Mirrors PromptResult: both secrets are present iff status == Ok, as
 // independently-cleansed Secure::Strings — the transport never crosses into
-// the core (never an fd/memfd).
+// the core (never an fd/memfd). The one exception is said by newPinEntered.
 struct PinChangePromptResult
 {
     PromptStatus status = PromptStatus::Error;
@@ -173,6 +237,13 @@ struct PinChangePromptResult
     // Localised explanation supplied by the prompter (empty on Ok), or a
     // diagnostic supplied by this client when transport I/O fails.
     std::string userMessage;
+    // False iff the holder kept the current PIN on a request that allowed the
+    // new one to stay unentered: status is Ok, `current` is present and
+    // `newPin` is absent. An explicit sign in both directions -- an empty new
+    // PIN is never taken for this. True by default, so a producer has to SAY
+    // that no new PIN was entered; appended with its default so every
+    // positional brace-init of the members above stays warning-free.
+    bool newPinEntered = true;
 };
 
 } // namespace LibreSCRS::Agent

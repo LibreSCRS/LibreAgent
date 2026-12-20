@@ -262,6 +262,9 @@ struct SignOutcome
         SigningEngineError,
         EngineUnavailable, // the signing engine could not be started (deployment)
         InvalidDocument,   // the document to sign is invalid/unreadable (client input)
+        // The key cannot be used until a step this request does not take has
+        // been completed: its PIN or the key itself waits for one.
+        KeyNotActive,
     };
     Status status{Status::CommunicationError};
     std::vector<std::uint8_t> signedDocumentBytes; // the finished AdES artifact (empty unless Ok)
@@ -286,17 +289,17 @@ public:
 };
 
 // 3d. CredentialManager — drives the plugin PIN-credential lifecycle entry
-//     points on the live session: per-PIN status, PIN change, transport-PIN
-//     activation, signing-key activation. One virtual per CardPlugin entry
-//     point; signatures mirror the LM virtuals (secrets are cleansing
-//     Secure::Strings — pinned by the LM's own static_asserts — never
-//     std::string copies). The session comes from the flow's
+//     points on the live session: per-PIN status, PIN change, unblock,
+//     transport-PIN activation, signing-key activation. One virtual per
+//     CardPlugin entry point; signatures mirror the LM virtuals (secrets are
+//     cleansing Secure::Strings — pinned by the LM's own static_asserts —
+//     never std::string copies). The session comes from the flow's
 //     CardSessionHolder exactly like the cert seam. A change is asked of ONE
-//     plugin: `candidates` of a mutating entry holds the plugin the flow's
-//     card view names for that PIN or key and no other, on the SAME passed
-//     session — never a new one. A plugin that does not implement the entry
-//     answers Unsupported: a VALID result, not an entry error. Production:
-//     LmCredentialManager; Fake* for tests.
+//     plugin: `plugin` of a mutating entry is the plugin that decides for
+//     that PIN or key, on the SAME passed session — never a new one, and
+//     never another plugin after it. A plugin that does not implement the
+//     entry answers Unsupported: a VALID result, the answer, not an entry
+//     error. Production: LmCredentialManager; Fake* for tests.
 
 // Result of CredentialManager::list: the PINs a card view lists and the keys
 // it lists, each as the plugin that decides for it publishes it. Both empty
@@ -318,21 +321,27 @@ public:
     // -> CardPlugin::changePIN: change the PIN @p pin names — the PinId a
     //    listed entry carries (PinStatusEntry::id), handed back unchanged.
     [[nodiscard]] virtual LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession& session,
-                                                                 const CandidateList& candidates,
+                                                                 const LibreSCRS::Plugin::CardPlugin& plugin,
                                                                  const LibreSCRS::Plugin::PinId& pin,
                                                                  const LibreSCRS::Secure::String& oldPin,
                                                                  const LibreSCRS::Secure::String& newPin) = 0;
+    // -> CardPlugin::unblockPIN: reset the PIN @p pin with the code @p puk
+    //    (PinStatusEntry::unblockedBy). An empty @p newPin sets no new PIN.
+    [[nodiscard]] virtual LibreSCRS::Plugin::PINResult
+    unblockPIN(LibreSCRS::SmartCard::CardSession& session, const LibreSCRS::Plugin::CardPlugin& plugin,
+               const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::PinId& puk,
+               const LibreSCRS::Secure::String& pukValue, const LibreSCRS::Secure::String& newPin) = 0;
     // -> CardPlugin::activateTransportPin: set the holder's PIN @p pin from
     //    the issuance transport value.
     [[nodiscard]] virtual LibreSCRS::Plugin::PINResult
-    activateTransportPin(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
+    activateTransportPin(LibreSCRS::SmartCard::CardSession& session, const LibreSCRS::Plugin::CardPlugin& plugin,
                          const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Secure::String& transportValue,
                          const LibreSCRS::Secure::String& newPin) = 0;
     // -> CardPlugin::activateSigningKey: VERIFY the operational SIGN PIN of
     //    the key @p key (a KeyData::id from list()) and perform the key
     //    ACTIVATE within one locked session.
     [[nodiscard]] virtual LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
-                                                                          const CandidateList& candidates,
+                                                                          const LibreSCRS::Plugin::CardPlugin& plugin,
                                                                           const LibreSCRS::Plugin::KeyId& key,
                                                                           const LibreSCRS::Secure::String& signPin) = 0;
 };

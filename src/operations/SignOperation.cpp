@@ -34,6 +34,7 @@ void SignOperation::doWork()
         .holder = *m_deps.holder,
         .cardViews = m_deps.cardViews,
         .signer = m_deps.signer,
+        .credentialManager = m_deps.credentialManager,
         .prompter = m_deps.prompter,
         .serializer = m_deps.serializer,
         .cache = m_deps.credentials,
@@ -43,6 +44,9 @@ void SignOperation::doWork()
         .params = m_deps.params,
         .token = token(),
         .refusalGenerationAtPublish = m_deps.refusalGenerationAtPublish,
+        .mayManageCredentials = m_deps.mayManageCredentials,
+        .cardChanged = m_deps.cardChanged,
+        .listing = m_deps.listing,
     });
     auto result = flow.run();
 

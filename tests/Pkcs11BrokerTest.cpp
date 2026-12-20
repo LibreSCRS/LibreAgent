@@ -99,6 +99,12 @@ struct Harness
     std::shared_ptr<Pkcs11::LeaseManager> lease = std::make_shared<Pkcs11::LeaseManager>(
         Pkcs11::LeaseConfig{.idleTimeout = minutes(10), .maxLifetime = hours(8)});
     AllowAllAuthorizer authz;
+    // Set: the authority is this recording one rather than authz.
+    std::optional<FakeAuthorizer> recording;
+    // The per-caller budget of credential changes; unset: not wired.
+    std::function<bool(const CallerToken&)> allowCredentialChange;
+    // The lease state the sign seam was handed last.
+    std::optional<Pkcs11Broker::LeasePinState> signPinState;
 
     // Injected clock the lease reads through Pkcs11Broker::nowOr.
     steady_clock::time_point clockNow{};
@@ -136,7 +142,7 @@ struct Harness
     {
         return Pkcs11Broker{Pkcs11Broker::Deps{
             .lease = lease,
-            .authorizer = authz,
+            .authorizer = recording ? static_cast<Authorizer&>(*recording) : static_cast<Authorizer&>(authz),
             .certDer = certDerSeam([this](const std::string&, const std::string&) { return certDerResult; }),
             .publicKey = publicKeySeam([this](const std::string&, const KeyIdentityBytes&) {
                 ++publicKeyCalls;
@@ -147,8 +153,9 @@ struct Harness
                 return loginOutcome;
             }),
             .signRaw = cryptoSeam([this](const std::string&, const KeyIdentityBytes&, std::span<const std::uint8_t>,
-                                         const std::string& requester, const Pkcs11Broker::LeasePinState&) {
+                                         const std::string& requester, const Pkcs11Broker::LeasePinState& pinState) {
                 ++signCalls;
+                signPinState = pinState;
                 capturedSignRequester = requester;
                 if (onSignSeam) {
                     onSignSeam();
@@ -172,6 +179,7 @@ struct Harness
             .resolveCardKey = [this](const std::string&) { return cardKey; },
             .shutdown = shutdown,
             .now = [this]() { return clockNow; },
+            .allowCredentialChange = allowCredentialChange,
         }};
     }
 };
@@ -1073,4 +1081,74 @@ TEST(Pkcs11Broker, AnUnwiredDeriveIsNotSupported)
     EXPECT_NO_THROW(
         outcome = deriveOutcome(obj, MechParamsEcdh{.peerPublicPoint = {0x04}, .kdf = kEcdhKdfNull, .sharedData = {}}));
     EXPECT_EQ(outcome, Pkcs11Broker::CryptoOutcome::NotSupported);
+}
+
+// --- the leave to take a step before the PIN ---------------------------------
+
+namespace {
+
+bool askedToManage(const FakeAuthorizer& authorizer)
+{
+    for (const auto& [action, caller] : authorizer.calls) {
+        if (action == kActionCredentialsManage && caller == appCaller().busName) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+// A lease grants the operation, not a step on the card's PINs: a caller that
+// may log in and may not manage the PINs gets no step before the PIN.
+TEST(Pkcs11Broker, RawSignWithManageDeniedOffersNoPreparation)
+{
+    Harness h;
+    h.recording.emplace();
+    h.recording->allowAll = false;
+    h.recording->allow(kActionPkcs11Login);
+    int changes = 0;
+    h.allowCredentialChange = [&changes](const CallerToken&) {
+        ++changes;
+        return true;
+    };
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
+
+    ASSERT_TRUE(h.signPinState.has_value());
+    ASSERT_TRUE(h.signPinState->mayManageCredentials);
+    EXPECT_FALSE(h.signPinState->mayManageCredentials());
+    EXPECT_TRUE(askedToManage(*h.recording));
+    EXPECT_EQ(changes, 0) << "a refused step spends nothing of the budget";
+}
+
+TEST(Pkcs11Broker, RawSignWithManageAllowedChargesTheBudgetOfChanges)
+{
+    Harness h;
+    h.recording.emplace();
+    int changes = 0;
+    h.allowCredentialChange = [&changes](const CallerToken&) {
+        ++changes;
+        return true;
+    };
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
+
+    ASSERT_TRUE(h.signPinState.has_value());
+    EXPECT_TRUE(h.signPinState->mayManageCredentials());
+    EXPECT_TRUE(askedToManage(*h.recording));
+    EXPECT_EQ(changes, 1);
+}
+
+TEST(Pkcs11Broker, UnwiredBudgetOfChangesOffersNoPreparation)
+{
+    Harness h;
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
+
+    ASSERT_TRUE(h.signPinState.has_value());
+    EXPECT_FALSE(h.signPinState->mayManageCredentials());
 }

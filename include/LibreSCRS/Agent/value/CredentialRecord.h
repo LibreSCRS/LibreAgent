@@ -96,6 +96,12 @@ struct CredentialKey
     bool activatable = false;
     // The plugin that decided for the key; empty: none.
     std::string pluginId;
+    // The card's label of the key, for the dialog that names it.
+    std::string label = {};
+    // The PIN the key is under, as its record names it; none for a key
+    // without one. Of the PIN records that list the key, the activation
+    // takes this PIN's.
+    std::optional<LibreSCRS::Plugin::PinId> pin = {};
     [[nodiscard]] bool operator==(const CredentialKey&) const = default;
 };
 
@@ -365,6 +371,8 @@ toCredentialRecords(std::span<const LibreSCRS::Plugin::PinStatusEntry> entries, 
             .activatable =
                 activatableOnListing(key.record.activatable, std::span{&key.record.id, std::size_t{1}}, keys),
             .pluginId = key.pluginId,
+            .label = key.record.label,
+            .pin = key.record.pin,
         });
     }
     return out;

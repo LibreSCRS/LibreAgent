@@ -3,9 +3,11 @@
 #pragma once
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
+#include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include <LibreSCRS/Auth/PaceSecretKind.h>
 #include <LibreSCRS/Secure/String.h>
 
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,7 +26,10 @@ struct FakePrompter final : PrompterClientBase
     PromptResult mrzResult{PromptStatus::Error, std::nullopt, "unseeded"};
     PinChangePromptResult pinChangeResult{PromptStatus::Error, std::nullopt, std::nullopt, "unseeded"};
 
-    enum class Kind { Pin, Can, Mrz, PinChange };
+    // What a notice answers; a notice carries no secret either way.
+    PromptStatus noticeStatus{PromptStatus::Error};
+
+    enum class Kind { Pin, Can, Mrz, PinChange, Notice };
     std::vector<Kind> calls;
     int cancels{0};
     // Which prompt each dismissal named: two dialogs can be on screen, so
@@ -37,6 +42,11 @@ struct FakePrompter final : PrompterClientBase
     // Options as received by the CAN prompt; tests assert the alternative
     // kinds a caller advertised (altKinds) reached the prompter seam.
     PromptOptions lastCanPromptOptions;
+    // Options as received by the single-field PIN prompt.
+    PromptOptions lastPinPromptOptions;
+    // The last notice shown, and the options it came with.
+    std::optional<LibreSCRS::PrompterWire::NoticeKind> lastNoticeKind;
+    PromptOptions lastNoticeOptions;
 
     // Script the reply a prompter gives when the user took the in-dialog
     // switch to MRZ on a CAN request: an Ok carrying the MRZ payload and the
@@ -46,9 +56,10 @@ struct FakePrompter final : PrompterClientBase
         canResult = PromptResult{PromptStatus::Ok, std::move(payload), "", LibreSCRS::Auth::PaceSecretKind::Mrz};
     }
 
-    [[nodiscard]] PromptResult requestPin(const PromptOptions&) override
+    [[nodiscard]] PromptResult requestPin(const PromptOptions& options) override
     {
         calls.push_back(Kind::Pin);
+        lastPinPromptOptions = options;
         return pinResult;
     }
     [[nodiscard]] PromptResult requestCan(const PromptOptions& options) override
@@ -67,6 +78,14 @@ struct FakePrompter final : PrompterClientBase
         calls.push_back(Kind::PinChange);
         lastChangePromptOptions = options;
         return pinChangeResult;
+    }
+    [[nodiscard]] PromptStatus showNotice(LibreSCRS::PrompterWire::NoticeKind kind,
+                                          const PromptOptions& options) override
+    {
+        calls.push_back(Kind::Notice);
+        lastNoticeKind = kind;
+        lastNoticeOptions = options;
+        return noticeStatus;
     }
     void cancel(const std::string& promptId) noexcept override
     {

@@ -38,7 +38,9 @@
 #include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
 
+#include <LibreSCRS/Agent/backend/Authorizer.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -69,8 +71,10 @@ public:
     std::vector<std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>>
     resolveCandidates(std::span<const std::uint8_t>, LibreSCRS::SmartCard::CardSession&) override
     {
-        return SigningCard::candidates();
+        return candidates.empty() ? SigningCard::candidates() : candidates;
     }
+    // Set before anything is launched: the card in the reader is this one.
+    std::vector<std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>> candidates;
 };
 
 class StubReader final : public CardReader
@@ -159,6 +163,7 @@ struct ChannelRecord
     std::mutex mutex;
     std::vector<OperationStatus> finishes;
     std::vector<std::string> finishKeys;
+    std::vector<ErrorCode> codes;
     int results{0};
 
     int finishCount()
@@ -174,10 +179,12 @@ public:
     explicit RecordingChannel(std::shared_ptr<ChannelRecord> record) : m_record(std::move(record)) {}
 
     void emitPropertiesChanged() noexcept override {}
-    void emitFinished(OperationStatus status, ErrorCode, std::string_view msgKey, std::string_view) noexcept override
+    void emitFinished(OperationStatus status, ErrorCode code, std::string_view msgKey,
+                      std::string_view) noexcept override
     {
         std::lock_guard lk(m_record->mutex);
         m_record->finishes.push_back(status);
+        m_record->codes.push_back(code);
         m_record->finishKeys.emplace_back(msgKey);
     }
     bool emitResult(const ResultPayload&) noexcept override
@@ -465,11 +472,18 @@ TEST_F(OperationLauncherTest, ASignGetsEveryDependency)
     auto holder = makeHolder();
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::Sign{.params = someParams()});
-    auto& [dHolder, dCardViews, dSigner, dPrompter, dSerializer, dCredentials, dCardKey, dReaderName, dRequester,
-           dParams, dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dSigner, dCredentialManager, dPrompter, dSerializer, dCredentials, dCardKey,
+           dReaderName, dRequester, dParams, dRefusalGeneration, dMayManage, dCardChanged, dListing] = deps;
     EXPECT_EQ(dHolder, holder.get());
     EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dSigner, signer.get());
+    EXPECT_EQ(&dCredentialManager, credentials.get());
+    EXPECT_TRUE(dMayManage);
+    EXPECT_TRUE(dCardChanged);
+    ASSERT_TRUE(dListing);
+    EXPECT_FALSE(dListing().has_value()) << "the card was never listed";
+    core->credentialSnapshotCache().put(kCardKey, CredentialSnapshot{});
+    EXPECT_TRUE(dListing().has_value()) << "the listing as the agent keeps it when asked";
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
     EXPECT_EQ(&dCredentials, &core->credentialCache());
@@ -490,11 +504,18 @@ TEST_F(OperationLauncherTest, ASignBatchGetsEveryDependency)
                                               {.displayName = "b.pdf", .bytes = {2}}};
     auto deps = launcher->depsFor(holder.get(), target,
                                   OperationLauncher::SignBatch{.params = someParams(), .documents = documents});
-    auto& [dHolder, dCardViews, dSigner, dPrompter, dSerializer, dCredentials, dCardKey, dReaderName, dRequester,
-           dParams, dDocuments, dRefusalGeneration] = deps;
+    auto& [dHolder, dCardViews, dSigner, dCredentialManager, dPrompter, dSerializer, dCredentials, dCardKey,
+           dReaderName, dRequester, dParams, dDocuments, dRefusalGeneration, dMayManage, dCardChanged, dListing] = deps;
     EXPECT_EQ(dHolder, holder.get());
     EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dSigner, signer.get());
+    EXPECT_EQ(&dCredentialManager, credentials.get());
+    EXPECT_TRUE(dMayManage);
+    EXPECT_TRUE(dCardChanged);
+    ASSERT_TRUE(dListing);
+    EXPECT_FALSE(dListing().has_value()) << "the card was never listed";
+    core->credentialSnapshotCache().put(kCardKey, CredentialSnapshot{});
+    EXPECT_TRUE(dListing().has_value()) << "the listing as the agent keeps it when asked";
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
     EXPECT_EQ(&dCredentials, &core->credentialCache());
@@ -569,7 +590,8 @@ TEST_F(OperationLauncherTest, AnActivateSigningKeyGetsEveryDependency)
     key.bytes.fill(0x4B);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ActivateSigningKey{.key = key});
     auto& [dHolder, dCardViews, dCredentials, dPrompter, dSerializer, dCredCache, dSnapshotCache, dReadCache, dCardKey,
-           dReaderName, dRequester, dArtifact, dRefusalGeneration, dKey] = deps;
+           dReaderName, dRequester, dArtifact, dRefusalGeneration, dKey, dMayManage] = deps;
+    EXPECT_TRUE(dMayManage);
     EXPECT_EQ(dHolder, holder.get());
     EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dCredentials, credentials.get());
@@ -909,3 +931,87 @@ TEST_F(OperationLauncherTest, AnotherCardsOperationInTheSameQueueStillAsks)
 }
 
 } // namespace
+
+// --- the leave to take a step before the PIN ---------------------------------
+
+namespace {
+
+bool askedToManage(const FakeAuthorizer& authorizer)
+{
+    return std::ranges::any_of(authorizer.calls, [](const auto& call) {
+        return call.first == kActionCredentialsManage && call.second == kCaller;
+    });
+}
+
+} // namespace
+
+// A client may sign and may not manage the card's PINs: the PIN that has to be
+// changed first is not changed from within its signature.
+TEST_F(OperationLauncherTest, SignOverTheSocketWithManageDeniedOffersNoPreparation)
+{
+    const auto card = CardScenarios::pinNeedsChangeChangeable();
+    resolver.candidates = card.candidates();
+    authorizer.allowAll = false;
+    authorizer.allow(kActionSign);
+    credentials->changePinResult = {.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok};
+    prompter->noticeStatus = PromptStatus::Ok;
+    SignParams params = someParams();
+    params.certId = sha256Hex(card.certificate);
+
+    ASSERT_TRUE(launcher->launch(target, recordingChannel(), OperationLauncher::Sign{.params = params}).has_value());
+    ASSERT_TRUE(waitFor([&] { return record->finishCount() == 1; })) << "the operation never finished";
+
+    using Kind = FakePrompter::Kind;
+    EXPECT_EQ(prompter->calls, (std::vector<Kind>{Kind::Notice})) << "a notice, and no secret asked for";
+    EXPECT_EQ(std::ranges::find(credentials->calls, FakeCredentialManager::Call::ChangePin), credentials->calls.end());
+    EXPECT_TRUE(askedToManage(authorizer));
+    std::lock_guard lk(record->mutex);
+    EXPECT_EQ(record->finishes.front(), OperationStatus::Error);
+    EXPECT_EQ(record->codes.front(), ErrorCode::KeyNotActive);
+}
+
+// The activation of a key is PIN management, authorized as such where it was
+// asked for: a step on the key's PIN before it asks for nothing more than a
+// unit of the client's budget of credential changes.
+TEST_F(OperationLauncherTest, AStepBeforeAnActivationAsksNoSecondAuthorization)
+{
+    auto holder = makeHolder();
+    auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::ActivateSigningKey{});
+    authorizer.allowAll = false;
+    authorizer.calls.clear();
+
+    ASSERT_TRUE(deps.mayManageCredentials);
+    EXPECT_TRUE(deps.mayManageCredentials());
+    EXPECT_TRUE(authorizer.calls.empty());
+    // The unit is spent: the budget runs out.
+    bool refused = false;
+    for (std::size_t i = 0; i < RateLimiter::kMaxPerWindow && !refused; ++i) {
+        refused = !deps.mayManageCredentials();
+    }
+    EXPECT_TRUE(refused) << "each step spends a unit of the budget";
+}
+
+TEST_F(OperationLauncherTest, SignOverTheSocketWithManageAllowedTakesTheStep)
+{
+    const auto card = CardScenarios::pinNeedsChangeChangeable();
+    resolver.candidates = card.candidates();
+    credentials->changePinResult = {.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok};
+    prompter->pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue},
+                              LibreSCRS::Secure::String{CardScenarios::kNewPinValue}, ""};
+    prompter->noticeStatus = PromptStatus::Ok;
+    core->credentialSnapshotCache().put(kCardKey, CredentialSnapshot{});
+    SignParams params = someParams();
+    params.certId = sha256Hex(card.certificate);
+
+    ASSERT_TRUE(launcher->launch(target, recordingChannel(), OperationLauncher::Sign{.params = params}).has_value());
+    ASSERT_TRUE(waitFor([&] { return record->finishCount() == 1; })) << "the operation never finished";
+
+    using Kind = FakePrompter::Kind;
+    ASSERT_FALSE(prompter->calls.empty());
+    EXPECT_EQ(prompter->calls.front(), Kind::PinChange);
+    EXPECT_NE(std::ranges::find(credentials->calls, FakeCredentialManager::Call::ChangePin), credentials->calls.end());
+    EXPECT_TRUE(askedToManage(authorizer));
+    EXPECT_FALSE(core->credentialSnapshotCache().get(kCardKey).has_value())
+        << "a step that reached the card drops what the agent keeps of its lists";
+}

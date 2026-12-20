@@ -18,6 +18,7 @@
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h> // seed the read cache for residency assertions
 #include <LibreSCRS/Agent/value/CredentialRecord.h>
+#include <LibreSCRS/Agent/value/PinIdText.h>
 
 #include "fakes/FakeCardViewSource.h"
 #include "fakes/FakeCredentialManager.h"
@@ -103,7 +104,7 @@ CredentialSnapshot makeSignSnapshot(const CardScenarios::CardScenario& card, boo
     r.protects = {key.bytes};
     CredentialSnapshot snapshot;
     snapshot.records.push_back(std::move(r));
-    snapshot.keys.push_back(CredentialKey{.id = key, .activatable = keyActivatable, .pluginId = {}});
+    snapshot.keys.push_back(CredentialKey{.id = key, .activatable = keyActivatable, .pluginId = {}, .pin = card.pin});
     snapshot.version = 1;
     return snapshot;
 }
@@ -129,6 +130,8 @@ struct Harness
     // When set, run() binds THIS seam instead of `credentials` (the REAL
     // LmCredentialManager for the routing rig).
     CredentialManager* seamOverride = nullptr;
+    // The client's leave to take a step on the key's PIN first.
+    std::function<bool()> mayManage = [] { return true; };
     FakePrompter prompter;
     PromptSerializer serializer;
     CredentialCache cache;
@@ -146,7 +149,7 @@ struct Harness
     {
         // A collectable SIGN PIN by default; the capability-gated tests never
         // reach it, the seam-driven tests do.
-        prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1234"}, ""};
+        prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"123456"}, ""};
     }
 
     // Seed BOTH invalidatable caches for this card so a residency assertion can
@@ -186,6 +189,7 @@ struct Harness
             .artifact = "signing-key",
             .token = source.token(),
             .refusalGenerationAtPublish = LibreSCRS::Agent::PublishedRefusalGeneration{0},
+            .mayManageCredentials = mayManage,
         });
     }
 };
@@ -278,7 +282,7 @@ TEST(KeyActivationFlow, SeamOkPassesThrough)
     const auto result = h.run();
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
-    EXPECT_EQ(h.credentials.lastSignPin, LibreSCRS::Secure::String{"1234"})
+    EXPECT_EQ(h.credentials.lastSignPin, LibreSCRS::Secure::String{"123456"})
         << "the prompted SIGN PIN must be the exact secret handed to activateSigningKey";
     EXPECT_EQ(h.credentials.lastKey, std::optional{h.card.key})
         << "the activation names the key of the request, not one the seam picks";
@@ -409,11 +413,15 @@ TEST(KeyActivationFlow, ActivationGoesOnlyToThePluginThatDecidesForTheKey)
     namespace Scenarios = CardScenarios;
     Harness h;
     h.card = Scenarios::decidingPluginAnswersUnsupported();
+    // A key is activated alone only with a PIN out of transport mode.
+    auto& pin = h.card.card->pin(h.card.pin);
+    pin.lifecycle = LibreSCRS::Plugin::PinState::Operational;
+    pin.value = LibreSCRS::Secure::String{std::string{Scenarios::kPinValue}};
     h.candidates = h.card.candidates();
     h.snapshot = makeSignSnapshot(h.card, /*keyActivatable=*/true);
     h.key = h.card.key;
     h.prompter.pinResult =
-        PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kTransportValue}}, ""};
+        PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kPinValue}}, ""};
     LmCredentialManager realSeam;
     h.seamOverride = &realSeam;
 
@@ -527,6 +535,13 @@ TEST_P(KeyActivationUnderSecureMessaging, TheActivationIsTheOnlyCommandAndGoesTo
         EXPECT_EQ(h.card.card->log.count(entry), 0U) << describe(h.card.card->log.calls());
     }
     EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1U);
+    // The whole of what the deciding plugin is asked: a new call -- a PIN
+    // verified first, a state read, a second step -- fails here.
+    std::vector<CardEntry> deciding;
+    for (const CardCall& call : h.card.card->log.calls("scripted-first")) {
+        deciding.push_back(call.entry);
+    }
+    EXPECT_EQ(deciding, std::vector{CardEntry::ActivateSigningKey}) << describe(h.card.card->log.calls());
     EXPECT_TRUE(h.card.card->log.calls("scripted-second").empty())
         << describe(h.card.card->log.calls("scripted-second"));
     const auto published = h.card.publishedKey(h.card.key);
@@ -538,6 +553,81 @@ INSTANTIATE_TEST_SUITE_P(EveryWay, KeyActivationUnderSecureMessaging, ::testing:
                          [](const ::testing::TestParamInfo<CardScenarios::NamedScenario>& info) {
                              return std::string{info.param.name};
                          });
+
+// The listing names the key under two PIN records: first another PIN that
+// lists the key among those it protects, then the PIN the key is under. The
+// dialog names the key's own PIN, with its bounds -- the PIN the card
+// verifies for the key -- and never the first record that mentions the key.
+TEST(KeyActivationFlow, UnderSecureMessagingTheDialogNamesThePinTheKeyIsUnder)
+{
+    Harness h;
+    h.card = Scenarios::secureMessagingAlreadyEstablished();
+    Scenarios::Detail::keyWaitsForActivation(h.card, true);
+    h.candidates = h.card.candidates();
+    h.snapshot = listingOf(h.card);
+    h.key = h.card.key;
+    const CredentialRecord* own = listedPin(*h.snapshot, h.card);
+    ASSERT_NE(own, nullptr);
+    ASSERT_EQ(own->minLength, std::optional<int>{6});
+    CredentialRecord other = *own;
+    other.pin = Scenarios::Detail::kUserPin;
+    other.id = pinIdText(other.pin).value();
+    other.label = "Another PIN";
+    other.minLength = 4;
+    other.maxLength = 4;
+    h.snapshot->records.insert(h.snapshot->records.begin(), std::move(other));
+    h.prompter.pinResult =
+        PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kPinValue}}, ""};
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+    h.holderSession = h.card.session;
+    h.card.card->log.clear();
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+    const auto& o = h.prompter.lastPinPromptOptions;
+    EXPECT_EQ(o.pinId, pinIdText(h.card.pin).value()) << "the dialog names the PIN the card verifies";
+    EXPECT_EQ(o.minLength, 6U);
+    EXPECT_EQ(o.maxLength, 8U);
+    EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1U)
+        << describe(h.card.card->log.calls());
+}
+
+// The listing names the key under two records of the same PIN. Which of the
+// two the card means is not known, so neither is picked by the order of the
+// list: the activation is not offered, and nothing is asked or sent.
+TEST(KeyActivationFlow, UnderSecureMessagingTwoRecordsOfTheKeysPinOfferNoActivation)
+{
+    Harness h;
+    h.card = Scenarios::secureMessagingAlreadyEstablished();
+    Scenarios::Detail::keyWaitsForActivation(h.card, true);
+    h.candidates = h.card.candidates();
+    h.snapshot = listingOf(h.card);
+    h.key = h.card.key;
+    const CredentialRecord* own = listedPin(*h.snapshot, h.card);
+    ASSERT_NE(own, nullptr);
+    ASSERT_NE(listedKey(*h.snapshot, h.card), nullptr);
+    ASSERT_TRUE(listedKey(*h.snapshot, h.card)->activatable);
+    CredentialRecord twin = *own;
+    twin.label = "The same PIN, listed again";
+    twin.minLength = 4;
+    twin.maxLength = 4;
+    h.snapshot->records.push_back(std::move(twin));
+    h.prompter.pinResult =
+        PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kPinValue}}, ""};
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+    h.holderSession = h.card.session;
+    h.card.card->log.clear();
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+    EXPECT_TRUE(h.prompter.calls.empty()) << "no dialog of any kind";
+    EXPECT_TRUE(h.cardViews.reads.empty());
+    EXPECT_TRUE(h.card.card->log.calls().empty()) << describe(h.card.card->log.calls());
+}
 
 // A channel that comes up after a plain listing puts the activation under the
 // rules of secure messaging all the same: the session carries it, or a
@@ -579,4 +669,243 @@ TEST(KeyActivationFlow, SecureMessagingThatCameUpAfterThePlainListingReadsNoList
         EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateSigningKey), 1U) << "standIn=" << standIn;
         EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1U) << "standIn=" << standIn;
     }
+}
+
+// --- before the activation: the state of the PIN ------------------------------
+
+namespace {
+
+// The card in the reader is @p card, listed with its key on offer for
+// activation.
+void putIn(Harness& h, Scenarios::CardScenario card)
+{
+    h.card = std::move(card);
+    h.candidates = h.card.candidates();
+    h.snapshot = makeSignSnapshot(h.card, /*keyActivatable=*/true);
+    h.key = h.card.key;
+    h.card.card->log.clear();
+}
+
+std::size_t mutations(const Scenarios::CardScenario& card)
+{
+    std::size_t n = 0;
+    for (const auto& call : card.card->log.calls()) {
+        n += (call.entry == CardEntry::ChangePin || call.entry == CardEntry::UnblockPin ||
+              call.entry == CardEntry::ActivateTransportPin || call.entry == CardEntry::ActivateSigningKey)
+                 ? 1U
+                 : 0U;
+    }
+    return n;
+}
+
+} // namespace
+
+TEST(KeyActivationFlow, PromptNamesThePinTheKeyTheCardAndRetries)
+{
+    Harness h;
+    putIn(h, Scenarios::operationalPinKeyPendingActivatable());
+    h.prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kPinValue}, ""};
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+    const auto& o = h.prompter.lastPinPromptOptions;
+    EXPECT_EQ(o.purpose, LibreSCRS::PrompterWire::PromptPurpose::ActivateKey);
+    EXPECT_EQ(o.pinKind, "sign");
+    EXPECT_EQ(o.pinId, pinIdText(h.card.pin).value());
+    EXPECT_EQ(o.keyLabel, "Signature key");
+    EXPECT_EQ(o.cardLabel, "Signature key") << "the holder's name, never the reader's";
+    EXPECT_EQ(o.retriesLeft, std::optional<std::uint32_t>{3});
+    EXPECT_EQ(o.minLength, 6U);
+    EXPECT_EQ(o.maxLength, 8U);
+}
+
+// The PIN has to be changed before the key can be: the change comes first,
+// then the dialog that activates the key.
+TEST(KeyActivationFlow, ActivatesTheKeyThenAsksToUse)
+{
+    Harness h;
+    auto card = Scenarios::pinNeedsChangeChangeable();
+    Scenarios::Detail::keyWaitsForActivation(card, true);
+    putIn(h, std::move(card));
+    h.prompter.pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kPinValue},
+                              LibreSCRS::Secure::String{Scenarios::kNewPinValue}, ""};
+    h.prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kNewPinValue}, ""};
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+    EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::PinChange, FakePrompter::Kind::Pin}));
+    EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ChangePin), 1u);
+    EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1u);
+    const auto key = h.card.publishedKey(h.card.key);
+    ASSERT_TRUE(key.has_value());
+    EXPECT_FALSE(key->activationPending);
+}
+
+TEST(KeyActivationFlow, InactiveKeyEndsWithTheChannelsOwnRefusal)
+{
+    // Listed for activation; the card read now says the key cannot be.
+    Harness h;
+    putIn(h, Scenarios::operationalPinKeyPendingNotActivatable());
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+    EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::Notice}));
+    EXPECT_EQ(h.prompter.lastNoticeKind, LibreSCRS::PrompterWire::NoticeKind::KeyNotActive);
+    EXPECT_EQ(mutations(h.card), 0U);
+}
+
+TEST(KeyActivationFlow, BlockedPinEndsBlockedWithANotice)
+{
+    Harness h;
+    auto card = Scenarios::blockedPinNoRecovery();
+    Scenarios::Detail::keyWaitsForActivation(card, true);
+    putIn(h, std::move(card));
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Blocked);
+    EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::Notice}));
+    EXPECT_EQ(mutations(h.card), 0U);
+}
+
+TEST(KeyActivationFlow, ManageDeniedOffersNoPreparation)
+{
+    Harness h;
+    auto card = Scenarios::pinNeedsChangeChangeable();
+    Scenarios::Detail::keyWaitsForActivation(card, true);
+    putIn(h, std::move(card));
+    h.mayManage = [] { return false; };
+    LmCredentialManager realSeam;
+    h.seamOverride = &realSeam;
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+    EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::Notice}));
+    EXPECT_EQ(h.prompter.lastNoticeKind, LibreSCRS::PrompterWire::NoticeKind::PinNeedsChange);
+    EXPECT_EQ(mutations(h.card), 0U);
+}
+
+// --- a channel that rises in the step before the activation -----------------
+
+namespace {
+
+// The production seam, with a card that raises its channel inside a step,
+// unannounced: the session carries secure messaging from that call on.
+class ChannelRaisingSeam final : public CredentialManager
+{
+public:
+    CredentialListing list(const CardView& view) override
+    {
+        return m_seam.list(view);
+    }
+    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession& session,
+                                           const LibreSCRS::Plugin::CardPlugin& plugin,
+                                           const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Secure::String& oldPin,
+                                           const LibreSCRS::Secure::String& newPin) override
+    {
+        auto answer = m_seam.changePIN(session, plugin, pin, oldPin, newPin);
+        raise(session);
+        return answer;
+    }
+    LibreSCRS::Plugin::PINResult unblockPIN(LibreSCRS::SmartCard::CardSession& session,
+                                            const LibreSCRS::Plugin::CardPlugin& plugin,
+                                            const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::PinId& puk,
+                                            const LibreSCRS::Secure::String& pukValue,
+                                            const LibreSCRS::Secure::String& newPin) override
+    {
+        auto answer = m_seam.unblockPIN(session, plugin, pin, puk, pukValue, newPin);
+        raise(session);
+        return answer;
+    }
+    LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession& session,
+                                                      const LibreSCRS::Plugin::CardPlugin& plugin,
+                                                      const LibreSCRS::Plugin::PinId& pin,
+                                                      const LibreSCRS::Secure::String& transportValue,
+                                                      const LibreSCRS::Secure::String& newPin) override
+    {
+        auto answer = m_seam.activateTransportPin(session, plugin, pin, transportValue, newPin);
+        raise(session);
+        return answer;
+    }
+    LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
+                                                    const LibreSCRS::Plugin::CardPlugin& plugin,
+                                                    const LibreSCRS::Plugin::KeyId& key,
+                                                    const LibreSCRS::Secure::String& signPin) override
+    {
+        return m_seam.activateSigningKey(session, plugin, key, signPin);
+    }
+
+private:
+    static void raise(LibreSCRS::SmartCard::CardSession& session)
+    {
+        LibreSCRS::SmartCard::Testing::installStandInChannel(
+            session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+    }
+    LmCredentialManager m_seam;
+};
+
+} // namespace
+
+// The change the PIN needed raised the card's channel: nothing is read under
+// it, and the activation follows with no count of tries in its dialog.
+TEST(KeyActivationFlow, AChannelThatRisesInTheChangeReadsNothingAfterIt)
+{
+    Harness h;
+    auto card = Scenarios::pinNeedsChangeChangeable();
+    Scenarios::Detail::keyWaitsForActivation(card, true);
+    putIn(h, std::move(card));
+    h.holderSession = h.card.session;
+    h.prompter.pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kPinValue},
+                              LibreSCRS::Secure::String{Scenarios::kNewPinValue}, ""};
+    h.prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kNewPinValue}, ""};
+    ChannelRaisingSeam seam;
+    h.seamOverride = &seam;
+
+    const auto result = h.run();
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << describe(h.card.card->log.calls());
+    EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::PinChange, FakePrompter::Kind::Pin}));
+    EXPECT_EQ(h.cardViews.reads.size(), 1U) << "only the read before the step";
+    EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateSigningKey), 1U);
+    EXPECT_EQ(h.prompter.lastPinPromptOptions.retriesLeft, std::nullopt);
+}
+
+// The transport PIN taken into use raised the card's channel. What the read
+// before said of that PIN no longer holds: the activation is not refused for
+// a transport state the step ended.
+TEST(KeyActivationFlow, AChannelThatRisesInTheTransportStepStillActivatesTheKey)
+{
+    Harness h;
+    auto card = Scenarios::transportPinActivatableKeyActive();
+    card.card->key(card.key).record.activatable = true;
+    putIn(h, std::move(card));
+    h.holderSession = h.card.session;
+    h.prompter.pinChangeResult =
+        PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kTransportValue},
+                              LibreSCRS::Secure::String{Scenarios::kNewPinValue}, ""};
+    h.prompter.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{Scenarios::kNewPinValue}, ""};
+    ChannelRaisingSeam seam;
+    h.seamOverride = &seam;
+
+    (void)h.run();
+
+    EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::PinChange, FakePrompter::Kind::Pin}));
+    EXPECT_EQ(h.cardViews.reads.size(), 1U) << "only the read before the step";
+    EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateTransportPin), 1U);
+    EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateSigningKey), 1U) << describe(h.card.card->log.calls());
+    EXPECT_EQ(h.prompter.lastPinPromptOptions.retriesLeft, std::nullopt);
 }

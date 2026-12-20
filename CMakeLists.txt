@@ -160,6 +160,8 @@ if(LIBREAGENT_BUILD_CORE)
         src/operations/CredentialListFlow.cpp
         src/operations/PinChangeFlow.cpp
         src/operations/KeyActivationFlow.cpp
+        src/operations/PinMutationSteps.cpp
+        src/operations/KeyUsePreparation.cpp
         src/operations/SignFlow.cpp
         src/operations/BatchSignFlow.cpp
         src/operations/RawCryptoFlow.cpp

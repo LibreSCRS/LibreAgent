@@ -5,7 +5,10 @@
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include "operations/PromptContext.h"
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
+#include <LibreSCRS/Agent/backend/PrompterWire.h>
+#include <LibreSCRS/Agent/operations/PromptPolicy.h>
 #include <LibreSCRS/CancelToken.h>
+#include <LibreSCRS/Logging.h>
 #include <functional>
 #include <string>
 #include <utility>
@@ -32,6 +35,13 @@ namespace LibreSCRS::Agent::Operations {
 // already verified for, an empty VERIFY is only a status query, an empty CAN
 // or MRZ opens no channel -- and each flow already handles a dismissal
 // without touching the card.
+//
+// It is also where a PIN dialog without a purpose ends. A single-field PIN
+// request or a change form whose purpose is unset, or names one that belongs
+// to the other form, is refused here with Error and logged, before the slot is
+// taken and without reaching the prompter: the holder never sees a dialog that
+// cannot say what it is for. A change answer that leaves the new PIN unentered
+// passes only to a request that allowed it.
 //
 // The references (serializer, inner) must outlive this decorator; in
 // production both are agent-owned and live for the whole operation. The token
@@ -70,6 +80,9 @@ public:
 
     [[nodiscard]] PromptResult requestPin(const PromptOptions& options) override
     {
+        if (!hasFittingPurpose(options, PromptKind::Pin)) {
+            return PromptResult{PromptStatus::Error, std::nullopt, ""};
+        }
         return gated([&] {
             const PromptOptions stamped = stamp(options, PromptKind::Pin);
             const auto live = m_serializer.registerLivePrompt(m_cardKey, stamped.promptId);
@@ -99,18 +112,40 @@ public:
     // same outcome as the user dismissing the dialog.
     [[nodiscard]] PinChangePromptResult requestPinChange(const PromptOptions& options) override
     {
+        if (!hasFittingPurpose(options, PromptKind::ChangePin)) {
+            PinChangePromptResult refused;
+            refused.status = PromptStatus::Error;
+            return refused;
+        }
         return m_serializer.serialize(
             m_cardKey, m_token,
             [&] {
                 const PromptOptions stamped = stamp(options, PromptKind::ChangePin);
                 const auto live = m_serializer.registerLivePrompt(m_cardKey, stamped.promptId);
-                return dismissIfEmpty(m_inner.requestPinChange(stamped));
+                return dismissIfEmpty(onlyAllowedAbsence(m_inner.requestPinChange(stamped), options.newPinOptional));
             },
             [] {
                 PinChangePromptResult r;
                 r.status = PromptStatus::Cancelled;
                 return r;
             });
+    }
+
+    // A notice is a dialog: it holds THIS CARD's slot while it stands, so no
+    // PIN dialog for the card stacks on it, and it waits its turn behind one.
+    // Stamped like every prompt -- its own deadline and an id a cancel can
+    // name. Cancelled while queued is Cancelled, never shown.
+    [[nodiscard]] PromptStatus showNotice(LibreSCRS::PrompterWire::NoticeKind kind,
+                                          const PromptOptions& options) override
+    {
+        return m_serializer.serialize(
+            m_cardKey, m_token,
+            [&] {
+                const PromptOptions stamped = stamp(options, PromptKind::Notice);
+                const auto live = m_serializer.registerLivePrompt(m_cardKey, stamped.promptId);
+                return m_inner.showNotice(kind, stamped);
+            },
+            [] { return PromptStatus::Cancelled; });
     }
 
     // The in-dialog dismiss names its prompt; the inner client turns that into
@@ -122,6 +157,38 @@ public:
     }
 
 private:
+    // The purpose is the dialog's heading; without one that fits the form
+    // there is nothing honest to show.
+    [[nodiscard]] static bool hasFittingPurpose(const PromptOptions& options, PromptKind kind)
+    {
+        if (options.purpose && LibreSCRS::PrompterWire::purposeFitsKind(*options.purpose, kind)) {
+            return true;
+        }
+        log::errorf("prompt: a {} request without a fitting purpose is not shown (purpose={})",
+                    kind == PromptKind::Pin ? "PIN" : "PIN change",
+                    options.purpose ? LibreSCRS::PrompterWire::purposeToken(*options.purpose) : "unset");
+        return false;
+    }
+
+    // "New PIN not entered" is an answer only for the request that allowed it,
+    // and only in its one shape: the current secret there, no new one. Any
+    // other reply that says it -- or says a new PIN was entered and carries
+    // none -- is an error, and nothing of it is passed on.
+    [[nodiscard]] static PinChangePromptResult onlyAllowedAbsence(PinChangePromptResult r, bool newPinOptional)
+    {
+        if (r.status != PromptStatus::Ok) {
+            return r;
+        }
+        const bool wellFormed =
+            r.newPinEntered ? r.newPin.has_value() : (newPinOptional && r.current.has_value() && !r.newPin);
+        if (wellFormed) {
+            return r;
+        }
+        PinChangePromptResult refused;
+        refused.status = PromptStatus::Error;
+        return refused;
+    }
+
     [[nodiscard]] static PromptResult dismissIfEmpty(PromptResult r)
     {
         if (r.status == PromptStatus::Ok && r.secret.has_value() && r.secret->empty()) {
@@ -129,15 +196,23 @@ private:
         }
         return r;
     }
-    // Either secret empty: an empty current PIN is a status query, an empty
-    // new PIN is no PIN.
+    // An empty current PIN is a status query: dismissed. An empty new PIN
+    // with "ok" is no answer at all -- "keep the PIN" is said by a new PIN not
+    // entered, never by an empty one -- so it is an error.
     [[nodiscard]] static PinChangePromptResult dismissIfEmpty(PinChangePromptResult r)
     {
-        if (r.status == PromptStatus::Ok &&
-            ((r.current.has_value() && r.current->empty()) || (r.newPin.has_value() && r.newPin->empty()))) {
+        if (r.status != PromptStatus::Ok) {
+            return r;
+        }
+        if (r.current.has_value() && r.current->empty()) {
             PinChangePromptResult dismissed;
             dismissed.status = PromptStatus::Cancelled;
             return dismissed;
+        }
+        if (r.newPin.has_value() && r.newPin->empty()) {
+            PinChangePromptResult refused;
+            refused.status = PromptStatus::Error;
+            return refused;
         }
         return r;
     }

@@ -33,6 +33,10 @@
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include <LibreSCRS/Agent/operations/LmSeams.h>
+#include <LibreSCRS/Agent/value/PinIdText.h>
+#include "fakes/CardScenarios.h"
+#include "fakes/ListedPin.h"
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <expected>
@@ -70,11 +74,21 @@ public:
     // needing its own recording wrapper.
     std::optional<PromptOptions> lastOptions;
 
+    // Every PIN dialog, in order, and every notice.
+    std::vector<PromptOptions> pinOptions;
+    std::vector<LibreSCRS::PrompterWire::NoticeKind> notices;
+
     PromptResult requestPin(const PromptOptions& options) override
     {
         ++pinCalls;
         lastOptions = options;
+        pinOptions.push_back(options);
         return pinResult;
+    }
+    PromptStatus showNotice(LibreSCRS::PrompterWire::NoticeKind kind, const PromptOptions&) override
+    {
+        notices.push_back(kind);
+        return PromptStatus::Ok;
     }
     // Counts real CAN prompts, distinguishing them from a cache replay or a
     // capped call that never reached here -- the PACE-cap test below needs
@@ -198,13 +212,22 @@ struct Harness
     RecordingPhaseSink phaseSink;
     LibreSCRS::CancelSource source;
     FakeSigner signer;
+    // The steps before the PIN, through the production seam, and the
+    // client's leave to take one.
+    LmCredentialManager credentialManager;
+    std::function<bool()> mayManage = [] { return true; };
+    int cardChanges = 0;
     BatchPinHolder pinHolder;
     std::vector<BatchDocumentInput> documents{threeDocuments()};
+    // Set: the card in the reader is this one, not the shared signing card.
+    std::optional<CardScenarios::CardScenario> card;
+    // The card's latest listing, as the agent keeps it.
+    std::optional<CredentialSnapshot> listing;
 
     SignParams baseParams()
     {
         SignParams p;
-        p.certId = SigningCard::certId();
+        p.certId = card ? sha256Hex(card->certificate) : SigningCard::certId();
         p.format = "pades";
         p.level = "b-b";
         p.packaging = "enveloped";
@@ -213,11 +236,12 @@ struct Harness
 
     BatchSignFlow make()
     {
-        holder = makeHolder(SigningCard::candidates());
+        holder = makeHolder(card ? card->candidates() : SigningCard::candidates());
         return BatchSignFlow{BatchSignFlowDeps{
             .holder = *holder,
             .cardViews = cardViews,
             .signer = signer,
+            .credentialManager = credentialManager,
             .prompter = prompter,
             .serializer = serializer,
             .cache = cache,
@@ -231,6 +255,9 @@ struct Harness
             // Read from the cache here, the way OperationLauncher::depsFor does at publish.
             .refusalGenerationAtPublish =
                 LibreSCRS::Agent::PublishedRefusalGeneration{cache.refusalGenerationFor("card-A")},
+            .mayManageCredentials = mayManage,
+            .cardChanged = [this] { ++cardChanges; },
+            .listing = [this] { return listing; },
         }};
     }
 };
@@ -509,4 +536,136 @@ TEST(BatchSignFlow, PhasesCoverConsentAndSigningExactlyOnceEachForTheFirstDocume
         }
     }
     EXPECT_TRUE(sawSigning);
+}
+
+// --- before the PIN: the state of the PIN and of the key ---------------------
+
+namespace {
+
+std::vector<CardEntry> mutationsOf(const CardScenarios::CardScenario& card)
+{
+    std::vector<CardEntry> out;
+    for (const auto& call : card.card->log.calls()) {
+        if (call.entry == CardEntry::ChangePin || call.entry == CardEntry::UnblockPin ||
+            call.entry == CardEntry::ActivateTransportPin || call.entry == CardEntry::ActivateSigningKey) {
+            out.push_back(call.entry);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(BatchSignFlow, PromptNamesThePinTheKeyTheCardAndRetries)
+{
+    Harness h;
+    h.card = CardScenarios::operationalPinActiveKey();
+    h.signer.cardPin = std::string{CardScenarios::kPinValue};
+    h.prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue}, ""};
+
+    const auto r = h.make().run();
+
+    ASSERT_EQ(r.outcome, BatchSignFlow::Outcome::Ok);
+    ASSERT_EQ(h.prompter.pinOptions.size(), 1U) << "asked once for the batch";
+    const auto& o = h.prompter.pinOptions.front();
+    EXPECT_EQ(o.purpose, LibreSCRS::PrompterWire::PromptPurpose::Use);
+    EXPECT_EQ(o.pinKind, "sign");
+    EXPECT_EQ(o.pinId, pinIdText(h.card->pin).value());
+    EXPECT_EQ(o.keyLabel, "Signature key");
+    EXPECT_EQ(o.cardLabel, "Signature key") << "the holder's name, never the reader's";
+    EXPECT_EQ(o.retriesLeft, std::optional<std::uint32_t>{3});
+    EXPECT_EQ(o.minLength, 6U);
+    EXPECT_EQ(o.maxLength, 8U);
+    EXPECT_EQ(o.artifacts.size(), 3U) << "the batch's own consent stays";
+}
+
+TEST(BatchSignFlow, ActivatesTheKeyThenAsksToUse)
+{
+    Harness h;
+    h.card = CardScenarios::operationalPinKeyPendingActivatable();
+    h.signer.cardPin = std::string{CardScenarios::kPinValue};
+    h.prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue}, ""};
+
+    const auto r = h.make().run();
+
+    ASSERT_EQ(r.outcome, BatchSignFlow::Outcome::Ok);
+    ASSERT_EQ(h.prompter.pinOptions.size(), 2U) << "the activation, then the PIN for the whole batch";
+    EXPECT_EQ(h.prompter.pinOptions[0].purpose, LibreSCRS::PrompterWire::PromptPurpose::ActivateKey);
+    EXPECT_EQ(h.prompter.pinOptions[1].purpose, LibreSCRS::PrompterWire::PromptPurpose::Use);
+    EXPECT_EQ(mutationsOf(*h.card), (std::vector{CardEntry::ActivateSigningKey}));
+    EXPECT_EQ(h.signer.calls, 3);
+    EXPECT_EQ(h.cardChanges, 1);
+}
+
+TEST(BatchSignFlow, InactiveKeyEndsWithTheChannelsOwnRefusal)
+{
+    Harness h;
+    h.card = CardScenarios::operationalPinKeyPendingNotActivatable();
+
+    const auto r = h.make().run();
+
+    EXPECT_EQ(r.outcome, BatchSignFlow::Outcome::Error);
+    EXPECT_EQ(r.code, ErrorCode::KeyNotActive);
+    ASSERT_EQ(r.rows.size(), 3U);
+    for (const auto& row : r.rows) {
+        EXPECT_EQ(row.code, ErrorCode::KeyNotActive) << row.displayName;
+    }
+    EXPECT_EQ(h.prompter.notices, (std::vector{LibreSCRS::PrompterWire::NoticeKind::KeyNotActive}))
+        << "one notice for the batch";
+    EXPECT_EQ(h.prompter.pinCalls, 0);
+    EXPECT_EQ(h.signer.calls, 0);
+}
+
+TEST(BatchSignFlow, SeamKeyNotActiveFailsTheRow)
+{
+    Harness h;
+    h.signer.scriptedStatus[2] = SignOutcome::Status::KeyNotActive;
+
+    const auto r = h.make().run();
+
+    ASSERT_EQ(r.rows.size(), 3U);
+    EXPECT_EQ(r.rows[1].code, ErrorCode::KeyNotActive);
+}
+
+TEST(BatchSignFlow, EachStateNoStepMendsEndsWithAMessageOfItsOwn)
+{
+    const std::vector<std::pair<CardScenarios::CardScenario (*)(), std::string>> cases{
+        {&CardScenarios::pinNeedsChangeNotChangeable, "op.pin_needs_change"},
+        {&CardScenarios::transportPinNotActivatable, "op.pin_transport"},
+        {&CardScenarios::operationalPinKeyPendingNotActivatable, "op.key_not_active"},
+    };
+    for (const auto& [make, msgKey] : cases) {
+        Harness h;
+        h.card = make();
+
+        const auto r = h.make().run();
+
+        EXPECT_EQ(r.outcome, BatchSignFlow::Outcome::Error) << msgKey;
+        EXPECT_EQ(r.code, ErrorCode::KeyNotActive) << msgKey;
+        EXPECT_EQ(r.msgKey, msgKey);
+        EXPECT_FALSE(r.msgFallback.empty()) << msgKey;
+    }
+}
+
+TEST(BatchSignFlow, PromptUnderSecureMessagingNamesThePinAsTheListingDid)
+{
+    Harness h;
+    h.card = CardScenarios::operationalPinActiveKey();
+    h.card->plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
+    h.listing = ListedPin::listing(h.card->pin, h.card->key);
+    h.signer.cardPin = std::string{CardScenarios::kPinValue};
+    h.prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue}, ""};
+
+    const auto r = h.make().run();
+
+    ASSERT_EQ(r.outcome, BatchSignFlow::Outcome::Ok);
+    ASSERT_EQ(h.prompter.pinOptions.size(), 1U) << "one PIN for the whole batch";
+    const auto& o = h.prompter.pinOptions.front();
+    EXPECT_EQ(o.pinKind, "sign");
+    EXPECT_EQ(o.pinId, pinIdText(h.card->pin).value());
+    EXPECT_EQ(o.pinLabel, ListedPin::kLabel);
+    EXPECT_EQ(o.minLength, static_cast<std::uint32_t>(ListedPin::kMinLength));
+    EXPECT_EQ(o.maxLength, static_cast<std::uint32_t>(ListedPin::kMaxLength));
+    EXPECT_EQ(o.retriesLeft, std::nullopt);
+    EXPECT_EQ(o.retriesMax, std::nullopt);
 }

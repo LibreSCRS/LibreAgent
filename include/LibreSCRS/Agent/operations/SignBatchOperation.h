@@ -6,7 +6,9 @@
 #include <LibreSCRS/Agent/operations/BatchSignFlow.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,8 @@ public:
         // Reads the card for the sake of a key or a PIN (one resolution).
         CardViewSource& cardViews;
         Signer& signer;
+        // The steps before the PIN is asked for (SignFlowDeps::credentialManager).
+        CredentialManager& credentialManager;
         PrompterClientBase& prompter;
         PromptSerializer& serializer;
         CredentialCache& credentials;
@@ -43,6 +47,13 @@ public:
         // The card's refusal generation as read when the operation was published,
         // not when it started: it seeds this operation's AttemptContext.
         PublishedRefusalGeneration refusalGenerationAtPublish;
+        // Whether the requesting client may also manage the card's PINs, and
+        // what to call once a step before the PIN reached the card
+        // (SignFlowDeps::mayManageCredentials, ::cardChanged), and the
+        // card's latest listing (SignFlowDeps::listing).
+        std::function<bool()> mayManageCredentials;
+        std::function<void()> cardChanged;
+        std::function<std::optional<CredentialSnapshot>()> listing;
     };
 
     SignBatchOperation(std::unique_ptr<OperationChannel> channel, Deps deps, std::shared_ptr<OperationState> state);

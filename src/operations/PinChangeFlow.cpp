@@ -9,11 +9,10 @@
 #include "operations/CardView.h"
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include "operations/FlowPrelude.h"
-#include "operations/LmRawCrypto.h"         // eraseDepositedPin
-#include "operations/SerializingPrompter.h" // gate the change modal through the single prompt slot
-#include <LibreSCRS/Agent/OperationPhase.h> // OperationPhase
-#include <LibreSCRS/Plugin/CardPlugin.h>    // CardCapabilities
-#include <LibreSCRS/Plugin/PluginTypes.h>   // PINResult
+#include "operations/LmRawCrypto.h" // eraseDepositedPin
+#include "operations/PinMutationSteps.h"
+#include <LibreSCRS/Plugin/CardPlugin.h>  // CardCapabilities
+#include <LibreSCRS/Plugin/PluginTypes.h> // PINResult
 
 #include <algorithm>
 #include <atomic>
@@ -57,17 +56,6 @@ constexpr std::string_view kVerbActivatePin = "activate_pin";
     return r;
 }
 
-// Map a completed LM PINResult onto the wire result. retriesLeft describes the
-// PIN presented (the old PIN for a change); blocked mirrors the card flag.
-[[nodiscard]] CredentialOpResult mapPinResult(const LibreSCRS::Plugin::PINResult& lm)
-{
-    CredentialOpResult r;
-    r.outcome = toCredentialOutcome(lm.outcome);
-    r.retriesLeft = lm.retriesLeft;
-    r.blocked = lm.blocked;
-    return r;
-}
-
 } // namespace
 
 std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest& r, const CredentialSnapshot* snapshot)
@@ -108,11 +96,12 @@ std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest&
 
 CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest& request)
 {
-    // Ground-truth card-reach: set true immediately BEFORE the seam call, so the
-    // post-mutation cache-invalidation rule keys off whether the card was actually
-    // contacted — NOT off the outcome the seam happened to return. An attempt that
-    // reached the card drops this card's snapshot + identity/cert reads (never the
-    // secret cache); an open failure or a prompter-only cancel leaves them intact.
+    // Ground-truth card-reach: the step says whether a call reached the
+    // plugin, so the post-mutation cache-invalidation rule keys off whether
+    // the card was actually contacted -- NOT off the outcome the seam
+    // happened to return. An attempt that reached the card drops this card's
+    // snapshot + identity/cert reads (never the secret cache); an open
+    // failure or a prompter-only cancel leaves them intact.
     bool reachedCard = false;
     const CredentialOpResult result = [&]() -> CredentialOpResult {
         const CredentialRecord* record = findRecord(deps.snapshot, request.pinId);
@@ -123,11 +112,11 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             return resultWith(CredentialOutcome::Unspecified);
         }
 
-        // Capability gate, BEFORE any session or prompt (prompt-before-capability
-        // is forbidden — mirroring KeyActivationFlow's keyActivatable gate). The
-        // addressed record's OWN capability flags decide, not the verb string: a
-        // record the card cannot unblock / activate / change answers Unsupported
-        // without ever raising a dialog.
+        // Capability gate, BEFORE any session or prompt. The addressed record's
+        // OWN capability flags decide, not the verb string: a record the card
+        // cannot unblock / activate / change answers Unsupported without ever
+        // raising a dialog. A key to activate with the PIN must be one the
+        // listing offered for activation.
         if (request.verb == kVerbUnblock && !record->unblockable) {
             return resultWith(CredentialOutcome::Unsupported);
         }
@@ -137,18 +126,26 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         if (request.verb == kVerbChange && !record->canChange) {
             return resultWith(CredentialOutcome::Unsupported);
         }
-
-        // Only `change` is wired today. A capable unblock/activate_pin record
-        // has no prompter kind or seam entry point yet — driving the LM unblock/
-        // activate entry points with empty secrets could burn PUK budget against a
-        // future plugin — so those verbs answer Unsupported WITHOUT prompting until
-        // the real collection path is added. (`change` on a canChange
-        // record falls through to the prompt + seam below.)
-        if (request.verb != kVerbChange) {
+        // A record listed under secure messaging names a PIN whose state the
+        // agent never read; a step that needs one is not taken, and the card
+        // is not even opened for it.
+        if (record->listedUnderSecureMessaging && request.verb != kVerbChange) {
             return resultWith(CredentialOutcome::Unsupported);
         }
+        std::optional<LibreSCRS::Plugin::KeyId> activateKey;
+        if (request.activateKey) {
+            const auto identity = keyIdentityFrom(*request.activateKey);
+            if (!identity || deps.snapshot == nullptr) {
+                return resultWith(CredentialOutcome::Unspecified);
+            }
+            const auto listed =
+                std::ranges::find(deps.snapshot->keys, *identity, [](const CredentialKey& k) { return k.id.bytes; });
+            if (listed == deps.snapshot->keys.end() || !listed->activatable) {
+                return resultWith(CredentialOutcome::Unsupported);
+            }
+            activateKey = listed->id;
+        }
 
-        // --- verb == "change" --------------------------------------------------
         // Acquire the held session first (mirrors the sibling read flows). The
         // ListCredentials the client had to run already established and cached the
         // PACE channel, so this reuses it. A card removed since then surfaces as an
@@ -162,11 +159,11 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         }
         auto session = std::move(opened.session);
 
-        // Install the read credential provider so the plugin's changePIN can
-        // self-activate the secure channel (CAN on a PACE card) on a cache miss.
-        // The PIN pair itself is NOT sourced through this provider — it is prompted
-        // below and passed as arguments. The scope guard resets the provider to a
-        // no-op on exit (the session outlives this flow; see FlowPrelude).
+        // Install the read credential provider so the plugin can self-activate
+        // the secure channel (CAN on a PACE card) on a cache miss. The PINs
+        // themselves are NOT sourced through this provider -- the step prompts
+        // for them and passes them as arguments. The scope guard resets the
+        // provider to a no-op on exit (the session outlives this flow).
         auto prompterFailed = std::make_shared<std::atomic<bool>>(false);
         // Per-operation retry context, seeded from the generation read at
         // publish (see IdentityReadFlow's identical field for the full
@@ -181,93 +178,92 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             return resultWith(CredentialOutcome::UserCancelled);
         }
 
-        // The change goes through the ONE plugin that decides for this PIN,
-        // before anyone is asked for a secret. Under the rules of secure
-        // messaging no list is read again -- the card gets the change and
-        // nothing else -- and that plugin is the one that decided the record
-        // in the listing. Otherwise it is the one that decides on the card in
-        // the reader now; a PIN that plugin set no longer lists, lists twice
-        // or reads apart from another is offered for no change.
-        CandidateList decidingPlugin;
-        if (record->listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates)) {
-            auto plugin = candidateNamed(opened.candidates, record->pinPluginId);
-            if (!plugin || !record->canChange) {
-                return resultWith(CredentialOutcome::Unsupported);
-            }
-            decidingPlugin.push_back(std::move(plugin));
-        } else {
-            const auto view = deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token);
+        bool underSecureMessaging =
+            record->listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates);
+        // Outside secure messaging the plugin that decides on the card in the
+        // reader now is read before the step. A channel the card raises in
+        // that read, announced or not, puts the step under its rules all the
+        // same.
+        std::shared_ptr<const CardView> view;
+        if (!underSecureMessaging) {
+            view = deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token);
             if (deps.token.isCancelled()) {
                 return resultWith(CredentialOutcome::UserCancelled);
             }
-            const auto decided = view->pin(record->pin);
-            if (!decided || !decided->record.canChange) {
+            underSecureMessaging = view->underSecureMessagingRules();
+        }
+        PinStepEnv env{
+            .session = *session,
+            .credentials = deps.credentialManager,
+            .prompter = deps.prompter,
+            .serializer = deps.serializer,
+            .phaseSink = deps.phaseSink,
+            .cardKey = deps.cardKey,
+            .requester = deps.requester,
+            .artifact = deps.artifact,
+            .token = deps.token,
+            .underSecureMessaging = underSecureMessaging,
+            .readAgain = [&]() -> std::shared_ptr<const CardView> {
+                return deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token);
+            },
+            // A value a plugin keeps deposited for the PIN on this session is
+            // now stale; presented again it would cost a retry per operation.
+            // Every candidate forgets it (only this PIN; other PINs and the
+            // CAN stay).
+            .forgetDeposit =
+                [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(opened.candidates, *session, pin); },
+            // A step the client asks for is for no key of an operation.
+            .keyLabel = {},
+        };
+
+        PinStepOutcome step;
+        if (underSecureMessaging) {
+            // Under the rules of secure messaging no list is read again -- the
+            // card gets the step and nothing else -- and the plugin is the one
+            // that decided the record in the listing. A step that is taken
+            // only on a state read in the same session is not taken: none is
+            // read under these rules.
+            if (request.verb != kVerbChange) {
                 return resultWith(CredentialOutcome::Unsupported);
             }
-            decidingPlugin.push_back(decided->plugin);
+            auto plugin = candidateNamed(opened.candidates, record->pinPluginId);
+            if (!plugin) {
+                return resultWith(CredentialOutcome::Unsupported);
+            }
+            step = changePin(env, stepPinFromListing(*record, std::move(plugin)));
+        } else {
+            // A PIN that the deciding plugin no longer lists, lists twice or
+            // reads apart from another is offered for no step.
+            const auto pin = stepPinFrom(*view, record->pin);
+            if (!pin) {
+                return resultWith(CredentialOutcome::Unsupported);
+            }
+            if (request.verb == kVerbChange) {
+                step = changePin(env, *pin);
+            } else if (request.verb == kVerbUnblock) {
+                std::optional<StepPin> puk;
+                if (pin->record.unblockedBy) {
+                    puk = stepPinFrom(*view, *pin->record.unblockedBy);
+                }
+                step = unblockPin(env, *pin, puk);
+            } else if (activateKey) {
+                step = activatePin(env, *pin, stepKeyFrom(*view, *activateKey), /*activate=*/true);
+            } else {
+                // A key the PIN protects that waits for activation and stays
+                // inactive: the dialog says so.
+                std::optional<StepKey> pending;
+                for (const auto& keyId : pin->record.protects) {
+                    auto key = stepKeyFrom(*view, keyId);
+                    if (key && key->record.activationPending) {
+                        pending = std::move(key);
+                        break;
+                    }
+                }
+                step = activatePin(env, *pin, pending, /*activate=*/false);
+            }
         }
-
-        // Collect the current + new PIN in one modal. The confirm re-entry never
-        // leaves the prompter; both secrets return as independently-cleansed
-        // Secure::Strings (never an fd here). The record's length bounds size the
-        // fields; its label names the PIN role. The prompt is routed through the
-        // agent-wide gate (a gated SerializingPrompter, mirroring KeyActivationFlow)
-        // so the change modal holds the single live-prompt slot and can never stack
-        // on top of another reader's concurrent PIN/CAN dialog.
-        deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
-        PromptOptions opts;
-        opts.requester = deps.requester;
-        opts.artifact = deps.artifact;
-        // Title stays EMPTY: the prompter renders its own localized action
-        // title ("Change PIN"). What the change acts on rides the dedicated
-        // display labels — the PIN role from the addressed record, the card/
-        // token identity from the flow's reader name.
-        opts.cardLabel = deps.reader;
-        opts.pinLabel = record->label;
-        if (record->minLength) {
-            opts.minLength = static_cast<std::uint32_t>(*record->minLength);
-        }
-        if (record->maxLength) {
-            opts.maxLength = static_cast<std::uint32_t>(*record->maxLength);
-        }
-        SerializingPrompter gated{deps.serializer, deps.prompter, deps.token, deps.cardKey};
-        const auto prompt = gated.requestPinChange(opts);
-        if (prompt.status == PromptStatus::Cancelled) {
-            // A genuine user dismissal: do NOT touch the card. No card interaction
-            // happened, so no retry counter is at risk.
-            return resultWith(CredentialOutcome::UserCancelled);
-        }
-        if (prompt.status == PromptStatus::Timeout) {
-            // The clock closed the window. Still no card contact, so no retry
-            // counter moved -- and the holder is told the clock did it rather
-            // than that the prompter broke.
-            return resultWith(CredentialOutcome::EntryExpired);
-        }
-        if (prompt.status != PromptStatus::Ok || !prompt.current || !prompt.newPin) {
-            // The prompter did not deliver the required secrets (UI broke / absent
-            // on the bus, or the reply decoded without both secrets). On the agent
-            // path the provider IS the prompter, so this is MissingFields — mapped
-            // to ErrorCode::PrompterError on the wire (KeyActivationFlow's exact
-            // vocabulary); Cancelled is reserved for a real user cancel. Still no
-            // card contact.
-            return resultWith(CredentialOutcome::MissingFields);
-        }
-
-        // Drive the seam. The record's PinId names the exact PIN (the one the
-        // plugin published for it — no silent fallback). The LM PINResult maps straight onto the
-        // uniform mutation result, retriesLeft describing the presented (old) PIN.
-        deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
-        reachedCard = true; // ground truth: the card is now being contacted
-        const auto lmResult =
-            deps.credentialManager.changePIN(*session, decidingPlugin, record->pin, *prompt.current, *prompt.newPin);
-        if (lmResult.outcome == LibreSCRS::Plugin::PINResultOutcome::Ok) {
-            // A value a plugin keeps deposited for this PIN on this session is
-            // now the old one; presented again it would cost a retry per
-            // operation. Erase it in every candidate (only this PIN; other
-            // PINs and the CAN stay) so the next signature asks for the new one.
-            eraseDepositedPin(opened.candidates, *session, record->pin);
-        }
-        return mapPinResult(lmResult);
+        reachedCard = step.reachedCard;
+        return step.result;
     }();
 
     // Invalidate on card-reach ground truth, not on the outcome classifier: any

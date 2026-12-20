@@ -150,6 +150,13 @@ public:
             entry.id = record.pin;
             entry.label = record.label;
             entry.canChange = record.canChange;
+            // The card's rule of length, as the listing showed it.
+            if (record.minLength) {
+                entry.minLength = static_cast<std::size_t>(*record.minLength);
+            }
+            if (record.maxLength) {
+                entry.maxLength = static_cast<std::size_t>(*record.maxLength);
+            }
             m_pins.push_back(std::move(entry));
         }
     }
@@ -677,10 +684,11 @@ TEST(RunPinManageChange, ChangePromptSerializesBehindHeldSlot)
 }
 
 // The change modal must NAME what it acts on: the pin_label (the addressed
-// record's role label) and the card_label (the card/token identity the flow
-// carries — the human reader name), while the TITLE stays empty so the
-// prompter renders its own localized action title ("Change PIN"), never a
-// record label masquerading as the window title.
+// record's role label) and the card_label -- the holder's name from a
+// certificate of the card, absent on a card with none, and never the reader
+// -- while the TITLE stays empty so the prompter renders its own localized
+// action title ("Change PIN"), never a record label masquerading as the
+// window title.
 TEST(RunPinManageChange, ChangePromptCarriesCardAndPinLabelsAndLeavesTitleToThePrompter)
 {
     Harness h;
@@ -694,7 +702,7 @@ TEST(RunPinManageChange, ChangePromptCarriesCardAndPinLabelsAndLeavesTitleToTheP
     ASSERT_EQ(h.prompter.calls.size(), 1u);
     const auto& opts = h.prompter.lastChangePromptOptions;
     EXPECT_EQ(opts.pinLabel, "UserPIN") << "the PIN role label rides its own option, not the title";
-    EXPECT_EQ(opts.cardLabel, "FakeReader") << "the card/token identity rides card_label";
+    EXPECT_EQ(opts.cardLabel, "") << "no certificate names a holder; the reader is no card label";
     EXPECT_TRUE(opts.title.empty()) << "the prompter owns the localized 'Change PIN' action title";
     EXPECT_EQ(opts.minLength, 4u);
     EXPECT_EQ(opts.maxLength, 8u);
@@ -722,7 +730,8 @@ TEST(RunPinManageChange, MutationGoesOnlyToThePluginThatDecidesForThePin)
     const auto result = runPinManage(d, changeReqFor(card));
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
-    EXPECT_EQ(h.cardViews.reads, std::vector{CardViewPurpose::PinManagement}) << "the card is read once, for its PINs";
+    EXPECT_EQ(h.cardViews.reads, (std::vector{CardViewPurpose::PinManagement, CardViewPurpose::PinManagement}))
+        << "the card is read for its PINs, and again for the state the change left";
     EXPECT_EQ(card.card->log.count("scripted-second", CardEntry::ChangePin), 1u)
         << "the plugin that lists the PIN answers the mutation";
     EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 0u)
@@ -936,70 +945,8 @@ TEST(RunPinManageActivatePin, NonActivatableRecordIsUnsupportedWithoutPrompting)
     EXPECT_TRUE(h.credentialManager.calls.empty());
 }
 
-// --- runPinManage: non-change verbs (first-cut short-circuit) ---------------
-
-TEST(RunPinManageUnblock, ShortCircuitsUnsupportedWithoutPrompting)
-{
-    Harness h;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "unblock", .activateKey = std::nullopt};
-
-    auto d = h.deps();
-    const auto result = runPinManage(d, r);
-
-    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
-    EXPECT_TRUE(h.prompter.calls.empty()) << "unblock must never prompt in this cut";
-    EXPECT_TRUE(h.credentialManager.calls.empty()) << "unblock must never reach the seam in this cut";
-}
-
-TEST(RunPinManageActivatePin, ShortCircuitsUnsupportedWithoutPrompting)
-{
-    Harness h;
-    PinManageRequest r{.cardKey = "card-A", .pinId = "0x01", .verb = "activate_pin", .activateKey = kProtectedKey};
-
-    auto d = h.deps();
-    const auto result = runPinManage(d, r);
-
-    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
-    EXPECT_TRUE(h.prompter.calls.empty());
-    EXPECT_TRUE(h.credentialManager.calls.empty());
-}
-
-// The plugin keeps a key's PIN deposited for the lease. Once the card's PIN
-// has changed that deposit is the OLD PIN: presented again it would cost a try
-// per signature. A successful change erases the deposit of that PIN, in every
-// candidate; the next signature asks for the new one.
-TEST(RunPinManageChange, ASuccessfulChangeErasesThePinDepositedForSigning)
-{
-    Scenarios::CardScenario card = Scenarios::Detail::twoPluginCard();
-    Harness h;
-    bindToCard(h, card);
-    LmCredentialManager realSeam;
-    h.seamOverride = &realSeam;
-    for (const auto& plugin : card.plugins) {
-        ASSERT_TRUE(plugin->depositPin(*card.session, card.pin, secret(Scenarios::kPinValue)));
-        ASSERT_TRUE(plugin->depositPin(*card.session, card.puk, secret(Scenarios::kPukValue)));
-    }
-    card.card->log.clear();
-
-    auto d = h.deps();
-    ASSERT_EQ(runPinManage(d, changeReqFor(card)).outcome, CredentialOutcome::Ok);
-
-    for (const auto& plugin : card.plugins) {
-        EXPECT_FALSE(plugin->holdsDeposit(*card.session, card.pin))
-            << plugin->pluginId() << " no longer keeps the PIN the card has replaced";
-        EXPECT_TRUE(plugin->holdsDeposit(*card.session, card.puk))
-            << plugin->pluginId() << " keeps what was deposited under another PIN";
-    }
-    std::size_t erasures = 0;
-    for (const CardCall& call : card.card->log.calls()) {
-        if (call.entry == CardEntry::DepositPin) {
-            ++erasures;
-            EXPECT_EQ(call.pin, std::optional{card.pin});
-            EXPECT_EQ(call.valueLengths, std::vector<std::size_t>{0}) << "an erasure carries no value";
-        }
-    }
-    EXPECT_EQ(erasures, card.plugins.size()) << "one erasure per candidate, and no deposit";
-}
+// The unblock, the activation and the erasure of a deposit after a step are
+// asserted over the scripted card in PinManageFlowTest.
 
 TEST(RunPinManageChange, ARefusedChangeLeavesTheDepositedPinAlone)
 {
@@ -1090,6 +1037,15 @@ TEST_P(PinChangeUnderSecureMessaging, TheChangeIsTheOnlyCommandAndGoesToThePlugi
         EXPECT_EQ(card.card->log.count(entry), 0U) << describe(card.card->log.calls());
     }
     EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 1U);
+    // The whole of what the deciding plugin is asked: a new call -- a PIN
+    // verified first, a state read, a second step -- fails here.
+    std::vector<CardEntry> deciding;
+    for (const CardCall& call : card.card->log.calls("scripted-first")) {
+        deciding.push_back(call.entry);
+    }
+    // The change, then the erase of the old PIN's deposit, which reaches no card.
+    EXPECT_EQ(deciding, (std::vector{CardEntry::ChangePin, CardEntry::DepositPin})) << describe(card.card->log.calls());
+    EXPECT_EQ(card.card->log.calls("scripted-first").back().valueLengths, std::vector<std::size_t>{0});
     for (const CardCall& call : card.card->log.calls("scripted-second")) {
         // The one thing the second plugin is told: forget a deposit of the
         // old PIN -- which reaches no card.

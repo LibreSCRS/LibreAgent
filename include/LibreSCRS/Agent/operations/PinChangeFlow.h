@@ -61,8 +61,8 @@ struct PinManageFlowDeps
     const CredentialSnapshot* snapshot = nullptr;
     std::string cardKey;
     std::string requester;
-    // Human reader name — the card/token identity the change modal displays as
-    // its card_label (and the audit line names).
+    // Human reader name. A dialog never shows it as the card: the card is
+    // named by the holder on its certificate.
     std::string reader;
     std::string artifact;
     LibreSCRS::CancelToken token;
@@ -84,12 +84,14 @@ struct PinManageFlowDeps
 [[nodiscard]] std::expected<void, EntryError> validatePinManageRequest(const PinManageRequest& r,
                                                                        const CredentialSnapshot* snapshot);
 
-// The mutation flow. In this first cut, verb=="change" collects the current +
-// new PIN through the multi-secret prompter seam and drives the credential
-// seam's changePIN, mapping the LM PINResult onto a CredentialOpResult. The
-// other verbs short-circuit to the Unsupported outcome WITHOUT prompting (no
-// prompter kinds exist for them yet; see the .cpp). Assumes the request already
-// passed validatePinManageRequest.
+// The mutation flow: the change of a PIN, its unblock with the code that
+// unblocks it, and the activation of a transport PIN -- alone, or with the key
+// `activateKey` names. The flow opens the card and hands the one step to the
+// plugin that decides for the PIN; the step checks the state it needs, raises
+// its one dialog, makes its call or calls and reports the outcome, and, where
+// the card is read without secure messaging, the state the PIN was left in.
+// Under the rules of secure messaging no state is read, so only a change is
+// taken there. Assumes the request already passed validatePinManageRequest.
 [[nodiscard]] CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest& request);
 
 } // namespace LibreSCRS::Agent::Operations

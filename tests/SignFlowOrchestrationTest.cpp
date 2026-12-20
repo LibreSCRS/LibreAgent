@@ -37,6 +37,7 @@
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <cstring>
@@ -54,6 +55,14 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
+
+// The steps before the PIN go through the production seam, as the agent
+// takes them; on the cards here the state calls for none.
+CredentialManager& stepSeam()
+{
+    static LmCredentialManager seam;
+    return seam;
+}
 
 // Minimal CardPlugin stub: declares capabilities + an id; the rest of the
 // CardPlugin surface is unused by SignFlow (the FakeSigner never invokes the
@@ -197,6 +206,7 @@ struct Harness
             .holder = *holder,
             .cardViews = cardViews,
             .signer = signer,
+            .credentialManager = stepSeam(),
             .prompter = prompter,
             .serializer = serializer,
             .cache = cache,
@@ -599,6 +609,7 @@ TEST(SignFlow, TsaUnreachableDoesNotEmitResult)
         .holder = holder.get(),
         .cardViews = cardViews,
         .signer = signer,
+        .credentialManager = stepSeam(),
         .prompter = prompter,
         .serializer = serializer,
         .credentials = cache,

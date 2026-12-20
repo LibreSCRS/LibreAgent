@@ -50,6 +50,34 @@ std::shared_ptr<OperationSeams> completeSeams(OperationSeams seams)
 
 } // namespace
 
+std::function<bool()> OperationLauncher::manageGateFor(const OperationTarget& target) const
+{
+    // A site that keeps a client from managing PINs keeps it so when the
+    // client signs: the operation's own authorization does not cover a step.
+    return [&core = m_core, caller = target.caller] {
+        return core.authorizer().authorize(kActionCredentialsManage, caller) == AuthorizationOutcome::Granted &&
+               core.rateLimiter().allow(caller);
+    };
+}
+
+std::function<bool()> OperationLauncher::mutationUnitFor(const OperationTarget& target) const
+{
+    return [&core = m_core, caller = target.caller] { return core.rateLimiter().allow(caller); };
+}
+
+std::function<std::optional<CredentialSnapshot>()> OperationLauncher::listingFor(const std::string& cardKey) const
+{
+    return [&core = m_core, cardKey] { return core.credentialSnapshotCache().get(cardKey); };
+}
+
+std::function<void()> OperationLauncher::cardChangedFor(const std::string& cardKey) const
+{
+    return [&core = m_core, cardKey] {
+        core.credentialSnapshotCache().invalidate(cardKey);
+        core.cardReadCache().invalidate(cardKey);
+    };
+}
+
 OperationLauncher::OperationLauncher(AgentCore& core, OperationSeams seams, std::shared_ptr<void> transportKeepAlive)
     : m_core(core), m_seams(completeSeams(std::move(seams))), m_transportKeepAlive(std::move(transportKeepAlive))
 {}
@@ -260,6 +288,7 @@ SignOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, const 
         .holder = holder,
         .cardViews = *m_seams->cardViews,
         .signer = *m_seams->signer,
+        .credentialManager = *m_seams->credentials,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),
         .credentials = m_core.credentialCache(),
@@ -269,6 +298,9 @@ SignOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, const 
         .params = std::move(args.params),
         .refusalGenerationAtPublish =
             PublishedRefusalGeneration{m_core.credentialCache().refusalGenerationFor(target.card.cardKey)},
+        .mayManageCredentials = manageGateFor(target),
+        .cardChanged = cardChangedFor(target.card.cardKey),
+        .listing = listingFor(target.card.cardKey),
     };
 }
 
@@ -279,6 +311,7 @@ SignBatchOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, c
         .holder = holder,
         .cardViews = *m_seams->cardViews,
         .signer = *m_seams->signer,
+        .credentialManager = *m_seams->credentials,
         .prompter = *m_core.prompter(),
         .serializer = m_core.promptSerializer(),
         .credentials = m_core.credentialCache(),
@@ -289,6 +322,9 @@ SignBatchOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, c
         .documents = std::move(args.documents),
         .refusalGenerationAtPublish =
             PublishedRefusalGeneration{m_core.credentialCache().refusalGenerationFor(target.card.cardKey)},
+        .mayManageCredentials = manageGateFor(target),
+        .cardChanged = cardChangedFor(target.card.cardKey),
+        .listing = listingFor(target.card.cardKey),
     };
 }
 
@@ -354,6 +390,9 @@ ActivateSigningKeyOperation::Deps OperationLauncher::depsFor(CardSessionHolder* 
         .refusalGenerationAtPublish =
             PublishedRefusalGeneration{m_core.credentialCache().refusalGenerationFor(target.card.cardKey)},
         .key = args.key,
+        // The host authorized this operation as PIN management: a step on the
+        // key's PIN costs a unit of the budget and asks nothing more.
+        .mayManageCredentials = mutationUnitFor(target),
     };
 }
 

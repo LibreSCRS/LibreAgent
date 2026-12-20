@@ -6,6 +6,7 @@
 // card's. These drive the real gate + decorator, not a copy of their logic.
 
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
+#include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include "operations/SerializingPrompter.h"
@@ -29,6 +30,20 @@ using LibreSCRS::Agent::Operations::PromptSerializer;
 using LibreSCRS::Agent::Operations::SerializingPrompter;
 
 namespace {
+
+// Every PIN dialog names its purpose; the gate raises none that does not.
+[[nodiscard]] LibreSCRS::Agent::PromptOptions pinRequest()
+{
+    LibreSCRS::Agent::PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Use;
+    return options;
+}
+[[nodiscard]] LibreSCRS::Agent::PromptOptions changeRequest()
+{
+    LibreSCRS::Agent::PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Change;
+    return options;
+}
 
 // Records what each prompt was asked and which ids were dismissed. Can be told
 // to hold inside a request so two prompts are genuinely live at once.
@@ -119,7 +134,7 @@ TEST(AddressedCancel, ADismissalNamesOnePromptAndLeavesTheOther)
     // "the last" from one that dismisses the prompt it was told to.
     std::jthread ta([&] { static_cast<void>(cardA.requestCan(PromptOptions{})); });
     ASSERT_TRUE(inner.waitForPrompts(1, std::chrono::seconds{5}));
-    std::jthread tb([&] { static_cast<void>(cardB.requestPin(PromptOptions{})); });
+    std::jthread tb([&] { static_cast<void>(cardB.requestPin(pinRequest())); });
     ASSERT_TRUE(inner.waitForPrompts(2, std::chrono::seconds{5})) << "both cards must prompt concurrently";
 
     const auto liveA = serializer.liveIdsFor("card-a");
@@ -151,7 +166,7 @@ TEST(AddressedCancel, TheLiveSetIsEmptyOnceEveryPromptHasAnswered)
     SerializingPrompter gated{serializer, inner, source.token(), "card-a"};
 
     EXPECT_TRUE(serializer.liveIds().empty());
-    static_cast<void>(gated.requestPin(PromptOptions{}));
+    static_cast<void>(gated.requestPin(pinRequest()));
     EXPECT_TRUE(serializer.liveIds().empty());
     EXPECT_TRUE(serializer.liveIdsFor("card-a").empty());
 }
@@ -167,7 +182,7 @@ TEST(AddressedCancel, TheLiveSetSpansEveryCardForShutdown)
     SerializingPrompter cardB{serializer, inner, sourceB.token(), "card-b"};
 
     std::jthread ta([&] { static_cast<void>(cardA.requestCan(PromptOptions{})); });
-    std::jthread tb([&] { static_cast<void>(cardB.requestPin(PromptOptions{})); });
+    std::jthread tb([&] { static_cast<void>(cardB.requestPin(pinRequest())); });
     ASSERT_TRUE(inner.waitForPrompts(2, std::chrono::seconds{5}));
 
     auto all = serializer.liveIds();
@@ -209,7 +224,7 @@ TEST(AddressedCancel, TheChangePinModalIsAddressableToo)
     LibreSCRS::CancelSource source;
     SerializingPrompter gated{serializer, inner, source.token(), "card-a"};
 
-    std::jthread t([&] { static_cast<void>(gated.requestPinChange(PromptOptions{})); });
+    std::jthread t([&] { static_cast<void>(gated.requestPinChange(changeRequest())); });
     ASSERT_TRUE(inner.waitForPrompts(1, std::chrono::seconds{5}));
 
     EXPECT_EQ(serializer.liveIdsFor("card-a").size(), 1u);

@@ -31,6 +31,7 @@
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
@@ -45,6 +46,14 @@ using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
 
 namespace {
+
+// The steps before the PIN go through the production seam, as the agent
+// takes them; on the cards here the state calls for none.
+CredentialManager& stepSeam()
+{
+    static LmCredentialManager seam;
+    return seam;
+}
 
 std::unique_ptr<CardSessionHolder> makeHolder(CandidateList candidates)
 {
@@ -156,6 +165,7 @@ struct Harness
             .holder = *holder,
             .cardViews = cardViews,
             .signer = signer,
+            .credentialManager = stepSeam(),
             .prompter = prompter,
             .serializer = serializer,
             .cache = cache,

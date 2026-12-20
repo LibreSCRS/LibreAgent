@@ -7,8 +7,11 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/CancelToken.h>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +37,10 @@ struct SignFlowDeps
     // hands it every plugin of the card, the resolution decides the rest.
     CardViewSource& cardViews;
     Signer& signer;
+    // Takes the steps on the key's PIN, or on the key, that the state of the
+    // card calls for before the PIN is asked for -- through the plugin that
+    // decides for each.
+    CredentialManager& credentialManager;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
     CredentialCache& cache;
@@ -47,6 +54,16 @@ struct SignFlowDeps
     // The card's refusal generation as read when the operation was published,
     // not when it started: it seeds this operation's AttemptContext.
     PublishedRefusalGeneration refusalGenerationAtPublish;
+    // Whether the client that asked for the signature may also manage the
+    // card's PINs: a step before the PIN is asked for is taken only then.
+    // Asked at most once, and only when a step would be offered. Unwired: no.
+    std::function<bool()> mayManageCredentials;
+    // Called once a step before the PIN reached the card: what the agent
+    // keeps of the card's lists is stale. Unwired: nothing is kept.
+    std::function<void()> cardChanged;
+    // The card's latest listing, for the PIN dialog under the rules of secure
+    // messaging (KeyUsePreparationDeps::listing). Unwired: none.
+    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 // Pure orchestration mirroring CertReadFlow, specialised for signing: open the

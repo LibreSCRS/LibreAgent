@@ -7,6 +7,50 @@
   name on the session bus; the agent's PrompterClient calls RequestSecret.
   The collected secret is returned as a sealed memfd (a Unix fd on the bus,
   bypassing the dbus-daemon's message buffer for the secret bytes).
+
+  Every PIN dialog says what it is for. A "pin" request to RequestSecret and a
+  "change_pin" request to RequestSecrets MUST carry "purpose"; without it, or
+  with a value the prompter does not know or that does not fit the form, the
+  prompter answers "error" and opens no window. The heading is composed from
+  the purpose and the role of the PIN asked for, never a bare "Enter PIN".
+
+  PIN dialog keys, shared by RequestSecret ("pin") and RequestSecrets
+  ("change_pin"); a key that does not apply is omitted:
+    "purpose"      (s) REQUIRED. CLOSED vocabulary:
+                   "use"          kind "pin": the key's PIN, to sign, decrypt
+                                  or agree a key with it
+                   "activate_key" kind "pin": the key's PIN, to switch the key
+                                  on
+                   "unblock"      kind "pin": the PUK alone; kind
+                                  "change_pin": the PUK, then the new PIN
+                   "change"       kind "change_pin": the old PIN, then the new
+                   "activate_pin" kind "change_pin": the transport PIN, then
+                                  the holder's own
+    "pin_kind"     (s) role of the secret typed into the FIRST field:
+                   "user" | "sign" | "puk" | "can" | "unknown". The prompter
+                   says it in the holder's language.
+    "pin_id"       (s) the card's identity of that secret. Opaque.
+    "pin_label"    (s) the card's label of that secret; shown only when
+                   "pin_kind" is "unknown"
+    "card_label"   (s) the holder's name from the certificate of the key the
+                   operation uses; absent when there is none (the "reader_*"
+                   keys then name the card)
+    "key_label"    (s) the card's label of the key the operation or
+                   activation uses
+    "retries_left" (u) attempts left of the FIRST field's secret; absent
+                   when unknown. 1 = the last attempt: the prompter warns in
+                   the same dialog.
+    "retries_max"  (u) the attempts that secret has in all; absent when
+                   unknown
+    "target_pin_kind"  (s) "purpose" "unblock" only: role of the PIN being
+                   unblocked (the first field holds the PUK)
+    "target_pin_label" (s) "purpose" "unblock" only: its label
+    "uses_left"    (u) "purpose" "unblock" only: uses of the PUK left
+    "unblocks_left" (u) "purpose" "unblock" only: unblocks of the target PIN
+                   left
+    "key_activation" (s) "purpose" "activate_pin" only: "included" (the same
+                   step switches on the key "key_label" names) |
+                   "not_available" (the key stays inactive)
 -->
 <node>
   <interface name="org.librescrs.Prompter1">
@@ -48,8 +92,11 @@
                                  in the description zone's plain-text treatment —
                                  never inside the trusted "artifact" framing.
                                  Absent for every prompt that is not a batch sign.
-                   "min_length"  (u) numeric kinds
-                   "max_length"  (u) numeric kinds
+                   "min_length"  (u) numeric kinds; for "pin", the bounds
+                   "max_length"  (u) of the secret typed (a PUK's own for
+                                 "purpose" "unblock"), sent with every PIN
+                                 request
+                   the PIN dialog keys listed at the top, for kind "pin"
                    "attempt"     (u) retry context: which attempt this
                                  prompt is (2 = second attempt, ...); absent
                                  on the first-ever prompt for a card
@@ -71,6 +118,8 @@
       Outputs:
         status        "ok" | "ok_mrz" | "cancelled" | "timeout" | "error" |
                       "unauthorized"
+                      ("error" also answers a "pin" request without a
+                      "purpose" that fits it; no window was opened.)
                       ("timeout" is answered when, and only when, the window
                       closed itself because "deadline_ms" elapsed with no entry.
                       It is deliberately NOT "cancelled": the holder did not
@@ -111,18 +160,33 @@
                  ("title", "description", "requester", "artifact",
                  "prompt_id", "deadline_ms", "reader_model",
                  "reader_interface", "reader_full") plus:
-                   "primary_min_length" (u) bounds of the current-PIN field
-                   "primary_max_length" (u)
-                   "new_min_length"     (u) bounds of the new AND confirm fields
-                   "new_max_length"     (u)
-                   "card_label"         (s) human-readable card name
-                   "pin_label"          (s) human-readable PIN role name
+                   "primary_min_length" (u) bounds of the FIRST field (the
+                   "primary_max_length" (u) old PIN, the transport PIN or the
+                                        PUK), from that secret's own record
+                   "new_min_length"     (u) bounds of the new AND confirm
+                   "new_max_length"     (u) fields, from the record of the PIN
+                                        being set
+                   "new_pin_optional"   (b) the new PIN may stay unentered: the
+                                        dialog offers an explicit choice to
+                                        keep the current PIN, never "leave it
+                                        empty"
+                   the PIN dialog keys listed at the top ("purpose" is
+                   REQUIRED; "card_label" and "pin_label" as described there)
 
       Outputs:
         status        same vocabulary as RequestSecret ("ok" | "cancelled" |
-                      "timeout" | "error" | "unauthorized")
-        primary_fd    sealed memfd with the CURRENT secret; zero-length
-                      whenever status is not "ok"
+                      "timeout" | "error" | "unauthorized"), plus "ok_no_new"
+                      ("error" also answers a request without a "purpose" that
+                      fits the form; no window was opened.
+                      "ok_no_new" is returned ONLY to a caller that sent
+                      "new_pin_optional" true, and only when the holder chose
+                      to keep the current PIN: primary_fd carries the first
+                      secret and secondary_fd is zero-length by that choice.
+                      Every other caller never receives it. A zero-length
+                      secondary_fd under "ok" is an error, never this answer:
+                      an empty secret is no signal.)
+        primary_fd    sealed memfd with the FIRST secret; zero-length
+                      whenever status is neither "ok" nor "ok_no_new"
         secondary_fd  sealed memfd with the NEW secret; zero-length whenever
                       status is not "ok"
         user_message  optional localised explanation (empty on ok)
@@ -139,6 +203,44 @@
       <arg name="primary_fd"   type="h"    direction="out"/>
       <arg name="secondary_fd" type="h"    direction="out"/>
       <arg name="user_message" type="s"    direction="out"/>
+    </method>
+
+    <!--
+      ShowNotice: tell the holder something that asks for no secret. The
+      window has no field to type into and the call returns no fd: a notice
+      carries no secret in either direction. The outcome of the operation that
+      shows it is settled before it is shown, whatever this call answers.
+
+      Inputs:
+        kind     CLOSED vocabulary: "pin_blocked" | "pin_needs_change" |
+                 "pin_transport" | "key_not_active". An unknown kind is
+                 answered with "error" and no window.
+        options  the RequestSecret display keys ("requester", "artifact",
+                 "prompt_id", "deadline_ms", "reader_model",
+                 "reader_interface", "reader_full") plus "card_label",
+                 "pin_kind", "pin_label", "pin_id", "key_label" (all as
+                 described at the top) and:
+                   "recovery"          (s) how the PIN can be recovered:
+                                       "unknown" | "holderViaPuk" |
+                                       "issuerProcess" | "none". Sent
+                                       with kind "pin_blocked" only.
+                   "guidance_key"      (s) guidance from the card: a catalog
+                                       key ...
+                   "guidance_fallback" (s) ... and its English text, shown
+                                       when the key has no translation
+
+      Outputs:
+        status   "ok" (the holder confirmed) | "cancelled" (closed through
+                 Cancel or Reset) | "timeout" | "error" | "unauthorized"; never
+                 "ok_mrz" or "ok_no_new".
+
+      Cancel and Reset close a notice exactly as they close a secret window.
+    -->
+    <method name="ShowNotice">
+      <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
+      <arg name="kind"    type="s"     direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="status"  type="s"     direction="out"/>
     </method>
 
     <!--

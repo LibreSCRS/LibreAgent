@@ -5,6 +5,9 @@
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
+#include "operations/KeyUsePreparation.h"
+#include "operations/LmRawCrypto.h" // eraseDepositedPin
+#include <LibreSCRS/Agent/value/ErrorTaxonomy.h>
 #include <LibreSCRS/Agent/operations/OperationArtifact.h>
 #include <LibreSCRS/Agent/OperationPhase.h> // OperationPhase enum
 #include "operations/SerializingPrompter.h"
@@ -114,6 +117,8 @@ ErrorCode mapRowStatus(SignOutcome::Status s) noexcept
         return ErrorCode::EngineUnavailable;
     case SignOutcome::Status::InvalidDocument:
         return ErrorCode::InvalidDocument;
+    case SignOutcome::Status::KeyNotActive:
+        return ErrorCode::KeyNotActive;
     }
     return ErrorCode::SigningEngineError;
 }
@@ -235,11 +240,14 @@ BatchSignFlow::Result BatchSignFlow::run()
     // never reaches this: it is collected and verified by its own branch
     // below, before the CAN/MRZ branch that consults this is ever entered.
     auto attempts = std::make_shared<AttemptContext>(m_deps.refusalGenerationAtPublish);
+    // What the PIN dialog names, as the state of the PIN and of the key was
+    // judged for the document being signed.
+    auto usePrompt = std::make_shared<std::optional<KeyUsePrompt>>();
 
     LibreSCRS::Auth::CredentialProvider provider =
         [&cache, &prompter, &serializer, &phaseSink, cardKey, requester, artifactNames, summary, token, attempts,
-         prompterFailed, entryExpired, helperTooOld,
-         &pinHolder](const LibreSCRS::Auth::AuthRequirement& req) -> LibreSCRS::Auth::CredentialResult {
+         prompterFailed, entryExpired, helperTooOld, &pinHolder,
+         usePrompt](const LibreSCRS::Auth::AuthRequirement& req) -> LibreSCRS::Auth::CredentialResult {
         try {
             // The still-wanted check re-runs requestCredential's own
             // queued-refusal comparison AFTER this operation has waited its
@@ -266,6 +274,7 @@ BatchSignFlow::Result BatchSignFlow::run()
                 opts.artifact = Artifact::kSignatureBatch;
                 opts.description = summary;
                 opts.artifacts = artifactNames;
+                opts.purpose = PrompterWire::PromptPurpose::Use;
                 if (const auto fields = req.fields(); !fields.empty()) {
                     if (const auto mn = fields.front().minLength) {
                         opts.minLength = static_cast<std::uint32_t>(*mn);
@@ -273,6 +282,9 @@ BatchSignFlow::Result BatchSignFlow::run()
                     if (const auto mx = fields.front().maxLength) {
                         opts.maxLength = static_cast<std::uint32_t>(*mx);
                     }
+                }
+                if (*usePrompt) {
+                    (*usePrompt)->applyTo(opts);
                 }
                 const auto prompt = gated.requestPin(opts);
                 if (prompt.status == PromptStatus::Cancelled) {
@@ -334,12 +346,42 @@ BatchSignFlow::Result BatchSignFlow::run()
         return makeCancelled();
     }
 
+    // One preparation for the whole batch: its steps, the rows of the table
+    // that fired and the client's leave count for the request, not per
+    // document.
+    KeyUsePreparation preparation{KeyUsePreparationDeps{
+        .steps = PinStepEnv{
+            .session = *session,
+            .credentials = m_deps.credentialManager,
+            .prompter = prompter,
+            .serializer = serializer,
+            .phaseSink = phaseSink,
+            .cardKey = cardKey,
+            .requester = requester,
+            .artifact = std::string{Artifact::kSignatureBatch},
+            .token = m_deps.token,
+            .underSecureMessaging = false,
+            .readAgain = [&] { return m_deps.cardViews.read(session, candidates, provider, m_deps.token); },
+            .forgetDeposit = [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(candidates, *session, pin); },
+            // The preparation names the key of the operation in each step.
+            .keyLabel = {},
+        },
+        .resolve = [&certId = m_deps.params.certId](const CardView& v) { return v.resolveByCert(certId); },
+        .mayManageCredentials = m_deps.mayManageCredentials,
+        .chargeRequest = {},
+        .operationActivatesTheKey = false,
+        .listing = m_deps.listing,
+    }};
+    bool cardChangeReported = false;
+
     std::vector<BatchSignRow> rows;
     rows.reserve(m_deps.documents.size());
     std::size_t successCount = 0;
     ErrorCode lastCode = ErrorCode::None;
     bool halted = false;
     ErrorCode haltCode = ErrorCode::None;
+    // Set: a state no step here mends halted the batch, and this names it.
+    std::optional<KeyUseMessage> haltMessage;
 
     for (const auto& doc : m_deps.documents) {
         if (halted) {
@@ -370,12 +412,63 @@ BatchSignFlow::Result BatchSignFlow::run()
         // each was before; the signer is handed the key and reads no list.
         const auto view = m_deps.cardViews.read(session, candidates, provider, m_deps.token);
         SignOutcome outcome;
+        // Set: the state of the PIN or of the key ended the batch before
+        // this document's signature, with this code.
+        std::optional<ErrorCode> preparationCode;
         if (m_deps.token.isCancelled()) {
             outcome.status = SignOutcome::Status::Cancelled;
-        } else if (auto key = view->resolveByCert(params.certId)) {
-            outcome = m_deps.signer.sign(session, params, *key, provider, m_deps.token);
         } else {
-            outcome = unresolvedKeyOutcome(key.error());
+            auto verdict = preparation.prepare(view);
+            if (preparation.reachedCard() && !cardChangeReported && m_deps.cardChanged) {
+                cardChangeReported = true;
+                m_deps.cardChanged();
+            }
+            switch (verdict.end) {
+            case KeyUseEnd::Ready:
+                *usePrompt = verdict.prompt;
+                outcome = m_deps.signer.sign(session, params, *verdict.key, provider, m_deps.token);
+                break;
+            case KeyUseEnd::KeyRefused:
+                outcome = unresolvedKeyOutcome(verdict.refusal);
+                break;
+            case KeyUseEnd::Cancelled:
+                outcome.status = SignOutcome::Status::Cancelled;
+                break;
+            case KeyUseEnd::EntryExpired:
+                preparationCode = ErrorCode::EntryExpired;
+                break;
+            case KeyUseEnd::PinBlocked:
+                preparationCode = ErrorCode::CredentialBlocked;
+                break;
+            case KeyUseEnd::KeyNotActive:
+                preparationCode = ErrorCode::KeyNotActive;
+                haltMessage = keyUseMessage(verdict.notice.value_or(LibreSCRS::PrompterWire::NoticeKind::KeyNotActive));
+                break;
+            case KeyUseEnd::RateLimited:
+                // Never reached: no charge is wired here, the host charged the
+                // request before it started.
+                preparationCode = ErrorCode::RateLimited;
+                break;
+            case KeyUseEnd::StepFailed:
+                preparationCode = errorCodeFor(verdict.step.outcome).code;
+                break;
+            }
+        }
+        if (preparationCode && !m_deps.token.isCancelled()) {
+            // The same card answers every later document the same way: the
+            // batch stops here. Nothing was presented for a signature, so the
+            // channel secret stays.
+            rows.push_back(BatchSignRow{.displayName = doc.displayName,
+                                        .signedBytes = {},
+                                        .resolvedFormat = {},
+                                        .resolvedLevel = {},
+                                        .tsaUsed = false,
+                                        .chainComplete = false,
+                                        .code = *preparationCode});
+            lastCode = *preparationCode;
+            halted = true;
+            haltCode = *preparationCode;
+            continue;
         }
 
         // A cancelled token wins over any per-row bookkeeping: on shutdown
@@ -459,6 +552,15 @@ BatchSignFlow::Result BatchSignFlow::run()
             .rows = std::move(rows),
             .msgKey = "op.ok",
             .msgFallback = "Batch signature produced",
+        };
+    }
+    if (haltMessage) {
+        return BatchSignFlow::Result{
+            .outcome = BatchSignFlow::Outcome::Error,
+            .code = lastCode,
+            .rows = std::move(rows),
+            .msgKey = haltMessage->key,
+            .msgFallback = haltMessage->fallback,
         };
     }
     return BatchSignFlow::Result{

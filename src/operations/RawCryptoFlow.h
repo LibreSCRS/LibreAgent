@@ -6,6 +6,7 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
 #include "operations/LmRawCrypto.h"                       // RawCryptoResult
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Auth/CredentialProvider.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Secure/String.h>
@@ -88,6 +89,9 @@ struct RawCryptoFlowDeps
     // Reads the card and resolves the key `key` names; the key it gives is
     // the one checked and the one used.
     CardViewSource& cardViews;
+    // Takes the steps the state of the card calls for before the PIN is
+    // asked for, through the plugin that decides for each.
+    CredentialManager& credentialManager;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
     CredentialCache& cache;
@@ -163,6 +167,16 @@ struct RawCryptoFlowDeps
     // The card's refusal generation as read when the operation was published,
     // not when it started: it seeds this operation's AttemptContext.
     PublishedRefusalGeneration refusalGenerationAtPublish;
+    // Whether the caller may also manage the card's PINs: a step before the
+    // PIN is asked for is taken only then. Asked at most once, and only when
+    // a step would be offered. Unwired: no.
+    std::function<bool()> mayManageCredentials;
+    // Called once a step before the PIN reached the card: what the agent
+    // keeps of the card's lists is stale. Unwired: nothing is kept.
+    std::function<void()> cardChanged;
+    // The card's latest listing, for the PIN dialog under the rules of secure
+    // messaging (KeyUsePreparationDeps::listing). Unwired: none.
+    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 // Agent-thread flow the Pkcs11_1.SignRaw / Decrypt methods call. Mirrors

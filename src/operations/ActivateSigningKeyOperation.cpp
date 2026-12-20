@@ -55,6 +55,7 @@ void ActivateSigningKeyOperation::doWork()
         .artifact = m_deps.artifact,
         .token = token(),
         .refusalGenerationAtPublish = m_deps.refusalGenerationAtPublish,
+        .mayManageCredentials = m_deps.mayManageCredentials,
     });
 
     if (shutdownRequested()) {

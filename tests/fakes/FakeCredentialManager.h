@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
@@ -30,21 +31,24 @@ struct FakeCredentialManager final : CredentialManager
     // listing plugin's readKeys would describe.
     std::vector<LibreSCRS::Plugin::KeyData> listKeys;
     LibreSCRS::Plugin::PINResult changePinResult{.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
+    LibreSCRS::Plugin::PINResult unblockPinResult{.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     LibreSCRS::Plugin::PINResult activateTransportPinResult{.outcome =
                                                                 LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     LibreSCRS::Plugin::PINResult activateSigningKeyResult{.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
 
-    enum class Call { List, ChangePin, ActivateTransportPin, ActivateSigningKey };
+    enum class Call { List, ChangePin, UnblockPin, ActivateTransportPin, ActivateSigningKey };
     std::vector<Call> calls;
     std::optional<LibreSCRS::Plugin::PinId> lastPin; // the PIN the last PIN mutation named
+    std::optional<LibreSCRS::Plugin::PinId> lastPuk; // the code the last unblock named
     std::optional<LibreSCRS::Plugin::KeyId> lastKey; // the key the last key activation named
     LibreSCRS::Secure::String lastOldPin;
     LibreSCRS::Secure::String lastNewPin;
+    LibreSCRS::Secure::String lastPukValue;
     LibreSCRS::Secure::String lastTransportValue;
     LibreSCRS::Secure::String lastSignPin;
 
-    // The plugins each mutation was handed, in call order.
-    std::vector<CandidateList> mutationPlugins;
+    // The id of the plugin each mutation was handed, in call order.
+    std::vector<std::string> mutationPlugins;
 
     [[nodiscard]] CredentialListing list(const CardView&) override
     {
@@ -56,37 +60,52 @@ struct FakeCredentialManager final : CredentialManager
         }
         return {listResult, std::move(keys)};
     }
-    [[nodiscard]] LibreSCRS::Plugin::PINResult
-    changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList& plugins, const LibreSCRS::Plugin::PinId& pin,
-              const LibreSCRS::Secure::String& oldPin, const LibreSCRS::Secure::String& newPin) override
+    [[nodiscard]] LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&,
+                                                         const LibreSCRS::Plugin::CardPlugin& plugin,
+                                                         const LibreSCRS::Plugin::PinId& pin,
+                                                         const LibreSCRS::Secure::String& oldPin,
+                                                         const LibreSCRS::Secure::String& newPin) override
     {
         calls.push_back(Call::ChangePin);
-        mutationPlugins.push_back(plugins);
+        mutationPlugins.push_back(plugin.pluginId());
         lastPin = pin;
         lastOldPin = oldPin;
         lastNewPin = newPin;
         return changePinResult;
     }
+    [[nodiscard]] LibreSCRS::Plugin::PINResult
+    unblockPIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin& plugin,
+               const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::PinId& puk,
+               const LibreSCRS::Secure::String& pukValue, const LibreSCRS::Secure::String& newPin) override
+    {
+        calls.push_back(Call::UnblockPin);
+        mutationPlugins.push_back(plugin.pluginId());
+        lastPin = pin;
+        lastPuk = puk;
+        lastPukValue = pukValue;
+        lastNewPin = newPin;
+        return unblockPinResult;
+    }
     [[nodiscard]] LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&,
-                                                                    const CandidateList& plugins,
+                                                                    const LibreSCRS::Plugin::CardPlugin& plugin,
                                                                     const LibreSCRS::Plugin::PinId& pin,
                                                                     const LibreSCRS::Secure::String& transportValue,
                                                                     const LibreSCRS::Secure::String& newPin) override
     {
         calls.push_back(Call::ActivateTransportPin);
-        mutationPlugins.push_back(plugins);
+        mutationPlugins.push_back(plugin.pluginId());
         lastPin = pin;
         lastTransportValue = transportValue;
         lastNewPin = newPin;
         return activateTransportPinResult;
     }
     [[nodiscard]] LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&,
-                                                                  const CandidateList& plugins,
+                                                                  const LibreSCRS::Plugin::CardPlugin& plugin,
                                                                   const LibreSCRS::Plugin::KeyId& key,
                                                                   const LibreSCRS::Secure::String& signPin) override
     {
         calls.push_back(Call::ActivateSigningKey);
-        mutationPlugins.push_back(plugins);
+        mutationPlugins.push_back(plugin.pluginId());
         lastKey = key;
         lastSignPin = signPin;
         return activateSigningKeyResult;

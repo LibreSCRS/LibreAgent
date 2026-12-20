@@ -6,10 +6,12 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Secure/String.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -128,6 +130,9 @@ struct BatchSignFlowDeps
     // hands it every plugin of the card, the resolution decides the rest.
     CardViewSource& cardViews;
     Signer& signer;
+    // Takes the steps the state of the card calls for before the PIN is
+    // asked for (see SignFlowDeps::credentialManager).
+    CredentialManager& credentialManager;
     PrompterClientBase& prompter;
     PromptSerializer& serializer;
     CredentialCache& cache;
@@ -141,6 +146,12 @@ struct BatchSignFlowDeps
     // The card's refusal generation as read when the operation was published,
     // not when it started: it seeds this operation's AttemptContext.
     PublishedRefusalGeneration refusalGenerationAtPublish;
+    // As SignFlowDeps::mayManageCredentials: asked at most once for the whole
+    // batch, which takes at most two steps in all.
+    std::function<bool()> mayManageCredentials;
+    // As SignFlowDeps::cardChanged and ::listing.
+    std::function<void()> cardChanged;
+    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 // Sequential per-file Signer.sign() under ONE collected credential. The PIN

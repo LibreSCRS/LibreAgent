@@ -160,6 +160,11 @@ public:
         std::function<void(const std::string& pinId)> clearVerified; // a PIN-less op found the channel dropped
         std::function<bool()> allowPrompt;      // asked before EVERY PIN prompt; false = the caller is over its budget
         std::function<bool()> promptBudgetLeft; // allowPrompt's answer now, counting nothing
+        // Whether this caller may also manage the card's PINs: asked before
+        // a step on the key's PIN or the key that the card calls for ahead of
+        // the PIN. The authorization of PIN management for the same caller and
+        // a unit of its budget of credential changes; false = no step.
+        std::function<bool()> mayManageCredentials;
     };
 
     // --- Async card-op seams ----------------------------------------------
@@ -229,6 +234,10 @@ public:
         // worker before tearing the broker down.
         LibreSCRS::CancelToken shutdown{};
         NowSeam now{}; // defaults to steady_clock::now
+        // The per-caller budget of credential changes, shared with the
+        // explicit changes of PINs: counts and judges one change. Unwired: no
+        // change is allowed, so no step is taken before an operation's PIN.
+        std::function<bool(const CallerToken&)> allowCredentialChange{};
     };
 
     explicit Pkcs11Broker(Deps deps);

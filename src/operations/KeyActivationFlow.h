@@ -6,6 +6,7 @@
 #include <LibreSCRS/Agent/operations/Seams.h>             // CredentialManager, OperationPhaseSink
 #include <LibreSCRS/Agent/value/CredentialRecord.h>       // CredentialRecord, CredentialOpResult
 #include <LibreSCRS/CancelToken.h>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -59,19 +60,22 @@ struct KeyActivationFlowDeps
     // The card's refusal generation as read when the operation was published,
     // not when it started: it seeds this operation's AttemptContext.
     PublishedRefusalGeneration refusalGenerationAtPublish;
+    // Whether the client may take a step on the key's PIN before the key is
+    // activated: a change, an unblock or the activation of a transport PIN
+    // the card calls for first. Asked at most once, and only when such a
+    // step would be offered. Unwired: no.
+    std::function<bool()> mayManageCredentials;
 };
 
 // Pure orchestration, no LM types in the public result: gate on the listed
-// key's activatable capability and the PIN that protects it -> open the
-// held session + install the channel credential provider -> prompt the SIGN PIN
-// once (single secret, never cached, never an fd) ->
-// activateSigningKey(session, key, signPin) -> map PINResult onto a
-// wire-facing CredentialOpResult (the LM outcome —
-// including KeyActivationFailed — is preserved verbatim, its wire ErrorCode
-// mapping being a later task's job). No bus, no threading.
-//
-// Increment #1: no LM plugin overrides activateSigningKey yet, so the real seam
-// answers Unsupported and this flow passes that valid outcome through.
+// key's activatable capability -> open the held session + install the channel
+// credential provider -> hand the key and the PIN that protects it to the
+// activateKey step (PinMutationSteps), through the plugin that decides for
+// the key. The step checks the key is on offer and activatable and the PIN is
+// out of transport mode, prompts the SIGN PIN once (single secret, never
+// cached, never an fd), activates, and maps the PINResult onto a wire-facing
+// CredentialOpResult (the LM outcome -- including KeyActivationFailed -- is
+// preserved verbatim). No bus, no threading.
 [[nodiscard]] CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps);
 
 } // namespace LibreSCRS::Agent::Operations

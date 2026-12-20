@@ -32,6 +32,7 @@
 #include <LibreSCRS/Plugin/SignatureCheck.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
+#include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -49,6 +50,14 @@ using namespace LibreSCRS::Agent::Operations;
 namespace S = LibreSCRS::Agent::Operations::CardScenarios;
 
 namespace {
+
+// The steps before the PIN go through the production seam, as the agent
+// takes them; on the cards here the state calls for none.
+CredentialManager& stepSeam()
+{
+    static LmCredentialManager seam;
+    return seam;
+}
 
 using LibreSCRS::Plugin::SignMechanism;
 
@@ -117,6 +126,7 @@ struct SigningRun
         RawCryptoFlowDeps deps{
             .holder = *holder,
             .cardViews = cardViews,
+            .credentialManager = stepSeam(),
             .prompter = prompter,
             .serializer = serializer,
             .cache = cache,

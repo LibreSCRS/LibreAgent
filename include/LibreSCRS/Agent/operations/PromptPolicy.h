@@ -6,11 +6,14 @@
 
 namespace LibreSCRS::Agent::Operations {
 
-/// The secret a prompt collects. Drives the entry deadline only; the wire
-/// kind strings live in PrompterWire.h and are unaffected.
+/// The secret a prompt collects -- or, for a notice, that it collects none.
+/// Drives the entry deadline only; the wire kind strings live in
+/// PrompterWire.h and are unaffected.
+///
+/// APPEND new values, never insert.
 ///
 /// @since 5.0
-enum class PromptKind : std::uint8_t { Pin, Can, Mrz, ChangePin };
+enum class PromptKind : std::uint8_t { Pin, Can, Mrz, ChangePin, Notice };
 
 /// How long the holder gets to type, measured from the moment the prompter
 /// shows the window. Absolute, not idle-based: an idle timer has no upper
@@ -33,6 +36,9 @@ enum class PromptKind : std::uint8_t { Pin, Can, Mrz, ChangePin };
         return 300'000ms;
     case PromptKind::ChangePin:
         return 180'000ms;
+    case PromptKind::Notice:
+        // Long enough to read two sentences; there is nothing to type.
+        return 60'000ms;
     }
     return 60'000ms;
 }
@@ -45,22 +51,29 @@ enum class PromptKind : std::uint8_t { Pin, Can, Mrz, ChangePin };
 /// @since 5.0
 inline constexpr std::chrono::milliseconds kLongestDeadline{300'000};
 
-/// The longest chain of prompts ONE request may run in sequence, as a single
-/// entry budget: a channel secret and then a PIN form. A transport that
-/// carries a request through its prompting must outlive this, or it times out
-/// under a dialog the holder is still filling in.
+/// The longest chain of dialogs ONE request may run in sequence, as a single
+/// entry budget. A transport that carries a request through its prompting must
+/// outlive this, or it times out under a dialog the holder is still filling in.
 ///
-/// It is the sum of the two longest forms a single request is known to run one
-/// after the other, not the sum of every form that exists -- an MRZ followed
-/// by a PIN would not fit, and no path runs that pair. What keeps the number
-/// honest is a test that drives every seam that collects credentials and adds
-/// up the chain each one runs: a new chain that exceeded this breaks that
-/// test, which is where a budget can actually be re-derived, rather than this
-/// constant, which cannot know what the flows do.
+/// The chains that can occur: without secure messaging, two preparation steps
+/// and then the PIN or a notice (change + change + PIN, 420 s); under secure
+/// messaging an operation's channel secret, CAN or MRZ, and then the PIN or a
+/// notice (MRZ + PIN, 360 s) -- no preparation step is offered there -- and an
+/// explicit change's channel secret and the change. That last one may open
+/// with the MRZ, and MRZ + change is the longest of all.
+///
+/// It is the longest chain that can occur, not the sum of every form that
+/// exists. What keeps the number honest is a test that drives the seams that
+/// collect credentials and adds up the chain each one runs: a new chain that
+/// exceeded this breaks that test, which is where a budget can actually be
+/// re-derived, rather than this constant, which cannot know what the flows do.
 ///
 /// @since 5.0
 inline constexpr std::chrono::milliseconds kMaxSequentialPromptBudget =
-    deadlineFor(PromptKind::Can) + deadlineFor(PromptKind::ChangePin); // budget-ms: 300000
+    deadlineFor(PromptKind::Mrz) + deadlineFor(PromptKind::ChangePin); // budget-ms: 480000
+
+// The chain of two preparation steps and the PIN fits.
+static_assert(kMaxSequentialPromptBudget >= 2 * deadlineFor(PromptKind::ChangePin) + deadlineFor(PromptKind::Pin));
 
 // A budget shorter than a single form would expire while the only dialog it
 // ever raised was still open.

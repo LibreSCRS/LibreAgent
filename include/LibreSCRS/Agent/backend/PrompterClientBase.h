@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
-#include <LibreSCRS/Agent/backend/PromptTypes.h> // PromptOptions, PromptResult, PromptStatus
+#include <LibreSCRS/Agent/backend/PromptTypes.h>  // PromptOptions, PromptResult, PromptStatus
+#include <LibreSCRS/Agent/backend/PrompterWire.h> // NoticeKind
 #include <string>
 
 namespace LibreSCRS::Agent::Operations {
@@ -49,6 +50,20 @@ public:
         r.status = PromptStatus::Error;
         r.userMessage = "PIN change prompting is not supported by this backend";
         return r;
+    }
+    // A notice: no field to type into and no secret back, only the holder's
+    // confirmation or the window's own deadline. The outcome of the operation
+    // that shows it is settled BEFORE it is shown and does not depend on the
+    // answer, so a prompter that cannot show notices is no failure of the
+    // operation. Appended with a safe default -- Error, a notice this backend
+    // cannot show -- so every existing implementer keeps compiling;
+    // production backends override.
+    [[nodiscard]] virtual PromptStatus showNotice(LibreSCRS::PrompterWire::NoticeKind kind,
+                                                  const PromptOptions& options)
+    {
+        (void)kind;
+        (void)options;
+        return PromptStatus::Error;
     }
 };
 

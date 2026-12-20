@@ -125,19 +125,27 @@ public:
     {
         return {listResult, {}};
     }
-    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
+    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&,
                                            const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
                                            const LibreSCRS::Secure::String&) override
     {
         return changePinResult;
     }
-    LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
+    LibreSCRS::Plugin::PINResult unblockPIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&,
+                                            const LibreSCRS::Plugin::PinId&, const LibreSCRS::Plugin::PinId&,
+                                            const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
+    {
+        return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
+    }
+    LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&,
+                                                      const LibreSCRS::Plugin::CardPlugin&,
                                                       const LibreSCRS::Plugin::PinId&, const LibreSCRS::Secure::String&,
                                                       const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
-    LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
+    LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&,
+                                                    const LibreSCRS::Plugin::CardPlugin&,
                                                     const LibreSCRS::Plugin::KeyId&,
                                                     const LibreSCRS::Secure::String&) override
     {
@@ -186,7 +194,8 @@ CredentialSnapshot makeSnapshot(bool keyActivatable = false)
     CredentialSnapshot s;
     s.records.push_back(std::move(r));
     if (keyActivatable) {
-        s.keys.push_back(CredentialKey{.id = SigningCard::card().key, .activatable = true, .pluginId = {}});
+        s.keys.push_back(CredentialKey{
+            .id = SigningCard::card().key, .activatable = true, .pluginId = {}, .pin = SigningCard::card().pin});
     }
     s.version = 1;
     return s;
@@ -416,8 +425,8 @@ TEST(ListCredentialsOperation, EmitResultFailureFinishesClosed)
 TEST(ManagePinOperation, EmitResultFailureFinishesClosed)
 {
     Harness h;
-    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"},
-                                                       LibreSCRS::Secure::String{"2222"}, ""};
+    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"111111"},
+                                                       LibreSCRS::Secure::String{"222222"}, ""};
     h.credentials.changePinResult = LibreSCRS::Plugin::PINResult{.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok};
     auto channel = std::make_unique<FakeCredentialChannel>();
     channel->emitResultReturns = false;
@@ -482,8 +491,8 @@ TEST(ManagePinOperation, WrongPinEmitsInvalidPinResultThenFinishesCredentialWron
 {
     Harness h;
     h.credentials.changePinResult = makePinResult(LibreSCRS::Plugin::PINResultOutcome::InvalidPin, 2);
-    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"0000"},
-                                                       LibreSCRS::Secure::String{"2222"}, ""};
+    h.prompter.pinChangeResult = PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"000000"},
+                                                       LibreSCRS::Secure::String{"222222"}, ""};
     auto channel = std::make_unique<FakeCredentialChannel>();
     auto* raw = channel.get();
 

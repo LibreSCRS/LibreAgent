@@ -55,6 +55,94 @@ Notable user-visible changes per release. Format follows
     take one; `anyPinVerified` is new): a PIN verified in a lease never stands
     for another PIN of the card.
 
+- **An operation with a key judges its PIN and key before the PIN dialog.**
+  A signature, a batch, a raw PKCS#11 operation and a key activation read the
+  state of the key's PIN and of the key first, and the first of these that
+  holds decides: a blocked PIN the holder can unblock is unblocked; a PIN that
+  has to be changed is changed; a transport PIN is taken into use (with the
+  key, when the key waits); a key that waits is activated; any of these that
+  cannot be taken ends the operation with a notice (`pin_blocked`,
+  `pin_needs_change`, `pin_transport`, `key_not_active`). Otherwise, an
+  unknown state included, the PIN is asked for as before.
+  - The steps are the ones `ManagePin` takes, through the same plugin. A
+    request takes at most two of them and none twice, and the card is read
+    again after each.
+  - Under secure messaging no step is offered and nothing is read again:
+    judging the state adds no call to the card.
+  - A step is taken only when the client may manage the card's PINs
+    (`org.librescrs.agent.credentials.manage`, and one unit of its budget of
+    credential changes), asked once per request; a client refused it gets the
+    notice. A PKCS#11 lease does not grant it. A key activation asks no second
+    authorization for a step on its PIN: it was authorized as PIN management
+    already, and the step costs one unit of that budget.
+  - A raw operation judges the state under a lease as well: the lease decides
+    only whether the PIN dialog opens. A blocked PIN ends it `AuthFailed`, a
+    state no step mends `NotSupported`. A raw operation whose held channel was
+    lost judges the card read again the same way before it asks for the PIN
+    once more.
+  - A signature or a batch ended by a key that is not yet active finishes with
+    `KeyNotActive` (21), and its message key names the state:
+    `op.pin_needs_change`, `op.pin_transport` or `op.key_not_active`. A
+    blocked PIN ends it with `CredentialBlocked`.
+
+- **Every PIN dialog names its PIN and its key.** The PIN dialog of an
+  operation names the PIN (`pin_kind`, `pin_id`, `pin_label`), the key
+  (`key_label`) and the holder (`card_label`, from the card's certificate,
+  never the reader), with the PIN's tries left and its length bounds from its
+  record. Under secure messaging, where no PIN is read, it names the PIN as the
+  card's last listing did, with no count of tries; with no listing its kind is
+  `unknown`. Every dialog of a step taken before the operation (`unblock`,
+  `change`, `activate_pin`, `activate_key`) names the key of the operation as
+  well; a PIN step the client asks for names a key only when it says what
+  becomes of one.
+
+- **`ManagePin` unblocks a PIN and activates a transport PIN.** Besides a
+  change, the request now runs the unblock with the code that unblocks the
+  PIN (the code alone, the code and a new PIN, or the code and a new PIN the
+  holder may leave out, as the card unblocks) and the activation of a
+  transport PIN, alone or together with the key `activateKey` names, the key
+  activated with the new PIN in the same dialog. Each step is taken only on a
+  state read in the same session and goes to the one plugin that decides for
+  the PIN; its `unsupported` is the answer. Under secure messaging no state is
+  read, so only a change is taken there. The result's `pinStateAfter` is the
+  state read after the step, absent under secure messaging or when that read
+  fails.
+  - C++: `CredentialManager` gains `unblockPIN`, and every mutation takes the
+    deciding `CardPlugin` instead of a candidate list. `CredentialKey` gains
+    `label` and `pin`, the PIN the key is under.
+  - A change dialog answered `ok` with an empty new PIN is an error, no
+    longer a cancel.
+  - A secret outside the rule of length of the record it is typed for never
+    reaches the card (`missingFields`).
+
+- **Prompter protocol 3: every PIN dialog says what it is for.** The prompter
+  interface (`org.librescrs.Prompter1`) is version 3 of its contract
+  (`ProtocolVersion`); a prompter of an older version knows none of the keys
+  below, and is refused rather than left to show a bare dialog. `pin` and
+  `change_pin` requests gain a required `purpose` option (`use`, `change`,
+  `activate_pin`, `unblock`, `activate_key`); the agent raises no PIN dialog
+  without one that fits the form, and a prompter answers such a request with
+  `error`. New option keys describe the secret typed and the key involved
+  (`pin_kind`, `pin_id`, `key_label`, `retries_left`, `retries_max`,
+  `target_pin_kind`, `target_pin_label`, `uses_left`, `unblocks_left`,
+  `key_activation`, `guidance_key`, `guidance_fallback`, `recovery`), and the
+  change form can let the new PIN stay unentered (`new_pin_optional`, answered
+  with the new status `ok_no_new`, which no other caller receives). A new
+  method `ShowNotice` tells the holder something that asks for no secret
+  (`pin_blocked`, `pin_needs_change`, `pin_transport`, `key_not_active`).
+  - C++: `PromptOptions` gains the matching fields (`purpose` has no default),
+    `PinChangePromptResult` gains `newPinEntered`, `PrompterClientBase` gains
+    `showNotice` (default: `Error`), `PrompterWire` gains `PromptPurpose`,
+    `NoticeKind`, `KeyActivation` and `PromptReplyStatus::OkNoNew`,
+    `PromptKind` gains `Notice` (60 s), and `pinChangeStatusFor` maps a change
+    form's reply.
+
+- **The prompt budget of one request is 480 s.** `kMaxSequentialPromptBudget`
+  was 300 s. An explicit PIN change takes its channel secret through the same
+  read as any other request, which serves the MRZ as readily as the CAN, so an
+  MRZ followed by the change is the longest chain of dialogs one request can
+  run.
+
 - **A signature with a qualified key says so in the PIN prompt.** When a
   PKCS#11 or Keychain signature uses a key whose certificate is qualified for
   electronic signatures (`ParsedCertificate::isQualifiedESignature()`), the

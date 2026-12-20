@@ -15,6 +15,7 @@ TEST(PromptPolicy, EachKindGetsTheDeadlineTheDesignChose)
     EXPECT_EQ(deadlineFor(PromptKind::Can), 120'000ms);
     EXPECT_EQ(deadlineFor(PromptKind::Mrz), 300'000ms);
     EXPECT_EQ(deadlineFor(PromptKind::ChangePin), 180'000ms);
+    EXPECT_EQ(deadlineFor(PromptKind::Notice), 60'000ms);
 }
 
 TEST(PromptPolicy, MrzGetsTheMostTimeBecauseItIsEightyEightCharacters)
@@ -27,7 +28,7 @@ TEST(PromptPolicy, TheLongestDeadlineConstantActuallyIsTheLongest)
 {
     // Consumers static_assert their transport budget against this.
     // If a kind ever outgrows it, that assertion must not silently pass.
-    for (auto k : {PromptKind::Pin, PromptKind::Can, PromptKind::Mrz, PromptKind::ChangePin}) {
+    for (auto k : {PromptKind::Pin, PromptKind::Can, PromptKind::Mrz, PromptKind::ChangePin, PromptKind::Notice}) {
         EXPECT_LE(deadlineFor(k), kLongestDeadline);
     }
     EXPECT_EQ(kLongestDeadline, deadlineFor(PromptKind::Mrz));

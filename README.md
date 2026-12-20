@@ -61,6 +61,10 @@ platform host needs, regardless of its IPC or desktop stack:
 - **LibreMiddleware-backed card flows** — identity, photo and certificate
   reads plus AdES / raw-crypto signing, expressed as seam-isolated flows over
   the LibreMiddleware SDK.
+- **PIN lifecycle** — changing, unblocking and taking a transport PIN into
+  use, and activating a key, each through the card plugin that decides for
+  that PIN. An operation with a key reads the state of its PIN and key before
+  it asks for the PIN, and mends what it can (or says why it cannot) first.
 
 ## Backend interfaces
 
@@ -69,7 +73,9 @@ host through four small interfaces. The platform host implements them; the
 core never links D-Bus, systemd, polkit or Qt:
 
 - **Prompter** (`Operations::PrompterClientBase`) — collects PIN / CAN / MRZ
-  secrets; the secret returns as a cleansing `Secure::String`, never a raw fd.
+  secrets and shows notices that ask for none; the secret returns as a
+  cleansing `Secure::String`, never a raw fd. Every PIN request says what it is
+  for and names the PIN and the key it is for.
 - **Authorizer** (`Authorizer`) — gates each client operation (the Linux host
   backs this with polkit; a fail-closed default gate ships in-tree).
 - **OperationChannel** (`Operations::OperationChannel`) — per-operation

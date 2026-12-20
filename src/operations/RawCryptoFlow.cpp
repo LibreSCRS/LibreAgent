@@ -6,6 +6,8 @@
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
+#include "operations/KeyUsePreparation.h"
+#include "operations/LmRawCrypto.h"                   // eraseDepositedPin
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include "operations/SerializingPrompter.h"
@@ -257,6 +259,7 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     {
         RawCryptoStatus status = RawCryptoStatus::CardError; // fails closed
         std::optional<ResolvedKey> key;                      // engaged iff status == Ok
+        std::shared_ptr<const CardView> view;                // the read the key came from
     };
     const auto runPreflight = [&]() -> Checked {
         if (!m_deps.preflight) {
@@ -268,13 +271,13 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         auto key = view ? view->resolveByKey(m_deps.key)
                         : std::expected<ResolvedKey, KeyRefusal>{std::unexpected(KeyRefusal::NotFound)};
         if (!key) {
-            return {.status = RawCryptoStatus::KeyNotFound, .key = std::nullopt};
+            return {.status = RawCryptoStatus::KeyNotFound, .key = std::nullopt, .view = view};
         }
         const RawCryptoStatus status = m_deps.preflight(*key, mechanism, bytes, *session);
         if (status != RawCryptoStatus::Ok) {
-            return {.status = status, .key = std::nullopt};
+            return {.status = status, .key = std::nullopt, .view = view};
         }
-        return {.status = status, .key = std::move(*key)};
+        return {.status = status, .key = std::move(*key), .view = view};
     };
     Checked checked = runPreflight();
     if (checked.status != RawCryptoStatus::Ok || !checked.key.has_value()) {
@@ -290,6 +293,114 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     if (!terminal) {
         return makeError(Outcome::CardError, "pkcs11: no operation wired for the request");
     }
+
+    // What a preparation that does not end Ready ends the request with: a
+    // blocked PIN is AuthFailed, a state no step here mends NotSupported, and
+    // a step that failed what it came to.
+    const auto endOfPreparation = [&](const KeyUseVerdict& prepared) -> Result {
+        switch (prepared.end) {
+        case KeyUseEnd::Ready:
+            break;
+        case KeyUseEnd::KeyRefused:
+            return makeError(Outcome::KeyNotFound, "pkcs11: the key is not on the card read last");
+        case KeyUseEnd::PinBlocked:
+            return makeError(Outcome::AuthFailed, "pkcs11: the PIN is blocked");
+        case KeyUseEnd::KeyNotActive:
+            return makeError(Outcome::NotSupported, "pkcs11: the key cannot be used yet");
+        case KeyUseEnd::Cancelled:
+        case KeyUseEnd::EntryExpired:
+            return makeCancelled();
+        case KeyUseEnd::RateLimited:
+            return makeError(Outcome::RateLimited, "pkcs11: PIN prompt refused by the per-caller limit");
+        case KeyUseEnd::StepFailed:
+            switch (prepared.step.outcome) {
+            case CredentialOutcome::InvalidPin:
+            case CredentialOutcome::Blocked:
+                return makeError(Outcome::AuthFailed, "pkcs11: the card refused the step before the operation");
+            case CredentialOutcome::UserCancelled:
+            case CredentialOutcome::EntryExpired:
+                return makeCancelled();
+            default:
+                return makeError(Outcome::CardError, "pkcs11: the step before the operation failed");
+            }
+        }
+        // Ready is never handed here; fail closed all the same.
+        return makeError(Outcome::CardError, "pkcs11: request refused before any PIN prompt");
+    };
+
+    // The state of the key's PIN and of the key is judged on every operation,
+    // under a lease as well: the lease decides only whether the PIN dialog
+    // opens, never whether a blocked PIN or a key that waits is tried. A
+    // dialog of the preparation is charged to the request once, and the PIN
+    // dialog after it is not charged again.
+    KeyUsePreparation preparation{KeyUsePreparationDeps{
+        .steps = PinStepEnv{
+            .session = *session,
+            .credentials = m_deps.credentialManager,
+            .prompter = prompter,
+            .serializer = serializer,
+            .phaseSink = phaseSink,
+            .cardKey = cardKey,
+            .requester = requester,
+            .artifact = artifact,
+            .token = m_deps.token,
+            .underSecureMessaging = false,
+            .readAgain = [&] { return m_deps.cardViews.read(session, candidates, m_provider, m_deps.token); },
+            .forgetDeposit = [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(candidates, *session, pin); },
+            // The preparation names the key of the operation in each step.
+            .keyLabel = {},
+        },
+        .resolve = [&key = m_deps.key](const CardView& v) { return v.resolveByKey(key); },
+        .mayManageCredentials = m_deps.mayManageCredentials,
+        .chargeRequest = promptAllowed,
+        .operationActivatesTheKey = false,
+        .listing = m_deps.listing,
+    }};
+    bool cardChangeReported = false;
+    // Judges @p view through the one preparation of the request: its steps,
+    // the rows that fired, the client's answer and the charge stay counted
+    // for a later read. Yields the verdict when the PIN may be asked for, or
+    // the Result to hand back as it is.
+    const auto prepareOn = [&](std::shared_ptr<const CardView> view) -> std::variant<KeyUseVerdict, Result> {
+        auto prepared = preparation.prepare(std::move(view));
+        if (preparation.reachedCard() && !cardChangeReported && m_deps.cardChanged) {
+            cardChangeReported = true;
+            m_deps.cardChanged();
+        }
+        if (m_deps.token.isCancelled()) {
+            return makeCancelled();
+        }
+        if (prepared.end == KeyUseEnd::Ready) {
+            return prepared;
+        }
+        return endOfPreparation(prepared);
+    };
+    // What the PIN dialog names, from the verdict the PIN is asked on.
+    KeyUsePrompt usePrompt;
+    // Takes the verdict of a preparation of @p view: the prompt it names, and
+    // after a step the key of the read after it, which passes the same check
+    // before any PIN is asked for. Set: the Result to hand back as it is.
+    const auto takeVerdictOn = [&](std::shared_ptr<const CardView> view) -> std::optional<Result> {
+        const int stepsBefore = preparation.stepsTaken();
+        auto verdict = prepareOn(std::move(view));
+        if (auto* done = std::get_if<Result>(&verdict)) {
+            return std::move(*done);
+        }
+        auto& prepared = std::get<KeyUseVerdict>(verdict);
+        usePrompt = prepared.prompt;
+        if (preparation.stepsTaken() > stepsBefore) {
+            const RawCryptoStatus again = m_deps.preflight(*prepared.key, mechanism, bytes, *session);
+            if (again != RawCryptoStatus::Ok) {
+                return makeError(refusalOutcome(again), "pkcs11: request refused before any PIN prompt");
+            }
+            checked.key = std::move(prepared.key);
+            checked.view = std::move(prepared.view);
+        }
+        return std::nullopt;
+    };
+    if (auto done = takeVerdictOn(checked.view)) {
+        return std::move(*done);
+    }
     // The PIN the lease is asked about is the one that protects THIS key: a
     // PIN verified for another key of the card does not stand for it.
     auto pinOf = leasePinOf(checked.key->record);
@@ -297,6 +408,13 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         return makeError(refusalOutcome(pinOf.error()), "pkcs11: request refused before any PIN prompt");
     }
     std::optional<std::string> keyPinId = std::move(*pinOf);
+    if (preparation.reachedCard() && keyPinId && m_deps.clearPinVerified) {
+        // A step on the PIN or the key: what the lease verified before it does
+        // not stand for the card after it. A step that set or reset the PIN (a
+        // change, a transport activation, an unblock) also erased the PIN the
+        // plugin kept deposited for the session; a key activation does not.
+        m_deps.clearPinVerified(*keyPinId);
+    }
     const bool alreadyVerified = keyPinId && m_deps.isPinVerified && m_deps.isPinVerified(*keyPinId);
 
     // A signature with a key whose certificate is qualified for electronic
@@ -317,6 +435,8 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         PromptOptions opts;
         opts.requester = requester;
         opts.artifact = pinArtifact;
+        opts.purpose = PrompterWire::PromptPurpose::Use;
+        usePrompt.applyTo(opts);
         phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
         // SerializingPrompter reports an empty answer as Cancelled, so a PIN
         // that gets past here is never empty.
@@ -337,8 +457,13 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     // budget here, immediately before it is raised, and nowhere else. A
     // refusal raises nothing. Yields the PIN, or the Result to hand back as it
     // is.
+    // The first PIN dialog of a request whose preparation already raised one
+    // was charged with it.
+    bool chargedByPreparation = preparation.charged();
+    const bool chargedBeforeTheRetry = chargedByPreparation;
     auto obtainPin = [&]() -> std::variant<LibreSCRS::Secure::String, Result> {
-        if (!promptAllowed()) {
+        const bool charged = std::exchange(chargedByPreparation, false);
+        if (!charged && !promptAllowed()) {
             return makeError(Outcome::RateLimited, "pkcs11: PIN prompt refused by the per-caller limit");
         }
         if (prompterFailed->load(std::memory_order_relaxed)) {
@@ -465,6 +590,17 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
                     return std::move(*verdict);
                 }
                 return makeError(refusalOutcome(checked.status), "pkcs11: request refused before any PIN prompt");
+            }
+            // The state the fresh read shows is judged as the first read's
+            // was, through the same preparation: its steps and the charge stay
+            // counted, and its dialog names the PIN as that read does.
+            if (auto done = takeVerdictOn(checked.view)) {
+                return std::move(*done);
+            }
+            if (preparation.charged() && !chargedBeforeTheRetry) {
+                // A dialog of this preparation charged the request: the PIN
+                // dialog after it is not charged again.
+                chargedByPreparation = true;
             }
             // The PIN asked for next is the one the key read now names. A key
             // read again without one is no longer the key the lease verified.

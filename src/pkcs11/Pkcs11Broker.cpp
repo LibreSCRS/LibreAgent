@@ -277,6 +277,14 @@ void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism
         // operation that raises no prompt is never charged.
         .promptBudgetLeft = [limiter = m_rateLimiter,
                              caller = caller.busName]() { return limiter->wouldAllow(caller); },
+        // A site that keeps this caller from managing PINs keeps it so within
+        // its lease: the lease grants the operation, not a step on the PIN.
+        // The authority is the process's, and outlives every worker.
+        .mayManageCredentials =
+            [authorizer = &m_deps.authorizer, allowChange = m_deps.allowCredentialChange, caller = caller.busName]() {
+                return authorizer->authorize(kActionCredentialsManage, caller) == AuthorizationOutcome::Granted &&
+                       allowChange && allowChange(caller);
+            },
     };
 
     // Thread the caller's display label as the prompt requester so the

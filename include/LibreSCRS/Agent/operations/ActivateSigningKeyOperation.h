@@ -7,6 +7,7 @@
 #include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -44,6 +45,10 @@ public:
         PublishedRefusalGeneration refusalGenerationAtPublish;
         // The key the request names.
         LibreSCRS::Plugin::KeyId key{};
+        // Whether the requesting client may take a step on the key's PIN that
+        // the card calls for before the key is activated
+        // (KeyActivationFlowDeps::mayManageCredentials).
+        std::function<bool()> mayManageCredentials;
     };
 
     ActivateSigningKeyOperation(std::unique_ptr<OperationChannel> channel, Deps deps,

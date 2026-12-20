@@ -17,6 +17,7 @@
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
+#include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include "operations/SerializingPrompter.h"
 
 #include "fakes/FakePrompter.h"
@@ -83,6 +84,12 @@ public:
         r.newPin = LibreSCRS::Secure::String{"2222"};
         return r;
     }
+    // A notice holds the slot through the same machinery: it is a dialog.
+    PromptStatus showNotice(LibreSCRS::PrompterWire::NoticeKind, const PromptOptions&) override
+    {
+        track();
+        return PromptStatus::Ok;
+    }
 
 private:
     // Concurrency tracking + first-entrant park, shared by every request* so the
@@ -118,6 +125,20 @@ private:
         return r;
     }
 };
+
+// Every PIN dialog names its purpose; the gate raises none that does not.
+PromptOptions pinRequest()
+{
+    PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Use;
+    return options;
+}
+PromptOptions changeRequest()
+{
+    PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Change;
+    return options;
+}
 
 PromptResult onCancelled()
 {
@@ -278,7 +299,7 @@ TEST(PromptSerializer, PinChangePromptQueuesBehindLivePrompt)
 
     std::atomic<bool> changeDone{false};
 
-    PromptOptions opts;
+    PromptOptions opts = changeRequest();
     std::thread t1([&] {
         auto r = gated1.requestCan(opts);
         EXPECT_EQ(r.status, PromptStatus::Ok);
@@ -324,7 +345,7 @@ TEST(PromptSerializer, PinChangeCancelledBeforeAcquireNeverPrompts)
     src.requestCancel();
 
     SerializingPrompter gated{serializer, inner, src.token(), "card-A"};
-    PromptOptions opts;
+    PromptOptions opts = changeRequest();
     auto r = gated.requestPinChange(opts);
 
     EXPECT_EQ(r.status, PromptStatus::Cancelled);
@@ -517,7 +538,7 @@ TEST(PromptSerializer, StillWantedPredicateNeverConsultedForPin)
     LibreSCRS::CancelSource src;
     SerializingPrompter gated{serializer, inner, src.token(), "card-A", [] { return false; }};
 
-    PromptOptions opts;
+    PromptOptions opts = pinRequest();
     auto r = gated.requestPin(opts);
     EXPECT_EQ(r.status, PromptStatus::Ok) << "requestPin must never consult the still-wanted predicate";
     EXPECT_EQ(inner.totalCalls.load(), 1);
@@ -528,7 +549,9 @@ TEST(PromptSerializer, StillWantedPredicateNeverConsultedForPin)
 // Every secret prompt passes through SerializingPrompter. An empty secret is
 // never a credential (an empty PIN handed to a plugin erases its deposit, an
 // empty VERIFY is a status query, an empty CAN or MRZ opens no channel), so
-// the decorator reports it exactly as a dismissed dialog.
+// the decorator reports it exactly as a dismissed dialog -- save the new PIN
+// of a change dialog: "ok" with an empty one is an error, since "keep the
+// PIN" has its own answer.
 
 TEST(PromptSerializer, AnEmptyAnswerIsADismissedPrompt)
 {
@@ -536,7 +559,8 @@ TEST(PromptSerializer, AnEmptyAnswerIsADismissedPrompt)
     LibreSCRS::Agent::Operations::FakePrompter inner;
     LibreSCRS::CancelSource src;
     SerializingPrompter gated{serializer, inner, src.token(), "card-A"};
-    const PromptOptions opts;
+    const PromptOptions opts = pinRequest();
+    const PromptOptions change = changeRequest();
     const PromptResult empty{PromptStatus::Ok, LibreSCRS::Secure::String{}, ""};
 
     inner.pinResult = empty;
@@ -549,14 +573,17 @@ TEST(PromptSerializer, AnEmptyAnswerIsADismissedPrompt)
 
     inner.pinChangeResult =
         PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{}, LibreSCRS::Secure::String{"2222"}, ""};
-    auto change = gated.requestPinChange(opts);
-    EXPECT_EQ(change.status, PromptStatus::Cancelled) << "an empty current PIN";
-    EXPECT_FALSE(change.current.has_value());
-    EXPECT_FALSE(change.newPin.has_value());
+    auto changed = gated.requestPinChange(change);
+    EXPECT_EQ(changed.status, PromptStatus::Cancelled) << "an empty current PIN";
+    EXPECT_FALSE(changed.current.has_value());
+    EXPECT_FALSE(changed.newPin.has_value());
 
     inner.pinChangeResult =
         PinChangePromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1111"}, LibreSCRS::Secure::String{}, ""};
-    EXPECT_EQ(gated.requestPinChange(opts).status, PromptStatus::Cancelled) << "an empty new PIN";
+    const auto emptyNew = gated.requestPinChange(change);
+    EXPECT_EQ(emptyNew.status, PromptStatus::Error) << "an empty new PIN with ok is an error";
+    EXPECT_FALSE(emptyNew.current.has_value()) << "nothing of it is passed on";
+    EXPECT_FALSE(emptyNew.newPin.has_value());
 
     // Control: a typed answer passes through untouched.
     inner.pinResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"1234"}, ""};
@@ -564,4 +591,58 @@ TEST(PromptSerializer, AnEmptyAnswerIsADismissedPrompt)
     EXPECT_EQ(typed.status, PromptStatus::Ok);
     ASSERT_TRUE(typed.secret.has_value());
     EXPECT_EQ(typed.secret->view(), "1234");
+}
+
+// A notice is a window like any other: while one stands for a card, no PIN
+// dialog for that card stacks on top of it, and a notice waits its turn
+// behind a live prompt the same way.
+TEST(PromptSerializer, NoticeHoldsTheSingleDialogSlot)
+{
+    PromptSerializer serializer;
+    RecordingFakePrompter inner;
+
+    LibreSCRS::CancelSource src1;
+    LibreSCRS::CancelSource src2;
+    SerializingPrompter gated1{serializer, inner, src1.token(), "card-A"};
+    SerializingPrompter gated2{serializer, inner, src2.token(), "card-A"};
+
+    std::atomic<bool> noticeDone{false};
+    std::atomic<bool> pinDone{false};
+
+    std::thread t1([&] {
+        EXPECT_EQ(gated1.showNotice(LibreSCRS::PrompterWire::NoticeKind::PinBlocked, PromptOptions{}),
+                  PromptStatus::Ok);
+        noticeDone = true;
+    });
+
+    {
+        std::unique_lock lock(inner.holdMutex);
+        ASSERT_TRUE(inner.holdCv.wait_for(lock, 2s, [&] { return inner.firstEntered; }))
+            << "the notice must enter the slot";
+    }
+
+    std::thread t2([&] {
+        PromptOptions opts;
+        opts.purpose = LibreSCRS::PrompterWire::PromptPurpose::Use;
+        EXPECT_EQ(gated2.requestPin(opts).status, PromptStatus::Ok);
+        pinDone = true;
+    });
+
+    std::this_thread::sleep_for(200ms);
+    EXPECT_EQ(inner.totalCalls.load(), 1) << "the PIN dialog must queue behind the notice, not stack on it";
+    EXPECT_FALSE(pinDone.load());
+    EXPECT_FALSE(noticeDone.load()) << "the notice is still standing";
+
+    {
+        std::lock_guard lock(inner.holdMutex);
+        inner.releaseHold = true;
+        inner.holdCv.notify_all();
+    }
+    t1.join();
+    t2.join();
+
+    EXPECT_TRUE(noticeDone.load());
+    EXPECT_TRUE(pinDone.load());
+    EXPECT_EQ(inner.totalCalls.load(), 2);
+    EXPECT_EQ(inner.maxConcurrent.load(), 1) << "a notice and a PIN dialog never stand at once for one card";
 }

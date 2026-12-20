@@ -36,7 +36,10 @@ inline constexpr const char* kActionPkcs11Login = "org.librescrs.agent.pkcs11.lo
 // Credentials1 mutation (ManagePin / ActivateSigningKey). Default-allow,
 // PIN-as-consent (the PIN(s) collected during the operation are the
 // human-presence proof), site-restrictable. Same posture as Card1.Sign; the
-// rate-limiter caps abuse under the default-allow gate.
+// rate-limiter caps abuse under the default-allow gate. It also covers a step
+// on a PIN or a key that an operation with the key offers before its own PIN
+// (a change, an unblock, an activation): a client refused it signs, but takes
+// no such step from within the signature.
 inline constexpr const char* kActionCredentialsManage = "org.librescrs.agent.credentials.manage";
 
 // Authorization-of-the-CLIENT policy gate (distinct from authentication-TO-the-

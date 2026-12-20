@@ -5,6 +5,7 @@
 // prompter. These drive the real gate decorator, not a copy of its logic.
 
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
+#include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include <LibreSCRS/Agent/operations/PromptPolicy.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include "operations/SerializingPrompter.h"
@@ -27,6 +28,20 @@ using LibreSCRS::Agent::Operations::PromptSerializer;
 using LibreSCRS::Agent::Operations::SerializingPrompter;
 
 namespace {
+
+// Every PIN dialog names its purpose; the gate raises none that does not.
+[[nodiscard]] LibreSCRS::Agent::PromptOptions pinRequest()
+{
+    LibreSCRS::Agent::PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Use;
+    return options;
+}
+[[nodiscard]] LibreSCRS::Agent::PromptOptions changeRequest()
+{
+    LibreSCRS::Agent::PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Change;
+    return options;
+}
 
 // Records the options each prompt actually arrived with -- the only way to
 // assert what the prompter was ASKED, rather than what a flow intended.
@@ -90,10 +105,10 @@ TEST(PromptFieldWiring, EachKindCarriesItsOwnKindsDeadline)
     LibreSCRS::CancelSource src;
     SerializingPrompter gated{serializer, inner, src.token(), "card-A"};
 
-    static_cast<void>(gated.requestPin(PromptOptions{}));
+    static_cast<void>(gated.requestPin(pinRequest()));
     static_cast<void>(gated.requestCan(PromptOptions{}));
     static_cast<void>(gated.requestMrz(PromptOptions{}));
-    static_cast<void>(gated.requestPinChange(PromptOptions{}));
+    static_cast<void>(gated.requestPinChange(changeRequest()));
 
     ASSERT_EQ(inner.seen.size(), 4u);
     EXPECT_EQ(inner.seen[0].deadlineMs, static_cast<std::uint32_t>(deadlineFor(PromptKind::Pin).count()));
@@ -111,7 +126,7 @@ TEST(PromptFieldWiring, TheChangePinPromptIsStampedToo)
     LibreSCRS::CancelSource src;
     SerializingPrompter gated{serializer, inner, src.token(), "card-A"};
 
-    static_cast<void>(gated.requestPinChange(PromptOptions{}));
+    static_cast<void>(gated.requestPinChange(changeRequest()));
 
     ASSERT_EQ(inner.seen.size(), 1u);
     EXPECT_FALSE(inner.seen[0].promptId.empty());
@@ -144,7 +159,7 @@ TEST(PromptFieldWiring, TwoCardsNeverShareAPromptId)
     SerializingPrompter cardB{serializer, inner, src.token(), "card-B"};
 
     static_cast<void>(cardA.requestCan(PromptOptions{}));
-    static_cast<void>(cardB.requestPin(PromptOptions{}));
+    static_cast<void>(cardB.requestPin(pinRequest()));
 
     ASSERT_EQ(inner.seen.size(), 2u);
     EXPECT_NE(inner.seen[0].promptId, inner.seen[1].promptId);
@@ -159,7 +174,7 @@ TEST(PromptFieldWiring, StampingLeavesTheFieldsTheFlowAlreadySetAlone)
     LibreSCRS::CancelSource src;
     SerializingPrompter gated{serializer, inner, src.token(), "card-A"};
 
-    PromptOptions opts;
+    PromptOptions opts = pinRequest();
     opts.requester = "org.librescrs.LibreCelik";
     opts.artifact = "signature";
     opts.minLength = 6;
@@ -230,7 +245,7 @@ TEST(PromptFieldWiring, TwoCardsGetTheIdentitiesOfTheirOwnReaders)
     SerializingPrompter cardA{serializer, inner, src.token(), "card-A"};
     SerializingPrompter cardB{serializer, inner, src.token(), "card-B"};
 
-    static_cast<void>(cardA.requestPin(PromptOptions{}));
+    static_cast<void>(cardA.requestPin(pinRequest()));
     static_cast<void>(cardB.requestCan(PromptOptions{}));
 
     ASSERT_EQ(inner.seen.size(), 2u);
@@ -248,7 +263,7 @@ TEST(PromptFieldWiring, WithNoResolverThePromptIsUnnamedRatherThanWrong)
     LibreSCRS::CancelSource src;
     SerializingPrompter gated{serializer, inner, src.token(), "card-A"};
 
-    static_cast<void>(gated.requestPin(PromptOptions{}));
+    static_cast<void>(gated.requestPin(pinRequest()));
 
     ASSERT_EQ(inner.seen.size(), 1u);
     EXPECT_EQ(inner.seen[0].reader, ReaderIdentity{});

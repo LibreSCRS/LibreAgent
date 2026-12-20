@@ -40,17 +40,20 @@ public:
 // @p mechanism picks the flow's entry (RawCryptoFlow::run) and is the one the op runs. The credential provider
 // raised inside the flow collects the PIN via the agent prompter (PIN-as-consent,
 // uncached) — never off the wire.
-Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSessionHolder& holder,
-                                        Operations::PrompterClientBase& prompter,
-                                        Operations::PromptSerializer& serializer, CredentialCache& cache,
-                                        const std::string& cardKey, const std::string& requester,
-                                        const KeyIdentityBytes& key, std::span<const std::uint8_t> bytes,
-                                        const Pkcs11Broker::LeasePinState& pinState, LibreSCRS::CancelToken token,
-                                        PublishedRefusalGeneration refusalGenerationAtPublish)
+Pkcs11Broker::CryptoResult
+runRawCrypto(Mechanism mechanism, Operations::CardSessionHolder& holder, Operations::PrompterClientBase& prompter,
+             Operations::PromptSerializer& serializer, CredentialCache& cache, const std::string& cardKey,
+             const std::string& requester, const KeyIdentityBytes& key, std::span<const std::uint8_t> bytes,
+             const Pkcs11Broker::LeasePinState& pinState, LibreSCRS::CancelToken token,
+             PublishedRefusalGeneration refusalGenerationAtPublish, std::function<void()> cardChanged,
+             std::function<std::optional<CredentialSnapshot>()> listing)
 {
+    const LibreSCRS::CancelToken shutdown = token;
     NullPhaseSink phaseSink;
     // Stateless: the one resolution of the card, as every other flow reads it.
     Operations::LmCardViewSource cardViews;
+    // Stateless: the steps before the PIN go through the plugin that decides.
+    Operations::LmCredentialManager credentialManager;
 
     // The token is the aggregate's shutdown-cancel token: on the normal path it
     // is never cancelled, but at teardown it trips so this flow returns Cancelled
@@ -60,6 +63,7 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
     Operations::RawCryptoFlowDeps deps{
         .holder = holder,
         .cardViews = cardViews,
+        .credentialManager = credentialManager,
         .prompter = prompter,
         .serializer = serializer,
         .cache = cache,
@@ -80,6 +84,12 @@ Pkcs11Broker::CryptoResult runRawCrypto(Mechanism mechanism, Operations::CardSes
         .allowPrompt = pinState.allowPrompt,
         .promptBudgetLeft = pinState.promptBudgetLeft,
         .refusalGenerationAtPublish = refusalGenerationAtPublish,
+        // Asked on the worker, after the card was read: a teardown that began
+        // meanwhile takes no step.
+        .mayManageCredentials = [gate = pinState.mayManageCredentials,
+                                 shutdown] { return !shutdown.isCancelled() && gate && gate(); },
+        .cardChanged = std::move(cardChanged),
+        .listing = std::move(listing),
     };
     // The preflight and the three card operations, each in its own slot.
     Operations::bindLmRawCrypto(deps);
@@ -305,8 +315,14 @@ void AgentCore::runRawCryptoOnWorker(Mechanism mechanism, const std::string& rea
         rc->readerId, rc->readerName,
         [done, input, cardKey = rc->cardKey, requester, key, pinState, ctx, mechanism,
          refusalGenerationAtPublish](Operations::CardSessionHolder& holder) {
-            auto result = runRawCrypto(mechanism, holder, *ctx->prompter, *ctx->serializer, *ctx->credentials, cardKey,
-                                       requester, key, *input, pinState, ctx->shutdown, refusalGenerationAtPublish);
+            auto result = runRawCrypto(
+                mechanism, holder, *ctx->prompter, *ctx->serializer, *ctx->credentials, cardKey, requester, key, *input,
+                pinState, ctx->shutdown, refusalGenerationAtPublish,
+                [ctx, cardKey] {
+                    ctx->snapshotCache->invalidate(cardKey);
+                    ctx->readCache->invalidate(cardKey);
+                },
+                [ctx, cardKey] { return ctx->snapshotCache->get(cardKey); });
             // A plaintext or a derived secret: wiped on every way out, the
             // teardown skip included. Handed on, it is moved and leaves nothing.
             const SecureZeroOnExit wipe{result.bytes};
@@ -417,6 +433,10 @@ Pkcs11Broker::Deps AgentCore::makeBrokerDeps(Pkcs11Broker::ResolveCardKeySeam re
         // pre-completion skip and that deref at teardown.
         .shutdown = m_cryptoCtx->shutdown,
         .now = {}, // steady_clock::now
+        // The same budget every change of a credential is counted against.
+        // Asked on a worker only while the aggregate stands: the flow asks
+        // its shutdown token first.
+        .allowCredentialChange = [this](const CallerToken& caller) { return m_rateLimiter.allow(caller); },
     };
 }
 

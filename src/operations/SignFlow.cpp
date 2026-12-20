@@ -5,10 +5,13 @@
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include "operations/CardView.h"
 #include "operations/FlowPrelude.h"
+#include "operations/KeyUsePreparation.h"
+#include "operations/LmRawCrypto.h" // eraseDepositedPin
 #include <LibreSCRS/Agent/operations/OperationArtifact.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum
 #include "operations/SerializingPrompter.h"
 #include <LibreSCRS/Agent/operations/SignatureParams.h> // isQualifiedSignLevel
+#include <LibreSCRS/Agent/value/ErrorTaxonomy.h>
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Auth/CredentialResult.h>
 #include <atomic>
@@ -84,6 +87,8 @@ ErrorCode mapSignStatus(SignOutcome::Status s) noexcept
         return ErrorCode::EngineUnavailable;
     case SignOutcome::Status::InvalidDocument:
         return ErrorCode::InvalidDocument;
+    case SignOutcome::Status::KeyNotActive:
+        return ErrorCode::KeyNotActive;
     }
     return ErrorCode::SigningEngineError;
 }
@@ -142,10 +147,14 @@ SignFlow::Result SignFlow::run()
     // never reaches this: it is collected and verified by its own branch
     // below, before the CAN/MRZ branch that consults this is ever entered.
     auto attempts = std::make_shared<AttemptContext>(m_deps.refusalGenerationAtPublish);
+    // What the PIN dialog names, once the state of the PIN and of the key was
+    // judged: set before the signer is asked, read when it asks for the PIN.
+    auto usePrompt = std::make_shared<std::optional<KeyUsePrompt>>();
 
     LibreSCRS::Auth::CredentialProvider provider =
         [&cache, &prompter, &serializer, &phaseSink, cardKey, requester, description, token, attempts, prompterFailed,
-         entryExpired, helperTooOld](const LibreSCRS::Auth::AuthRequirement& req) -> LibreSCRS::Auth::CredentialResult {
+         entryExpired, helperTooOld,
+         usePrompt](const LibreSCRS::Auth::AuthRequirement& req) -> LibreSCRS::Auth::CredentialResult {
         try {
             PromptOptions opts;
             opts.requester = requester;
@@ -165,6 +174,7 @@ SignFlow::Result SignFlow::run()
             if (req.purpose() == LibreSCRS::Auth::Purpose::Signing) {
                 // PIN-as-consent: uncached, prompted every time.
                 phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
+                opts.purpose = PrompterWire::PromptPurpose::Use;
                 if (const auto fields = req.fields(); !fields.empty()) {
                     if (const auto mn = fields.front().minLength) {
                         opts.minLength = static_cast<std::uint32_t>(*mn);
@@ -172,6 +182,9 @@ SignFlow::Result SignFlow::run()
                     if (const auto mx = fields.front().maxLength) {
                         opts.maxLength = static_cast<std::uint32_t>(*mx);
                     }
+                }
+                if (*usePrompt) {
+                    (*usePrompt)->applyTo(opts);
                 }
                 const auto prompt = gated.requestPin(opts);
                 if (prompt.status == PromptStatus::Cancelled) {
@@ -253,10 +266,71 @@ SignFlow::Result SignFlow::run()
     SignOutcome outcome;
     if (m_deps.token.isCancelled()) {
         outcome.status = SignOutcome::Status::Cancelled;
-    } else if (auto key = view->resolveByCert(m_deps.params.certId)) {
-        outcome = m_deps.signer.sign(session, m_deps.params, *key, std::move(provider), m_deps.token);
     } else {
-        outcome = unresolvedKeyOutcome(key.error());
+        // The state of the key's PIN and of the key decides, before the PIN is
+        // asked for, whether a step comes first or the operation ends here.
+        KeyUsePreparation preparation{KeyUsePreparationDeps{
+            .steps = PinStepEnv{
+                .session = *session,
+                .credentials = m_deps.credentialManager,
+                .prompter = prompter,
+                .serializer = serializer,
+                .phaseSink = phaseSink,
+                .cardKey = cardKey,
+                .requester = requester,
+                .artifact = std::string{Artifact::kSignature},
+                .token = m_deps.token,
+                .underSecureMessaging = false,
+                .readAgain = [&] { return m_deps.cardViews.read(session, candidates, provider, m_deps.token); },
+                .forgetDeposit =
+                    [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(candidates, *session, pin); },
+                // The preparation names the key of the operation in each step.
+                .keyLabel = {},
+            },
+            .resolve = [&certId = m_deps.params.certId](const CardView& v) { return v.resolveByCert(certId); },
+            .mayManageCredentials = m_deps.mayManageCredentials,
+            .chargeRequest = {},
+            .operationActivatesTheKey = false,
+            .listing = m_deps.listing,
+        }};
+        auto verdict = preparation.prepare(view);
+        if (preparation.reachedCard() && m_deps.cardChanged) {
+            m_deps.cardChanged();
+        }
+        if (m_deps.token.isCancelled()) {
+            return makeCancelled();
+        }
+        switch (verdict.end) {
+        case KeyUseEnd::Ready:
+            *usePrompt = verdict.prompt;
+            outcome = m_deps.signer.sign(session, m_deps.params, *verdict.key, std::move(provider), m_deps.token);
+            break;
+        case KeyUseEnd::KeyRefused:
+            outcome = unresolvedKeyOutcome(verdict.refusal);
+            break;
+        case KeyUseEnd::Cancelled:
+            return makeCancelled();
+        case KeyUseEnd::EntryExpired:
+            return makeError(ErrorCode::EntryExpired, FlowPrelude::kEntryExpiredMsgKey,
+                             FlowPrelude::kEntryExpiredMsgFallback);
+        case KeyUseEnd::PinBlocked:
+            // Nothing was presented to the card: the channel secret stays.
+            return makeError(ErrorCode::CredentialBlocked, "op.sign_failed", "The PIN is blocked");
+        case KeyUseEnd::KeyNotActive: {
+            // One code for every state no step here mends; the message names
+            // which.
+            const KeyUseMessage message =
+                keyUseMessage(verdict.notice.value_or(LibreSCRS::PrompterWire::NoticeKind::KeyNotActive));
+            return makeError(ErrorCode::KeyNotActive, message.key, message.fallback);
+        }
+        case KeyUseEnd::RateLimited:
+            // Never reached: no charge is wired here, the host charged the
+            // request before it started.
+            return makeError(ErrorCode::RateLimited, "op.sign_failed", "Too many requests");
+        case KeyUseEnd::StepFailed:
+            return makeError(errorCodeFor(verdict.step.outcome).code, "op.sign_failed",
+                             "The card did not take the step before the signature");
+        }
     }
 
     // A cancelled token wins over the terminal status: on shutdown the token is

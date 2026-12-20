@@ -74,16 +74,22 @@ class LmCredentialManager final : public CredentialManager
 {
 public:
     CredentialListing list(const CardView& view) override;
-    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
+    LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession& session,
+                                           const LibreSCRS::Plugin::CardPlugin& plugin,
                                            const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Secure::String& oldPin,
                                            const LibreSCRS::Secure::String& newPin) override;
+    LibreSCRS::Plugin::PINResult unblockPIN(LibreSCRS::SmartCard::CardSession& session,
+                                            const LibreSCRS::Plugin::CardPlugin& plugin,
+                                            const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::PinId& puk,
+                                            const LibreSCRS::Secure::String& pukValue,
+                                            const LibreSCRS::Secure::String& newPin) override;
     LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession& session,
-                                                      const CandidateList& candidates,
+                                                      const LibreSCRS::Plugin::CardPlugin& plugin,
                                                       const LibreSCRS::Plugin::PinId& pin,
                                                       const LibreSCRS::Secure::String& transportValue,
                                                       const LibreSCRS::Secure::String& newPin) override;
     LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
-                                                    const CandidateList& candidates,
+                                                    const LibreSCRS::Plugin::CardPlugin& plugin,
                                                     const LibreSCRS::Plugin::KeyId& key,
                                                     const LibreSCRS::Secure::String& signPin) override;
 };

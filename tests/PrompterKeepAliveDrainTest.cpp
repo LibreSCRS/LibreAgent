@@ -21,6 +21,7 @@
 #include <LibreSCRS/Agent/Reply.h>
 #include <LibreSCRS/Agent/backend/Authorizer.h>
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
+#include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include <LibreSCRS/Agent/CryptoWorkerContext.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
@@ -46,6 +47,7 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 
+#include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
@@ -67,6 +69,22 @@ using namespace LibreSCRS::Agent::Operations;
 using namespace std::chrono_literals;
 
 namespace {
+
+// The steps before the PIN go through the production seam, as the agent
+// takes them; on the cards here the state calls for none.
+CredentialManager& stepSeam()
+{
+    static LmCredentialManager seam;
+    return seam;
+}
+
+// Every PIN dialog names its purpose; the gate raises none that does not.
+[[nodiscard]] LibreSCRS::Agent::PromptOptions pinRequest()
+{
+    LibreSCRS::Agent::PromptOptions options;
+    options.purpose = LibreSCRS::PrompterWire::PromptPurpose::Use;
+    return options;
+}
 
 // A latch the worker blocks on inside requestPin — the stand-in for the human
 // PIN entry / the uncancellable blocking prompt call. The test releases it only
@@ -154,7 +172,7 @@ TEST(PrompterKeepAliveDrain, AbandonedWorkerKeepsPrompterAliveThroughCapturedSha
         // The worker probe VALUE-CAPTURES the prompter share and blocks in
         // requestPin — exactly what the raw-crypto seam's worker closure does.
         mgr.enqueueHolderProbeForTest(
-            kReaderId, [prompter](CardSessionHolder&) { static_cast<void>(prompter->requestPin(PromptOptions{})); });
+            kReaderId, [prompter](CardSessionHolder&) { static_cast<void>(prompter->requestPin(pinRequest())); });
 
         // Wait until the worker is actually parked inside requestPin.
         const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -225,7 +243,7 @@ TEST(PrompterKeepAliveDrain, AbandonedWorkerKeepsSerializerAndPrompterAliveThrou
         mgr.enqueueHolderProbeForTest(kReaderId, [serializer, prompter](CardSessionHolder&) {
             LibreSCRS::CancelToken token; // no external cancel on this synchronous path
             SerializingPrompter gated{*serializer, *prompter, std::move(token), "card-drain"};
-            static_cast<void>(gated.requestPin(PromptOptions{}));
+            static_cast<void>(gated.requestPin(pinRequest()));
         });
 
         const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -409,6 +427,7 @@ void driveTerminalWedge(RawCryptoStatus wedgeStatus, Latch& latch, std::atomic<b
             RawCryptoFlow flow{RawCryptoFlowDeps{
                 .holder = *holder,
                 .cardViews = cardViews,
+                .credentialManager = stepSeam(),
                 .prompter = *prompter,
                 .serializer = *serializer,
                 .cache = *credentials,

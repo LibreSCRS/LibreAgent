@@ -1433,37 +1433,6 @@ CertReadOutcome LmCertificateReader::read(const CardView& view)
 
 // --- LmCredentialManager ---------------------------------------------------
 
-namespace {
-
-// Ask the plugin a MUTATING PIN operation is addressed to. The flow hands in
-// the one plugin its card view names for the PIN or the key, so the list holds
-// one entry and that plugin's answer is the answer. A real Unsupported (the LM
-// base default -- the plugin did not implement the flow, so no card
-// interaction happened) passes to a next entry only where a caller hands in
-// more than one; any other outcome returns at once -- a mutation is NEVER
-// retried, so a failed attempt cannot burn a second retry counter. A plugin
-// that throws reaches here as PluginError (CardPlugin contains the throw):
-// after a throw mid-mutation the card state is unknown. An empty list answers
-// Unsupported.
-template <typename Op>
-LibreSCRS::Plugin::PINResult routePinMutation(const CandidateList& candidates, Op&& op)
-{
-    for (const auto& cand : candidates) {
-        if (!cand) {
-            continue;
-        }
-        LibreSCRS::Plugin::PINResult result = op(*cand);
-        if (result.outcome != LibreSCRS::Plugin::PINResultOutcome::Unsupported) {
-            return result;
-        }
-    }
-    LibreSCRS::Plugin::PINResult unsupported;
-    unsupported.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported;
-    return unsupported;
-}
-
-} // namespace
-
 CredentialListing LmCredentialManager::list(const CardView& view)
 {
     // The PINs the view lists, each as the plugin that decides for it
@@ -1483,36 +1452,44 @@ CredentialListing LmCredentialManager::list(const CardView& view)
     return listing;
 }
 
+// Each mutation is asked of the one plugin the flow hands in: the plugin that
+// decides for the PIN or the key. Its answer is the answer -- Unsupported
+// included -- and no other plugin is asked after it, so a failed attempt can
+// never spend a second try. A plugin that throws reaches here as PluginError
+// (CardPlugin contains the throw): after a throw mid-mutation the card state
+// is unknown.
 LibreSCRS::Plugin::PINResult LmCredentialManager::changePIN(LibreSCRS::SmartCard::CardSession& session,
-                                                            const CandidateList& candidates,
+                                                            const LibreSCRS::Plugin::CardPlugin& plugin,
                                                             const LibreSCRS::Plugin::PinId& pin,
                                                             const LibreSCRS::Secure::String& oldPin,
                                                             const LibreSCRS::Secure::String& newPin)
 {
-    return routePinMutation(candidates, [&](const LibreSCRS::Plugin::CardPlugin& plugin) {
-        return plugin.changePIN(session, pin, oldPin, newPin);
-    });
+    return plugin.changePIN(session, pin, oldPin, newPin);
+}
+
+LibreSCRS::Plugin::PINResult
+LmCredentialManager::unblockPIN(LibreSCRS::SmartCard::CardSession& session, const LibreSCRS::Plugin::CardPlugin& plugin,
+                                const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::PinId& puk,
+                                const LibreSCRS::Secure::String& pukValue, const LibreSCRS::Secure::String& newPin)
+{
+    return plugin.unblockPIN(session, pin, puk, pukValue, newPin);
 }
 
 LibreSCRS::Plugin::PINResult LmCredentialManager::activateTransportPin(LibreSCRS::SmartCard::CardSession& session,
-                                                                       const CandidateList& candidates,
+                                                                       const LibreSCRS::Plugin::CardPlugin& plugin,
                                                                        const LibreSCRS::Plugin::PinId& pin,
                                                                        const LibreSCRS::Secure::String& transportValue,
                                                                        const LibreSCRS::Secure::String& newPin)
 {
-    return routePinMutation(candidates, [&](const LibreSCRS::Plugin::CardPlugin& plugin) {
-        return plugin.activateTransportPin(session, pin, transportValue, newPin);
-    });
+    return plugin.activateTransportPin(session, pin, transportValue, newPin);
 }
 
 LibreSCRS::Plugin::PINResult LmCredentialManager::activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
-                                                                     const CandidateList& candidates,
+                                                                     const LibreSCRS::Plugin::CardPlugin& plugin,
                                                                      const LibreSCRS::Plugin::KeyId& key,
                                                                      const LibreSCRS::Secure::String& signPin)
 {
-    return routePinMutation(candidates, [&](const LibreSCRS::Plugin::CardPlugin& plugin) {
-        return plugin.activateSigningKey(session, key, signPin);
-    });
+    return plugin.activateSigningKey(session, key, signPin);
 }
 
 // --- Card-independent visual-signature layout preview --------------------

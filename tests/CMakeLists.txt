@@ -187,6 +187,7 @@ agent_core_test(PromptBudgetChainTest)
 agent_core_test(PromptFieldWiringTest)
 agent_core_test(PromptIdMinterTest)
 agent_core_test(PromptPolicyTest)
+agent_core_test(PromptPurposeGateTest)
 agent_core_test(PrompterVocabularyTest)
 agent_core_test(PromptSerializerTest)
 agent_core_test(PromptStampTest)
@@ -287,6 +288,18 @@ agent_core_test(CardViewTest)
 # top-level Core source list, so the test links it from LibreAgent::Core.
 agent_core_test(PinChangeFlowTest)
 
+# The permanent PIN steps -- change, activation of a transport PIN (alone or
+# with its key), unblock, activation of a key -- over the scripted card.
+agent_core_test(PinManageFlowTest)
+
+# What comes before the PIN dialog of an operation with a key: the state of
+# the PIN and of the key, the steps it calls for and the notices that end it.
+agent_core_test(KeyUsePreparationTest)
+
+# What each flow asks of the card while its session runs under secure
+# messaging: the plugin entries it calls, compared whole with those allowed.
+agent_core_test(SecureMessagingTrafficTest)
+
 # Credential outcome -> (finish status, wire ErrorCode) mapping: the verbatim
 # contract table plus a compile-guarded exhaustive oracle over CredentialOutcome.
 agent_core_test(CredentialErrorMappingTest)
@@ -346,18 +359,22 @@ foreach(_detached IN ITEMS
         IdentityPrefetchTest
         IdentityReadFlowTest
         KeyActivationFlowTest
+        KeyUsePreparationTest
         LmRawCryptoTest
         LmSeamsRoutingTest
         OperationLauncherTest
         OperationManagerTest
         PinChangeFlowTest
+        PinManageFlowTest
         PromptBudgetChainTest
         PrompterKeepAliveDrainTest
+        PromptPurposeGateTest
         RawCryptoFlowTest
         RawSignSecondDefenceTest
         ReadCertificatesOperationTest
         ReadIdentityOperationTest
         ReadTokenInfoOperationTest
+        SecureMessagingTrafficTest
         SignBatchOperationTest
         SignFlowOrchestrationTest
         SignFlowPhaseTest
@@ -378,16 +395,20 @@ foreach(_scripted IN ITEMS
         CredentialOperationContractTest
         CredentialSeamTest
         KeyActivationFlowTest
+        KeyUsePreparationTest
         LmRawCryptoTest
         LmSeamsRoutingTest
         OperationLauncherTest
         OperationManagerTest
         PinChangeFlowTest
+        PinManageFlowTest
         PromptBudgetChainTest
         PrompterKeepAliveDrainTest
+        PromptPurposeGateTest
         RawCryptoFlowTest
         RawSignSecondDefenceTest
         ReadCertificatesOperationTest
+        SecureMessagingTrafficTest
         SignBatchOperationTest
         SignFlowOrchestrationTest
         SignFlowPhaseTest

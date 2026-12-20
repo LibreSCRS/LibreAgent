@@ -113,21 +113,29 @@ public:
         }
         return {entries, {}};
     }
-    [[nodiscard]] LibreSCRS::Plugin::PINResult changePIN(LibreSCRS::SmartCard::CardSession&, const CandidateList&,
-                                                         const LibreSCRS::Plugin::PinId&,
-                                                         const LibreSCRS::Secure::String&,
-                                                         const LibreSCRS::Secure::String&) override
+    [[nodiscard]] LibreSCRS::Plugin::PINResult
+    changePIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&, const LibreSCRS::Plugin::PinId&,
+              const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
-    [[nodiscard]] LibreSCRS::Plugin::PINResult
-    activateTransportPin(LibreSCRS::SmartCard::CardSession&, const CandidateList&, const LibreSCRS::Plugin::PinId&,
-                         const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
+    LibreSCRS::Plugin::PINResult unblockPIN(LibreSCRS::SmartCard::CardSession&, const LibreSCRS::Plugin::CardPlugin&,
+                                            const LibreSCRS::Plugin::PinId&, const LibreSCRS::Plugin::PinId&,
+                                            const LibreSCRS::Secure::String&, const LibreSCRS::Secure::String&) override
+    {
+        return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
+    }
+    [[nodiscard]] LibreSCRS::Plugin::PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession&,
+                                                                    const LibreSCRS::Plugin::CardPlugin&,
+                                                                    const LibreSCRS::Plugin::PinId&,
+                                                                    const LibreSCRS::Secure::String&,
+                                                                    const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
     }
     [[nodiscard]] LibreSCRS::Plugin::PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession&,
-                                                                  const CandidateList&, const LibreSCRS::Plugin::KeyId&,
+                                                                  const LibreSCRS::Plugin::CardPlugin&,
+                                                                  const LibreSCRS::Plugin::KeyId&,
                                                                   const LibreSCRS::Secure::String&) override
     {
         return {.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported};
