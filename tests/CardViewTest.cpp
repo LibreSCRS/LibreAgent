@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
 // The one resolution of a card: which plugin decides for a certificate, a key
-// or a PIN, when two plugins agree, what is offered, and what is sent to a
-// card that runs under secure messaging. Every case reads a card of the shared
-// table of card states and asserts on the answer and on the card's call log.
+// or a PIN, what the plugin after the card's view adds, what is offered, and
+// what is sent to a card that runs under secure messaging. Every case reads a
+// card of the shared table of card states and asserts on the answer and on the
+// card's call log.
 #include "operations/CardView.h"
 
 #include "fakes/CardScenarios.h"
@@ -55,20 +56,44 @@ std::string idOf(const std::vector<std::uint8_t>& der)
     return sha256Hex(der);
 }
 
+// The card's view with what the plugin after it adds for every step it offers
+// short: the view a listing of PINs, a change and an activation judge on.
+std::shared_ptr<const CardView> judged(const CardScenario& s, CardViewPurpose purpose = CardViewPurpose::KeyUse)
+{
+    return withSupplements(readCard(s, purpose), *s.session, LibreSCRS::CancelToken{});
+}
+
+// @p plugin offers no change of any PIN, on top of whatever else it says: a
+// step short, so the plugin after it is asked for its PINs.
+void offersTheChangeShort(ScriptedCardPlugin& plugin)
+{
+    plugin.script.pinView = [said = plugin.script.pinView](PinStatusEntry& pin) {
+        if (said && !said(pin)) {
+            return false;
+        }
+        pin.canChange = false;
+        return true;
+    };
+}
+
+// @p plugin cannot tell whether a key can be activated, on top of whatever
+// else it says.
+void offersTheActivationShort(ScriptedCardPlugin& plugin)
+{
+    plugin.script.keyView = [said = plugin.script.keyView](KeyData& key) {
+        if (said && !said(key)) {
+            return false;
+        }
+        key.activatable = false;
+        return true;
+    };
+}
+
 // The same card with its plugins in the opposite priority order.
 CardScenario reversed(CardScenario s)
 {
     std::ranges::reverse(s.plugins);
     return s;
-}
-
-std::vector<CardEntry> entriesOf(const CardScenario& s, std::string_view pluginId)
-{
-    std::vector<CardEntry> out;
-    for (const auto& call : s.card->log.calls(pluginId)) {
-        out.push_back(call.entry);
-    }
-    return out;
 }
 
 const ListedCertificate* listed(const CardView& view, const std::vector<std::uint8_t>& der)
@@ -94,98 +119,134 @@ const std::vector<CardEntry> kKeyUseUnderSecureMessaging{CardEntry::ReadCertific
 
 } // namespace
 
-// --- when two plugins agree ---------------------------------------------------
+// --- what the plugin after the card's view adds --------------------------------
+//
+// Outside secure messaging the plugin after the card's view is read only for
+// a step the view offers short. What it adds is that step alone, and only when
+// it reads the PIN or key as the view does; the record, and every step the
+// view offers, stay the view's.
+
+namespace {
+
+// The plugin a step of @p pin goes through.
+std::string stepPlugin(const ResolvedPin& pin, const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& instead)
+{
+    return (instead ? instead : pin.plugin)->pluginId();
+}
+
+} // namespace
 
 TEST(CardView, OneViewKnowsStateOtherUnknownIsNotAmbiguous)
 {
     for (const bool swapped : {false, true}) {
         SCOPED_TRACE(swapped);
-        const auto s = swapped ? reversed(Scenarios::twoPluginsOneReadsState()) : Scenarios::twoPluginsOneReadsState();
-        const auto view = readCard(s);
+        auto s = swapped ? reversed(Scenarios::twoPluginsOneReadsState()) : Scenarios::twoPluginsOneReadsState();
+        offersTheChangeShort(s.plugin(0));
+        const auto view = judged(s);
 
         const auto key = view->resolveByCert(idOf(s.certificate));
         ASSERT_TRUE(key.has_value());
         EXPECT_EQ(key->record.id, s.key);
         const auto pin = view->pin(s.pin);
         ASSERT_TRUE(pin.has_value());
-        EXPECT_EQ(pin->record.state, PinState::Operational) << "what one plugin did not read does not undo the state";
+        EXPECT_EQ(pin->plugin->pluginId(), s.plugin(0).pluginId()) << "the record is the view's";
+        EXPECT_EQ(pin->record.state, swapped ? PinState::Unknown : PinState::Operational)
+            << "the state is the view's, read or not";
+        EXPECT_TRUE(pin->record.canChange) << "what one plugin did not read is no disagreement";
+        EXPECT_EQ(stepPlugin(*pin, pin->changeBy), s.plugin(1).pluginId());
     }
 }
 
-TEST(CardView, TwoKnownPinStatesDisagreeIsKeyAmbiguous)
+TEST(CardView, TwoKnownPinStatesDisagreeAddNoStep)
 {
-    const auto s = Scenarios::twoPluginsDisagreeOnPinState();
-    const auto view = readCard(s);
+    auto s = Scenarios::twoPluginsDisagreeOnPinState();
+    offersTheChangeShort(s.plugin(0));
+    const auto view = judged(s);
 
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_FALSE(key.has_value());
-    EXPECT_EQ(key.error(), KeyRefusal::Ambiguous);
     const auto pin = view->pin(s.pin);
-    ASSERT_FALSE(pin.has_value());
-    EXPECT_EQ(pin.error(), PinRefusal::Disagreed);
+    ASSERT_TRUE(pin.has_value()) << "the view's PIN stands";
+    EXPECT_EQ(pin->record.state, PinState::Operational);
+    EXPECT_FALSE(pin->record.canChange) << "the change the other plugin offers is not added";
+    EXPECT_EQ(pin->changeBy, nullptr);
     const PinStatusEntry* entry = listed(*view, s.pin);
-    ASSERT_NE(entry, nullptr) << "the PIN is still listed";
+    ASSERT_NE(entry, nullptr);
     EXPECT_FALSE(entry->canChange);
-    EXPECT_FALSE(entry->unblockable);
-    EXPECT_FALSE(entry->unblockedBy.has_value());
-    EXPECT_FALSE(entry->activatable);
+    EXPECT_TRUE(view->resolveByCert(idOf(s.certificate)).has_value()) << "the key is the view's";
 }
 
 // A PIN that one plugin lists twice is offered for no change, unblock or
-// activation, whichever plugin's list of PINs is published: a mutation of it
-// is refused (the PIN resolves to ListedTwice), and the list says the same.
-// Here the published list is the first plugin's, which names the PIN once.
+// activation: a mutation of it is refused (the PIN resolves to ListedTwice),
+// and the list says the same. Listed twice by the plugin after the view, it
+// adds no step to the view's PIN.
 TEST(CardView, PinListedTwiceByAnotherViewIsOfferedForNoMutation)
 {
-    CardScenario s = Scenarios::Detail::twoPluginCard();
-    s.plugin(1).script.pinView = [puk = s.puk, to = s.pin](PinStatusEntry& pin) {
-        if (pin.id == puk) {
-            pin.id = to;
-        }
-        return true;
-    };
-    Scenarios::Detail::putInTransport(s, /*activatable=*/true);
-    for (const auto purpose : {CardViewPurpose::PinManagement, CardViewPurpose::KeyUse}) {
-        SCOPED_TRACE(static_cast<int>(purpose));
-        const auto view = readCard(s, purpose);
+    for (const std::size_t twice : {0U, 1U}) {
+        SCOPED_TRACE(twice);
+        CardScenario s = Scenarios::Detail::twoPluginCard();
+        s.plugin(twice).script.pinView = [puk = s.puk, to = s.pin](PinStatusEntry& pin) {
+            if (pin.id == puk) {
+                pin.id = to;
+            }
+            return true;
+        };
+        Scenarios::Detail::putInTransport(s, /*activatable=*/true);
+        offersTheChangeShort(s.plugin(0));
+        for (const auto purpose : {CardViewPurpose::PinManagement, CardViewPurpose::KeyUse}) {
+            SCOPED_TRACE(static_cast<int>(purpose));
+            const auto view = judged(s, purpose);
 
-        const auto pin = view->pin(s.pin);
-        ASSERT_FALSE(pin.has_value());
-        EXPECT_EQ(pin.error(), PinRefusal::ListedTwice);
-        const PinStatusEntry* entry = listed(*view, s.pin);
-        ASSERT_NE(entry, nullptr) << "the PIN is still listed";
-        EXPECT_FALSE(entry->canChange);
-        EXPECT_FALSE(entry->unblockable);
-        EXPECT_FALSE(entry->unblockedBy.has_value());
-        EXPECT_FALSE(entry->activatable);
+            const auto pin = view->pin(s.pin);
+            const PinStatusEntry* entry = listed(*view, s.pin);
+            ASSERT_NE(entry, nullptr) << "the PIN is still listed";
+            if (twice == 0U) {
+                ASSERT_FALSE(pin.has_value());
+                EXPECT_EQ(pin.error(), PinRefusal::ListedTwice);
+                EXPECT_FALSE(entry->activatable);
+                EXPECT_FALSE(entry->unblockable);
+                EXPECT_FALSE(entry->unblockedBy.has_value());
+            } else {
+                ASSERT_TRUE(pin.has_value());
+                EXPECT_EQ(pin->changeBy, nullptr);
+                EXPECT_TRUE(entry->activatable) << "the view's own steps stand";
+                EXPECT_TRUE(entry->unblockable);
+            }
+            EXPECT_FALSE(entry->canChange);
+        }
     }
 }
 
-TEST(CardView, SamePinAsDfAndApplicationIsKeyAmbiguous)
+// The key waits for an activation the card's view cannot tell is possible;
+// the plugin after it describes the key under another PIN, and so adds no
+// activation.
+TEST(CardView, AKeyThePluginAfterTheViewPutsUnderAnotherPinGetsNoActivation)
 {
-    const auto s = Scenarios::twoPluginsDisagreeOnPinScope();
-    const auto view = readCard(s);
+    auto s = Scenarios::twoPluginsDisagreeOnPinScope();
+    Scenarios::Detail::keyWaitsForActivation(s, true);
+    offersTheActivationShort(s.plugin(0));
+    const auto view = judged(s);
 
     const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_FALSE(key.has_value());
-    EXPECT_EQ(key.error(), KeyRefusal::Ambiguous);
-    const ListedCertificate* cert = listed(*view, s.certificate);
-    ASSERT_NE(cert, nullptr);
-    EXPECT_FALSE(cert->key.has_value());
+    ASSERT_TRUE(key.has_value()) << "the view's key stands";
+    EXPECT_EQ(key->plugin->pluginId(), kFirst);
+    EXPECT_FALSE(key->record.activatable);
+    EXPECT_EQ(key->activateBy, nullptr);
 }
 
 TEST(CardView, ViewWithoutAuthoritativeReadNeitherOffersUnblockNorIsAmbiguous)
 {
     for (const bool swapped : {false, true}) {
         SCOPED_TRACE(swapped);
+        // Swapped, the card's view has no way to recover the blocked PIN, and
+        // the plugin after it is asked for the unblock.
         const auto s = swapped ? reversed(Scenarios::twoPluginsOneWithoutRecoveryKnowledge())
                                : Scenarios::twoPluginsOneWithoutRecoveryKnowledge();
-        const auto view = readCard(s);
+        const auto view = judged(s);
 
         EXPECT_TRUE(view->resolveByCert(idOf(s.certificate)).has_value());
         const auto pin = view->pin(s.pin);
         ASSERT_TRUE(pin.has_value());
-        EXPECT_EQ(pin->plugin->pluginId(), kFirst) << "the plugin that knows how the PIN is recovered decides";
+        EXPECT_EQ(pin->plugin->pluginId(), s.plugin(0).pluginId()) << "the record is the view's";
+        EXPECT_EQ(stepPlugin(*pin, pin->unblockBy), kFirst) << "the plugin that knows how the PIN is recovered";
         EXPECT_EQ(pin->record.recovery, PinRecovery::HolderViaPuk);
         EXPECT_TRUE(pin->record.unblockable);
         EXPECT_EQ(pin->record.unblockedBy, s.puk);
@@ -265,8 +326,9 @@ std::vector<NonStateField> nonStateFields()
         key("keyActivatable", [](KeyData& k) { k.activatable = !k.activatable; }),
         key("activationGuidance",
             [](KeyData& k) { k.activationGuidance = Scenarios::Detail::guidance("other.key", "Other guidance."); }),
-        NonStateField{
-            "pairingProvenAgainstCardDeclared", {}, {}, [](CertificateData& c) { c.pairing = Pairing::CardDeclared; }},
+        // No certificate field: the plugin after the view is never asked for
+        // certificates. ProvenAndCardDeclaredForTheSameKeyAgree covers a view
+        // that declares the pairing instead of proving it.
     };
 }
 
@@ -275,10 +337,15 @@ class CardViewNonStateField : public ::testing::TestWithParam<NonStateField>
 
 } // namespace
 
+// The card's view offers the change and the key's activation short, so the
+// plugin after it is asked for both PINs and the key. A field that is no
+// state never makes the two disagree: the steps are added, and every other
+// field of the records is the view's.
 TEST_P(CardViewNonStateField, NonStateFieldsNeverCauseAmbiguity)
 {
     const NonStateField& field = GetParam();
     auto s = Scenarios::twoPluginsAgree();
+    Scenarios::Detail::keyWaitsForActivation(s, true);
     if (field.pin) {
         s.plugin(1).script.pinView = [edit = field.pin](PinStatusEntry& e) {
             edit(e);
@@ -297,18 +364,30 @@ TEST_P(CardViewNonStateField, NonStateFieldsNeverCauseAmbiguity)
             return true;
         };
     }
-    const auto view = readCard(s);
+    offersTheChangeShort(s.plugin(0));
+    offersTheActivationShort(s.plugin(0));
+    const auto view = judged(s);
 
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value()) << "a field that is no state is never a disagreement";
     EXPECT_EQ(key->plugin->pluginId(), kFirst);
-    EXPECT_EQ(key->record, s.publishedKey(s.key, 0)) << "the record is the deciding plugin's, whole";
+    const auto secondKey = s.publishedKey(s.key, 1);
+    ASSERT_TRUE(secondKey.has_value());
+    EXPECT_EQ(key->record.activatable, secondKey->activatable) << "the activation is added as the other offers it";
+    auto ownKey = s.publishedKey(s.key, 0);
+    ASSERT_TRUE(ownKey.has_value());
+    ownKey->activatable = key->record.activatable;
+    EXPECT_EQ(key->record, *ownKey) << "every other field is the view's";
     EXPECT_EQ(key->certificate.pairing, Pairing::Proven);
     for (const auto& id : {s.pin, s.puk}) {
         const auto pin = view->pin(id);
         ASSERT_TRUE(pin.has_value());
         EXPECT_EQ(pin->plugin->pluginId(), kFirst);
-        EXPECT_EQ(pin->record, s.publishedPin(id, 0)) << "the record is the deciding plugin's, whole";
+        auto own = s.publishedPin(id, 0);
+        ASSERT_TRUE(own.has_value());
+        EXPECT_EQ(pin->record.canChange, s.publishedPin(id, 1)->canChange) << "the change as the other offers it";
+        own->canChange = pin->record.canChange;
+        EXPECT_EQ(pin->record, *own) << "every other field is the view's";
     }
 }
 
@@ -348,35 +427,46 @@ const std::vector<PairingDisagreement> kPairingDisagreements{
 class CardViewPairingDisagreement : public ::testing::TestWithParam<PairingDisagreement>
 {
 protected:
-    static void expectNotOffered(const CardScenario& s)
+    // The verdict on the certificate is the card's view's alone: what a read
+    // of the card with its first plugin only gives. The second plugin's
+    // pairing is not read, so the order never lets the reading of one plugin
+    // be chosen over another's.
+    static void expectTheCardsViewAlone(const CardScenario& s)
     {
         const auto& der = s.*GetParam().certificate;
         const auto view = readCard(s);
+        CardScenario alone = s;
+        alone.plugins.resize(1);
+        const auto first = readCard(alone);
 
+        EXPECT_TRUE(s.card->log.entries(s.plugin(1).pluginId()).empty()) << describe(s.card->log.calls());
         const auto key = view->resolveByCert(idOf(der));
-        ASSERT_FALSE(key.has_value());
-        EXPECT_EQ(key.error(), KeyRefusal::Ambiguous);
+        const auto expected = first->resolveByCert(idOf(der));
+        ASSERT_EQ(key.has_value(), expected.has_value());
+        if (key) {
+            EXPECT_EQ(key->record.id, expected->record.id);
+            EXPECT_EQ(key->plugin, s.plugins.front());
+        } else {
+            EXPECT_EQ(key.error(), expected.error());
+        }
         const ListedCertificate* cert = listed(*view, der);
-        ASSERT_NE(cert, nullptr) << "the certificate is still listed";
-        EXPECT_FALSE(cert->key.has_value()) << "and carries no key";
-        const auto byKey = view->resolveByKey(s.*GetParam().keyOnlyItNames);
-        ASSERT_FALSE(byKey.has_value()) << "a key only that certificate named is not offered";
-        EXPECT_EQ(byKey.error(), KeyRefusal::NotFound);
+        ASSERT_NE(cert, nullptr) << "the certificate is listed";
+        EXPECT_EQ(cert->key.has_value(), key.has_value());
     }
 };
 
 } // namespace
 
-TEST_P(CardViewPairingDisagreement, CertificatePairedDifferentlyByTwoViewsIsNotOffered)
+TEST_P(CardViewPairingDisagreement, TheCardsViewAloneGivesTheVerdict)
 {
-    expectNotOffered(GetParam().make());
+    expectTheCardsViewAlone(GetParam().make());
 }
 
-TEST_P(CardViewPairingDisagreement, MoreFavourableVerdictIsNeverChosen)
+TEST_P(CardViewPairingDisagreement, TheCardsViewAloneGivesTheVerdictInEitherOrder)
 {
-    // Whichever plugin comes first, the answer is the same: the order never
-    // picks the verdict that offers the key.
-    expectNotOffered(reversed(GetParam().make()));
+    // Whichever plugin comes first, its verdict is the answer, favourable or
+    // not.
+    expectTheCardsViewAlone(reversed(GetParam().make()));
 }
 
 INSTANTIATE_TEST_SUITE_P(EveryDisagreement, CardViewPairingDisagreement, ::testing::ValuesIn(kPairingDisagreements),
@@ -384,16 +474,7 @@ INSTANTIATE_TEST_SUITE_P(EveryDisagreement, CardViewPairingDisagreement, ::testi
                              return std::string{info.param.name};
                          });
 
-TEST(CardView, CertificatePairedDifferentlyLeavesTheOtherCertificateOffered)
-{
-    const auto s = Scenarios::twoPluginsPairCertificateWithDifferentKeys();
-    const auto view = readCard(s);
-
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(key->record.id, s.key);
-}
-
+// Whichever of the two pairings the card's view gives, the key is offered.
 TEST(CardView, ProvenAndCardDeclaredForTheSameKeyAgree)
 {
     for (const bool swapped : {false, true}) {
@@ -405,6 +486,7 @@ TEST(CardView, ProvenAndCardDeclaredForTheSameKeyAgree)
         const auto key = view->resolveByCert(idOf(s.certificate));
         ASSERT_TRUE(key.has_value());
         EXPECT_EQ(key->record.id, s.key);
+        EXPECT_EQ(key->certificate.pairing, swapped ? Pairing::CardDeclared : Pairing::Proven);
     }
 }
 
@@ -539,110 +621,239 @@ TEST(CardView, PinWithoutANameIsNotListedAndItsKeyIsNotOffered)
 
 // --- which plugin decides -----------------------------------------------------------
 
-TEST(CardView, DecidingPluginForPinPrefersKnownStateThenKnownRecovery)
+// The record of a PIN is the card's view's; a step the view offers short is
+// carried out by the plugin after it when that plugin offers it.
+TEST(CardView, ThePinRecordIsTheViewsAndAMissingStepIsTheNextPlugins)
 {
     {
-        // The first plugin reads no state; the second does.
-        const auto s = reversed(Scenarios::twoPluginsOneReadsState());
+        // The card's view reads no state; the plugin after it does.
+        auto s = reversed(Scenarios::twoPluginsOneReadsState());
         ASSERT_EQ(s.plugin(0).pluginId(), kSecond);
-        EXPECT_EQ(readCard(s)->pin(s.pin)->plugin->pluginId(), kFirst);
-    }
-    {
-        // Both read the state; only the second knows how the PIN is recovered.
-        const auto s = reversed(Scenarios::twoPluginsOneWithoutRecoveryKnowledge());
-        EXPECT_EQ(readCard(s)->pin(s.pin)->plugin->pluginId(), kFirst);
-    }
-    {
-        // The first knows the recovery and no state; the second the state and
-        // no recovery. The state counts first.
-        const auto s = Scenarios::firstPluginReadsNoStateSecondKnowsNoRecovery();
-        const auto pin = readCard(s)->pin(s.pin);
+        offersTheChangeShort(s.plugin(0));
+        const auto pin = judged(s)->pin(s.pin);
         ASSERT_TRUE(pin.has_value());
         EXPECT_EQ(pin->plugin->pluginId(), kSecond);
-        EXPECT_EQ(pin->record.state, PinState::Blocked);
+        EXPECT_EQ(pin->record.state, PinState::Unknown);
+        EXPECT_EQ(stepPlugin(*pin, pin->changeBy), kFirst);
     }
     {
-        // Nothing to tell them apart: the first in priority order.
-        const auto s = Scenarios::twoPluginsAgree();
-        EXPECT_EQ(readCard(s)->pin(s.pin)->plugin->pluginId(), kFirst);
+        // Both read the state; only the plugin after the view knows how the
+        // blocked PIN is recovered.
+        const auto s = reversed(Scenarios::twoPluginsOneWithoutRecoveryKnowledge());
+        const auto pin = judged(s)->pin(s.pin);
+        ASSERT_TRUE(pin.has_value());
+        EXPECT_EQ(pin->plugin->pluginId(), kSecond);
+        EXPECT_EQ(stepPlugin(*pin, pin->unblockBy), kFirst);
+        EXPECT_EQ(pin->record.recovery, PinRecovery::HolderViaPuk);
+    }
+    {
+        // The view knows the recovery and no state; the plugin after it the
+        // state and no recovery. Neither contradicts the other.
+        auto s = Scenarios::firstPluginReadsNoStateSecondKnowsNoRecovery();
+        offersTheChangeShort(s.plugin(0));
+        const auto pin = judged(s)->pin(s.pin);
+        ASSERT_TRUE(pin.has_value());
+        EXPECT_EQ(pin->plugin->pluginId(), kFirst);
+        EXPECT_EQ(pin->record.state, PinState::Unknown) << "the state is the view's";
+        EXPECT_EQ(stepPlugin(*pin, pin->changeBy), kSecond);
+    }
+    {
+        // A view that offers every step is the only one there is.
+        auto s = Scenarios::twoPluginsAgree();
+        s.card->pin(s.puk).declared.canChange = true;
+        const auto pin = judged(s)->pin(s.pin);
+        ASSERT_TRUE(pin.has_value());
+        EXPECT_EQ(pin->plugin->pluginId(), kFirst);
+        EXPECT_EQ(pin->changeBy, nullptr);
+        EXPECT_EQ(pin->unblockBy, nullptr);
+        EXPECT_EQ(pin->activateBy, nullptr);
+        EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
     }
 }
 
+// The key goes through the card's view, with its PIN; an activation the view
+// cannot offer goes through the plugin after it.
 TEST(CardView, DecidingPluginForKeyFollowsItsPin)
 {
-    const auto s = reversed(Scenarios::twoPluginsOneReadsState());
-    const auto view = readCard(s);
-
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(key->plugin->pluginId(), kFirst) << "the plugin that knows the state of the key's PIN";
-    EXPECT_EQ(key->plugin, view->pin(s.pin)->plugin);
-}
-
-TEST(CardView, DecidingPluginForKeyPrefersTheViewThatReportsPendingActivation)
-{
-    const auto s = Scenarios::keyWithoutPinPendingSecondPluginReadsIt();
-    const auto view = readCard(s);
-
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(key->plugin->pluginId(), kSecond);
-    EXPECT_TRUE(key->record.activationPending);
-}
-
-TEST(CardView, PendingActivationReadByOnePluginIsKeptWhenAnotherDecides)
-{
-    // The key's PIN decides for the first plugin, which does not read that the
-    // key waits for activation; the second does.
     auto s = Scenarios::twoPluginsAgree();
     Scenarios::Detail::keyWaitsForActivation(s, true);
-    s.plugin(0).script.keyView = [](KeyData& key) {
+    offersTheActivationShort(s.plugin(0));
+    const auto view = judged(s);
+
+    const auto key = view->resolveByCert(idOf(s.certificate));
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(key->plugin->pluginId(), kFirst);
+    EXPECT_EQ(key->plugin, view->pin(s.pin)->plugin);
+    EXPECT_TRUE(key->record.activatable) << "the activation the view could not offer";
+    ASSERT_NE(key->activateBy, nullptr);
+    EXPECT_EQ(key->activateBy->pluginId(), kSecond);
+}
+
+TEST(CardView, AnActivationTheViewDoesNotOfferIsTheNextPlugins)
+{
+    {
+        // The card's view reads the key as active: no step is short, and the
+        // plugin after it is not asked about the key.
+        const auto s = Scenarios::keyWithoutPinPendingSecondPluginReadsIt();
+        const auto view = judged(s);
+
+        const auto key = view->resolveByCert(idOf(s.certificate));
+        ASSERT_TRUE(key.has_value());
+        EXPECT_EQ(key->plugin->pluginId(), kFirst);
+        EXPECT_FALSE(key->record.activationPending);
+        EXPECT_EQ(s.card->log.count(kSecond, CardEntry::ReadKeys), 0U);
+    }
+    {
+        // The view reads that the key waits and cannot tell it can be
+        // activated; the plugin after it can.
+        auto s = Scenarios::keyWithoutPinPendingSecondPluginReadsIt();
+        s.plugin(0).script.keyView = [](KeyData& record) {
+            record.activatable = false;
+            return true;
+        };
+        const auto view = judged(s);
+
+        const auto key = view->resolveByCert(idOf(s.certificate));
+        ASSERT_TRUE(key.has_value());
+        EXPECT_EQ(key->plugin->pluginId(), kFirst);
+        EXPECT_TRUE(key->record.activationPending);
+        EXPECT_TRUE(key->record.activatable);
+        ASSERT_NE(key->activateBy, nullptr);
+        EXPECT_EQ(key->activateBy->pluginId(), kSecond);
+    }
+}
+
+TEST(CardView, TheViewsPendingActivationStandsWhenTheNextPluginActivates)
+{
+    // The card's view reads that the key waits for activation and cannot tell
+    // it can be activated; the plugin after it does not read that the key
+    // waits. The view's word stands, and the activation is the other's.
+    auto s = Scenarios::twoPluginsAgree();
+    Scenarios::Detail::keyWaitsForActivation(s, true);
+    offersTheActivationShort(s.plugin(0));
+    s.plugin(1).script.keyView = [](KeyData& key) {
         key.activationPending = false;
         return true;
     };
-    const auto view = readCard(s);
+    const auto view = judged(s);
 
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value());
     EXPECT_EQ(key->plugin->pluginId(), kFirst);
     EXPECT_TRUE(key->record.activationPending) << "not read is not 'active'";
+    ASSERT_NE(key->activateBy, nullptr);
+    EXPECT_EQ(key->activateBy->pluginId(), kSecond);
 }
 
+namespace {
+
+// @p pin without the fields of the steps a supplement may add.
+PinStatusEntry withoutSteps(PinStatusEntry pin)
+{
+    pin.canChange = false;
+    pin.unblockable = false;
+    pin.unblockedBy.reset();
+    pin.unblockStyle = {};
+    pin.unblocksLeft = {};
+    pin.recovery = PinRecovery::Unknown;
+    pin.blockedGuidance.reset();
+    pin.activatable = false;
+    return pin;
+}
+
+// The record @p plugin lists under @p id; null when it lists none.
+std::optional<PinStatusEntry> listedBy(const LibreSCRS::Plugin::CardPlugin& plugin, const LibreSCRS::Plugin::PinId& id,
+                                       LibreSCRS::SmartCard::CardSession& session)
+{
+    const auto published = plugin.getPINList(session);
+    const auto same = std::ranges::find(published, id, &PinStatusEntry::id);
+    return same == published.end() ? std::nullopt : std::optional{*same};
+}
+
+} // namespace
+
+// The list carries the record of the plugin a change goes through. On a view
+// with a supplement the record is still the view's plugin's, but for the
+// steps the supplement offers, and each of those is offered by the plugin
+// it goes through.
 TEST(CardView, RecordAndActionComeFromTheSamePlugin)
 {
-    for (const auto& scenario : Scenarios::all()) {
-        SCOPED_TRACE(scenario.name);
-        const auto s = scenario.make();
-        const auto view = readCard(s);
+    std::vector<Scenarios::NamedScenario> scenarios = Scenarios::all();
+    scenarios.push_back(Scenarios::NamedScenario{"onlyTheSecondPluginOffersTheUnblock",
+                                                 &Scenarios::onlyTheSecondPluginOffersTheUnblock});
+    scenarios.push_back(Scenarios::NamedScenario{"theSecondPluginNamesThePinOtherwise",
+                                                 &Scenarios::theSecondPluginNamesThePinOtherwise});
+    scenarios.push_back(
+        Scenarios::NamedScenario{"theSecondPluginReadsAnotherState", &Scenarios::theSecondPluginReadsAnotherState});
+    scenarios.push_back(Scenarios::NamedScenario{"theSecondPluginReadsAnotherRecovery",
+                                                 &Scenarios::theSecondPluginReadsAnotherRecovery});
+    std::size_t supplementedSteps = 0;
+    for (const auto& scenario : scenarios) {
+        for (const bool supplemented : {false, true}) {
+            SCOPED_TRACE(std::string{scenario.name} + (supplemented ? " supplemented" : ""));
+            const auto s = scenario.make();
+            const auto view = supplemented ? judged(s, CardViewPurpose::PinManagement) : readCard(s);
 
-        for (const auto& listedPin : view->pins()) {
-            const auto pin = view->pin(listedPin.id);
-            if (!pin) {
-                continue;
+            for (const auto& listedPin : view->pins()) {
+                const auto pin = view->pin(listedPin.id);
+                if (!pin) {
+                    continue;
+                }
+                const auto own = listedBy(*pin->plugin, pin->record.id, *s.session);
+                ASSERT_TRUE(own.has_value()) << "the plugin that decides lists the PIN";
+                EXPECT_EQ(listedPin, pin->record) << "the list carries the record of the plugin a change goes through";
+                if (view->underSecureMessagingRules()) {
+                    continue;
+                }
+                if (!pin->changeBy && !pin->unblockBy && !pin->activateBy) {
+                    EXPECT_EQ(pin->record, *own) << "and the record is its own";
+                    continue;
+                }
+                EXPECT_EQ(withoutSteps(pin->record), withoutSteps(*own)) << "the record is the view's but for steps";
+                const auto offeredBy = [&](const auto& plugin, auto offers) {
+                    ++supplementedSteps;
+                    const auto theirs = listedBy(*plugin, pin->record.id, *s.session);
+                    ASSERT_TRUE(theirs.has_value()) << "the plugin of a step lists the PIN";
+                    EXPECT_TRUE(offers(*theirs)) << "and offers the step";
+                };
+                if (pin->changeBy) {
+                    offeredBy(pin->changeBy, [](const PinStatusEntry& p) { return p.canChange; });
+                }
+                if (pin->unblockBy) {
+                    offeredBy(pin->unblockBy, [&](const PinStatusEntry& p) {
+                        return p.unblockable && p.unblockedBy == pin->record.unblockedBy &&
+                               p.recovery == pin->record.recovery;
+                    });
+                }
+                if (pin->activateBy) {
+                    offeredBy(pin->activateBy, [](const PinStatusEntry& p) { return p.activatable; });
+                }
             }
-            const auto published = pin->plugin->getPINList(*s.session);
-            const auto same = std::ranges::find(published, pin->record.id, &PinStatusEntry::id);
-            ASSERT_NE(same, published.end()) << "the plugin that decides lists the PIN";
-            if (!view->underSecureMessagingRules()) {
-                EXPECT_EQ(pin->record, *same) << "and the record is its own";
+            for (const auto& cert : view->certificates()) {
+                const auto key = view->resolveByCert(idOf(cert.certificate.derBytes));
+                if (!key) {
+                    continue;
+                }
+                const auto described = key->plugin->readKeys(*s.session);
+                const auto same = std::ranges::find(described, key->record.id, &KeyData::id);
+                ASSERT_NE(same, described.end()) << "the plugin that decides describes the key";
+                KeyData own = *same;
+                if (key->activateBy) {
+                    ++supplementedSteps;
+                    const auto theirs = key->activateBy->readKeys(*s.session);
+                    const auto other = std::ranges::find(theirs, key->record.id, &KeyData::id);
+                    ASSERT_NE(other, theirs.end());
+                    EXPECT_TRUE(other->activatable) << "the plugin of the activation offers it";
+                    own.activatable = key->record.activatable;
+                }
+                EXPECT_EQ(key->record, own) << "and the record is its own";
+                ASSERT_TRUE(cert.key.has_value());
+                EXPECT_EQ(*cert.key, key->record)
+                    << "the list carries the record of the plugin the operation goes through";
             }
-            EXPECT_EQ(listedPin, pin->record) << "the list carries the record of the plugin a change goes through";
-        }
-        for (const auto& cert : view->certificates()) {
-            const auto key = view->resolveByCert(idOf(cert.certificate.derBytes));
-            if (!key) {
-                continue;
-            }
-            const auto described = key->plugin->readKeys(*s.session);
-            const auto same = std::ranges::find(described, key->record.id, &KeyData::id);
-            ASSERT_NE(same, described.end()) << "the plugin that decides describes the key";
-            KeyData own = *same;
-            own.activationPending = key->record.activationPending; // true when any plugin read it so
-            EXPECT_EQ(key->record, own) << "and the record is its own";
-            ASSERT_TRUE(cert.key.has_value());
-            EXPECT_EQ(*cert.key, key->record) << "the list carries the record of the plugin the operation goes through";
         }
     }
+    EXPECT_GT(supplementedSteps, 0U) << "a supplemented view adds a step for some card";
 }
 
 TEST(CardView, ListSetComesFromFirstNonEmptyCandidate)
@@ -694,20 +905,24 @@ TEST(CardView, OneCandidateSetServesListAndOperation)
     }
 }
 
+// The card's view cannot present the PIN of its key: the key is offered by
+// no plugin. The plugin after the view is read only for a step, never to run
+// a key the view lists.
 TEST(CardView, PkiOnlyPluginNeverDecidesAPinProtectedKey)
 {
     const auto s = Scenarios::firstPluginWithoutPinManagement();
-    const auto view = readCard(s);
+    const auto view = judged(s);
 
     const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(key->plugin->pluginId(), kSecond) << "the plugin that can also present the PIN";
+    ASSERT_FALSE(key.has_value());
+    EXPECT_EQ(key.error(), KeyRefusal::NotFound);
+    EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
 }
 
 TEST(CardView, PinListIsReadOnlyFromPinManagementPlugins)
 {
     const auto s = Scenarios::firstPluginWithoutPinManagement();
-    const auto view = readCard(s);
+    const auto view = readCard(s, CardViewPurpose::PinManagement);
 
     EXPECT_EQ(s.card->log.count(kFirst, CardEntry::GetPinList), 0U);
     EXPECT_EQ(s.card->log.count(kSecond, CardEntry::GetPinList), 1U);
@@ -721,7 +936,7 @@ TEST(CardView, CertificatesAndKeysAreReadOnlyFromPluginsThatReadKeys)
     s.plugin(0).script.capabilities = LibreSCRS::Plugin::CardCapabilities::PinManagement;
     const auto view = readCard(s);
 
-    EXPECT_EQ(entriesOf(s, kFirst), std::vector{CardEntry::GetPinList});
+    EXPECT_TRUE(s.card->log.entries(kFirst).empty()) << "a plugin that reads no keys is never the view of a key";
     EXPECT_EQ(view->resolveByCert(idOf(s.certificate))->plugin->pluginId(), kSecond);
 }
 
@@ -766,7 +981,7 @@ TEST_P(CardViewUnderSecureMessaging, UnderSecureMessagingOnlyTheFirstViewWithDat
         const auto view = readCard(s, purpose);
 
         EXPECT_TRUE(view->underSecureMessagingRules());
-        EXPECT_EQ(entriesOf(s, kFirst), kKeyUseUnderSecureMessaging);
+        EXPECT_EQ(s.card->log.entries(kFirst), kKeyUseUnderSecureMessaging);
         EXPECT_TRUE(s.card->log.calls(kSecond).empty()) << describe(s.card->log.calls(kSecond));
         EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, 0}}));
         const auto key = view->resolveByCert(idOf(s.certificate));
@@ -783,7 +998,7 @@ TEST_P(CardViewUnderSecureMessaging, ListingPinsUnderSecureMessagingReadsOnlyThe
 
     EXPECT_TRUE(view->underSecureMessagingRules());
     EXPECT_TRUE(s.card->log.calls(kSecond).empty()) << describe(s.card->log.calls(kSecond));
-    const auto first = entriesOf(s, kFirst);
+    const auto first = s.card->log.entries(kFirst);
     ASSERT_FALSE(first.empty());
     EXPECT_EQ(first.front(), CardEntry::GetPinList) << "a listing of PINs starts where it started before";
     EXPECT_EQ(first.back(), CardEntry::ReadKeys);
@@ -841,7 +1056,7 @@ TEST(CardView, PreReadAuthRequirementMeansSecureMessagingFromTheStart)
         const auto view = readCard(s);
 
         EXPECT_TRUE(s.card->log.calls(kFirst).empty()) << describe(s.card->log.calls(kFirst));
-        EXPECT_EQ(entriesOf(s, kSecond), kKeyUseUnderSecureMessaging);
+        EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
         EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
         EXPECT_FALSE(s.session->carriesSecureMessaging()) << "no channel was ever raised";
         EXPECT_TRUE(view->underSecureMessagingRules());
@@ -851,8 +1066,8 @@ TEST(CardView, PreReadAuthRequirementMeansSecureMessagingFromTheStart)
         const auto s = Scenarios::channelRequiredFirstReadFailsBeforeChannel();
         const auto view = readCard(s);
 
-        EXPECT_EQ(entriesOf(s, kFirst), std::vector{CardEntry::ReadCertificates});
-        EXPECT_EQ(entriesOf(s, kSecond), kKeyUseUnderSecureMessaging);
+        EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
+        EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
         EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
         EXPECT_FALSE(s.session->carriesSecureMessaging()) << "no channel was ever raised";
         EXPECT_TRUE(view->underSecureMessagingRules());
@@ -864,8 +1079,8 @@ TEST(CardView, EmptyFirstViewUnderSecureMessagingIsPassedOverAsToday)
     const auto s = Scenarios::emptyFirstViewUnderSecureMessaging();
     const auto view = readCard(s);
 
-    EXPECT_EQ(entriesOf(s, kFirst), std::vector{CardEntry::ReadCertificates});
-    EXPECT_EQ(entriesOf(s, kSecond), kKeyUseUnderSecureMessaging);
+    EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
+    EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
     EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
     EXPECT_TRUE(view->underSecureMessagingRules());
     const auto key = view->resolveByCert(idOf(s.certificate));
@@ -883,7 +1098,7 @@ TEST(CardView, CandidateOutsideTheSetRequiringPaceDoesNotSwitchToSecureMessaging
     EXPECT_EQ(s.plugin(0).preReadAuthQueries(), 0U) << "a plugin that handles no key and no PIN is not asked";
     EXPECT_TRUE(s.card->log.calls("scripted-document").empty());
     EXPECT_EQ(s.card->log.count(kFirst, CardEntry::GetPinList), 1U);
-    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::GetPinList), 1U);
+    EXPECT_TRUE(s.card->log.calls(kSecond).empty()) << "the plugin after the card's view is not read";
     const auto pin = view->pin(s.pin);
     ASSERT_TRUE(pin.has_value());
     EXPECT_EQ(pin->record.state, PinState::Operational) << "the state is read, so a step can be offered";
@@ -913,15 +1128,15 @@ TEST(CardView, CertificatesWithoutABodyArePassedOverUnderSecureMessaging)
     };
     const auto view = readCard(s);
 
-    EXPECT_EQ(entriesOf(s, kFirst), std::vector{CardEntry::ReadCertificates});
-    EXPECT_EQ(entriesOf(s, kSecond), kKeyUseUnderSecureMessaging);
+    EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
+    EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
     EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value());
     EXPECT_EQ(key->plugin->pluginId(), kSecond);
 }
 
-TEST(CardView, WithoutSecureMessagingEachListIsReadExactlyOncePerCandidate)
+TEST(CardView, WithoutSecureMessagingEachListOfTheCardsViewIsReadExactlyOnce)
 {
     for (const auto purpose :
          {CardViewPurpose::KeyUse, CardViewPurpose::CertificateListing, CardViewPurpose::PinManagement}) {
@@ -929,22 +1144,79 @@ TEST(CardView, WithoutSecureMessagingEachListIsReadExactlyOncePerCandidate)
         const auto s = Scenarios::twoPluginsAgree();
         const auto view = readCard(s, purpose);
 
+        const bool pins = purpose != CardViewPurpose::CertificateListing;
         EXPECT_FALSE(view->underSecureMessagingRules());
-        for (const char* plugin : {kFirst, kSecond}) {
-            SCOPED_TRACE(plugin);
-            EXPECT_EQ(s.card->log.count(plugin, CardEntry::ReadCertificates), 1U);
-            EXPECT_EQ(s.card->log.count(plugin, CardEntry::ReadKeys), 1U);
-            EXPECT_EQ(s.card->log.count(plugin, CardEntry::GetPinList), 1U);
-        }
-        EXPECT_EQ(s.card->log.calls().size(), 6U) << describe(s.card->log.calls());
-        EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, 2}, {kSecond, 1, 1, 2}}));
+        EXPECT_EQ(s.card->log.count(kFirst, CardEntry::ReadCertificates), 1U);
+        EXPECT_EQ(s.card->log.count(kFirst, CardEntry::ReadKeys), 1U);
+        EXPECT_EQ(s.card->log.count(kFirst, CardEntry::GetPinList), pins ? 1U : 0U);
+        EXPECT_TRUE(s.card->log.calls(kSecond).empty()) << describe(s.card->log.calls());
+        EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, pins ? 2U : 0U}}));
     }
+}
+
+// --- the card's view: its first plugin with data ------------------------------------
+
+// Outside secure messaging, as under it, the card's view is the first plugin
+// whose list the read is for has data: a listing of certificates and an
+// operation with a key read that plugin and leave the second untouched.
+TEST(CardView, AListingOfCertificatesReadsOnlyTheFirstPluginWithCertificates)
+{
+    const auto s = Scenarios::twoPluginsAgree();
+    const auto view = readCard(s, CardViewPurpose::CertificateListing);
+
+    EXPECT_FALSE(view->underSecureMessagingRules());
+    EXPECT_EQ(s.card->log.entries(kFirst), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
+        << describe(s.card->log.calls());
+    EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
+    EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, 0}}));
+}
+
+TEST(CardView, AnOperationWithAKeyReadsOnlyTheFirstPluginWithCertificates)
+{
+    const auto s = Scenarios::twoPluginsAgree();
+    const auto view = readCard(s, CardViewPurpose::KeyUse);
+
+    EXPECT_EQ(s.card->log.entries(kFirst),
+              (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList}))
+        << describe(s.card->log.calls());
+    EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
+    const auto key = view->resolveByCert(idOf(s.certificate));
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(key->plugin->pluginId(), kFirst);
+}
+
+TEST(CardView, AListingOfPinsReadsOnlyTheFirstPluginWithPins)
+{
+    const auto s = Scenarios::twoPluginsAgree();
+    const auto view = readCard(s, CardViewPurpose::PinManagement);
+
+    EXPECT_EQ(s.card->log.entries(kFirst),
+              (std::vector{CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}))
+        << describe(s.card->log.calls());
+    EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
+    const auto pin = view->pin(s.pin);
+    ASSERT_TRUE(pin.has_value());
+    EXPECT_EQ(pin->plugin->pluginId(), kFirst);
+}
+
+// A plugin that makes nothing of the card is passed over with the one call
+// that says so, and the next one is the card's view.
+TEST(CardView, AFirstPluginWithNothingIsPassedOverWithOneCall)
+{
+    const auto s = Scenarios::firstPluginListsNothing();
+    const auto view = readCard(s, CardViewPurpose::KeyUse);
+
+    EXPECT_EQ(s.card->log.entries(kFirst), (std::vector{CardEntry::ReadCertificates})) << describe(s.card->log.calls());
+    EXPECT_EQ(s.card->log.entries(kSecond),
+              (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList}));
+    const auto key = view->resolveByCert(idOf(s.certificate));
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(key->plugin->pluginId(), kSecond);
 }
 
 // --- a listing of certificates from one plugin --------------------------------------
 
-// The listing takes nothing from the PINs, and one plugin has no second
-// reading to agree with or rank against: its PINs are not read.
+// The listing takes nothing from the PINs: they are not read.
 TEST(CardView, ListingCertificatesOfOneCandidateReadsCertificatesAndKeysOnly)
 {
     const auto s = Scenarios::operationalPinActiveKey();
@@ -1035,24 +1307,20 @@ TEST(CardView, ListingCertificatesOfOneCandidateGivesWhatTheFullReadGives)
     EXPECT_GE(compared, 20U) << "most of them without secure messaging";
 }
 
-// Two plugins can read the PIN of a key differently, and the PINs decide
-// whether the key is offered: they are read.
-TEST(CardView, ListingCertificatesOfTwoCandidatesReadsTheirPins)
+// Two plugins can read the PIN of a key differently; a listing of
+// certificates reads neither, and offers the key as the card's view pairs it.
+TEST(CardView, ListingCertificatesOfTwoCandidatesReadsNoPin)
 {
     const auto s = Scenarios::twoPluginsDisagreeOnPinState();
     ASSERT_EQ(s.candidates().size(), 2U);
     const auto view = readCard(s, CardViewPurpose::CertificateListing);
 
-    const std::vector everyList{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList};
-    EXPECT_EQ(entriesOf(s, kFirst), everyList);
-    EXPECT_EQ(entriesOf(s, kSecond), everyList);
-    EXPECT_EQ(s.card->log.calls().size(), 6U) << describe(s.card->log.calls());
+    EXPECT_EQ(s.card->log.entries(kFirst), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}));
+    EXPECT_TRUE(s.card->log.entries(kSecond).empty());
+    EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
     const ListedCertificate* cert = listed(*view, s.certificate);
     ASSERT_NE(cert, nullptr);
-    EXPECT_FALSE(cert->key.has_value()) << "two readings of its PIN: the key is not offered";
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_FALSE(key.has_value());
-    EXPECT_EQ(key.error(), KeyRefusal::Ambiguous);
+    EXPECT_TRUE(cert->key.has_value()) << "the card's view offers it with its key";
 }
 
 // Only the listing of certificates leaves the PINs out: an operation with a

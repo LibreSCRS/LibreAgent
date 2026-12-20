@@ -515,6 +515,26 @@ Three targets ship, each independently usable:
 
 ### Changed
 
+- **A card served by several plugins is read through the first one that has
+  data.** Outside secure messaging, a listing of certificates, an operation
+  with a key and a listing of PINs read the first plugin, in priority order,
+  whose certificates (or, for PINs, whose PINs) are not empty, and no other.
+  A listing of certificates reads no PIN at all. A card with one plugin is
+  read as before.
+  - A plugin after it is read only for a step the first one does not offer:
+    a change of a PIN or an unblocking code, the unblock of a blocked PIN (or
+    a way to recover it), the activation of a transport PIN or of a key that
+    waits for it. Only that step is taken from it, and that step alone is
+    carried out through it; the PIN or key record, and every step the first
+    plugin offers, stay the first plugin's. The step is taken only when the
+    second plugin reads the PIN or key as the first does; when it does not,
+    the step is not offered. `ListCredentials`, `ManagePin`,
+    `ActivateSigningKey` and the steps before a signature ask by one rule, so
+    a step a listing offers is the step these carry out, through the same
+    plugin.
+  - The key a certificate is offered with is the first plugin's verdict
+    alone.
+
 - **A certificate whose key on the card does not match it is no longer
   offered for signing.** It is still listed, with `pairing` `keyMismatch` as
   the reason, and it is not `signingCapable`: a signature made with the card's

@@ -137,7 +137,11 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         // puts the step under its rules all the same.
         std::shared_ptr<const CardView> view;
         if (!underSecureMessaging) {
-            view = deps.cardViews.read(session, opened.candidates, provider, deps.token);
+            // What the listing added to that plugin's view for this key and its
+            // PIN is added here the same way, so the activation is judged as
+            // the listing offered it.
+            view = withSupplements(deps.cardViews.read(session, opened.candidates, provider, deps.token), *session,
+                                   deps.token, listed.key->id);
             if (deps.token.isCancelled()) {
                 return nonSeamResult(CredentialOutcome::UserCancelled);
             }

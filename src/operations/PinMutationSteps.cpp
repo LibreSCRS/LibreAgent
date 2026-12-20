@@ -167,6 +167,19 @@ std::uint32_t promptBound(const std::optional<std::size_t>& value)
     return static_cast<std::uint32_t>(*value);
 }
 
+namespace {
+
+// The plugin a step goes through: the one that offers it in place of the
+// deciding plugin, else the deciding plugin.
+const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>&
+through(const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& instead,
+        const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& deciding)
+{
+    return instead ? instead : deciding;
+}
+
+} // namespace
+
 std::optional<StepPin> stepPinFrom(const CardView& view, const LibreSCRS::Plugin::PinId& pin)
 {
     auto resolved = view.pin(pin);
@@ -176,6 +189,9 @@ std::optional<StepPin> stepPinFrom(const CardView& view, const LibreSCRS::Plugin
     StepPin out;
     out.record = std::move(resolved->record);
     out.plugin = std::move(resolved->plugin);
+    out.changeBy = std::move(resolved->changeBy);
+    out.unblockBy = std::move(resolved->unblockBy);
+    out.activateBy = std::move(resolved->activateBy);
     const auto keys = listingKeysOf(view);
     out.activatable = activatableOnListing(out.record.activatable, out.record.protects, keys);
     for (const auto& keyId : out.record.protects) {
@@ -225,6 +241,7 @@ std::optional<StepKey> stepKeyFrom(const CardView& view, const LibreSCRS::Plugin
         out.record = std::move(resolved->record);
         out.offered = true;
         out.plugin = std::move(resolved->plugin);
+        out.activateBy = std::move(resolved->activateBy);
         out.holderName = holderNameOf(resolved->certificate);
         out.label = labelOf(out.record, &resolved->certificate);
         return out;
@@ -234,6 +251,7 @@ std::optional<StepKey> stepKeyFrom(const CardView& view, const LibreSCRS::Plugin
         out.record = listed->record;
         out.offered = listed->offered;
         out.plugin = listed->plugin;
+        out.activateBy = listed->activateBy;
     } else if (auto described = view.describedKey(key)) {
         out.record = std::move(*described);
     } else {
@@ -268,7 +286,8 @@ PinStepOutcome changePin(PinStepEnv& env, const StepPin& pin)
     env.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
     PinStepOutcome out;
     out.reachedCard = true;
-    const auto lm = env.credentials.changePIN(env.session, *pin.plugin, pin.record.id, *prompt.current, *prompt.newPin);
+    const auto lm = env.credentials.changePIN(env.session, *through(pin.changeBy, pin.plugin), pin.record.id,
+                                              *prompt.current, *prompt.newPin);
     if (lm.ok()) {
         out.pinSet = true;
         forget(env, pin.record.id);
@@ -326,8 +345,8 @@ PinStepOutcome activatePin(PinStepEnv& env, const StepPin& pin, const std::optio
     env.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
     PinStepOutcome out;
     out.reachedCard = true;
-    const auto first =
-        env.credentials.activateTransportPin(env.session, *pin.plugin, pin.record.id, *prompt.current, *prompt.newPin);
+    const auto first = env.credentials.activateTransportPin(env.session, *through(pin.activateBy, pin.plugin),
+                                                            pin.record.id, *prompt.current, *prompt.newPin);
     if (!first.ok()) {
         // The second call is not made: the key is not activated with a PIN
         // the card did not set.
@@ -342,8 +361,8 @@ PinStepOutcome activatePin(PinStepEnv& env, const StepPin& pin, const std::optio
     if (activate) {
         // The key, with the PIN the card has just taken. A failure here is the
         // outcome; that the PIN was set is said by the state after.
-        const auto second =
-            env.credentials.activateSigningKey(env.session, *key->plugin, key->record.id, *prompt.newPin);
+        const auto second = env.credentials.activateSigningKey(env.session, *through(key->activateBy, key->plugin),
+                                                               key->record.id, *prompt.newPin);
         out.result = resultOf(second);
         if (second.ok()) {
             out.result.retriesLeft.reset();
@@ -410,7 +429,8 @@ PinStepOutcome unblockPin(PinStepEnv& env, const StepPin& pin, const std::option
     env.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
     PinStepOutcome out;
     out.reachedCard = true;
-    const auto lm = env.credentials.unblockPIN(env.session, *pin.plugin, target.id, puk->record.id, code, newPin);
+    const auto lm = env.credentials.unblockPIN(env.session, *through(pin.unblockBy, pin.plugin), target.id,
+                                               puk->record.id, code, newPin);
     if (lm.ok()) {
         out.pinSet = true;
         forget(env, target.id);
@@ -446,7 +466,8 @@ PinStepOutcome activateKey(PinStepEnv& env, const StepKey& key, const StepPin& p
     env.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
     PinStepOutcome out;
     out.reachedCard = true;
-    const auto lm = env.credentials.activateSigningKey(env.session, *key.plugin, key.record.id, *prompt.secret);
+    const auto lm = env.credentials.activateSigningKey(env.session, *through(key.activateBy, key.plugin), key.record.id,
+                                                       *prompt.secret);
     out.result = resultOf(lm);
     if (lm.outcome != PINResultOutcome::Unsupported) {
         out.result.pinStateAfter = stateAfter(env, pin.record.id);

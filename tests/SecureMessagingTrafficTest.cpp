@@ -506,15 +506,6 @@ std::string testNameOf(const ::testing::TestParamInfo<SecureMessagingCard>& info
     return std::string{info.param.name};
 }
 
-[[nodiscard]] std::vector<CardEntry> entriesOf(const CardScenario& card, std::string_view pluginId)
-{
-    std::vector<CardEntry> out;
-    for (const auto& call : card.card->log.calls(pluginId)) {
-        out.push_back(call.entry);
-    }
-    return out;
-}
-
 // The whole log of one request of @p flow against what the rules allow: every
 // call is one of the calls listed for its candidate, a candidate passed over
 // had its certificates read once and nothing else, the deciding one exactly
@@ -537,11 +528,11 @@ void expectOnlyTheAllowedCalls(const CardScenario& card, const SecureMessagingCa
         }
     }
     for (const auto passed : sm.passedOver) {
-        EXPECT_EQ(entriesOf(card, passed), std::vector<CardEntry>(times, CardEntry::ReadCertificates))
+        EXPECT_EQ(card.card->log.entries(passed), std::vector<CardEntry>(times, CardEntry::ReadCertificates))
             << passed << ": one certificate read for each read of the card";
     }
     const auto deciding = card.card->log.calls(sm.deciding);
-    EXPECT_EQ(entriesOf(card, sm.deciding), decidingCalls(flow, times, refused)) << describe(deciding);
+    EXPECT_EQ(card.card->log.entries(sm.deciding), decidingCalls(flow, times, refused)) << describe(deciding);
     // An erase of a deposit follows an operation, and carries no value.
     for (std::size_t i = 1; i < deciding.size(); ++i) {
         if (deciding[i].entry == CardEntry::DepositPin &&
@@ -766,11 +757,11 @@ TEST(SecureMessagingTraffic, NoticeUnderSecureMessagingCallsNothingOnTheCard)
                     const bool passedOver = std::ranges::find(sm.passedOver, call.pluginId) != sm.passedOver.end();
                     EXPECT_TRUE(passedOver || call.pluginId == sm.deciding) << describe(call);
                 }
-                EXPECT_EQ(entriesOf(rig.card, sm.deciding),
+                EXPECT_EQ(rig.card.card->log.entries(sm.deciding),
                           (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
                     << describe(rig.card.card->log.calls(sm.deciding));
                 for (const auto passed : sm.passedOver) {
-                    EXPECT_EQ(entriesOf(rig.card, passed), std::vector{CardEntry::ReadCertificates});
+                    EXPECT_EQ(rig.card.card->log.entries(passed), std::vector{CardEntry::ReadCertificates});
                 }
             }
         }
@@ -1002,20 +993,17 @@ TEST(SecureMessagingTraffic, WithoutSecureMessagingOnlyTheCertificateListOfOnePl
     }
 }
 
-// Two plugins can read a key's PIN differently, and that decides whether the
-// key is offered: the listing of certificates reads the PINs of both.
-TEST(SecureMessagingTraffic, WithoutSecureMessagingTheCertificateListOfTwoPluginsReadsTheirPins)
+// Two plugins serve the card: the listing of certificates reads the card's
+// view alone, its certificates and keys, and no PIN of either.
+TEST(SecureMessagingTraffic, WithoutSecureMessagingTheCertificateListOfTwoPluginsReadsTheCardsViewOnly)
 {
     Rig rig{Scenarios::twoPluginsAgree()};
     ASSERT_EQ(rig.card.candidates().size(), 2U);
 
     EXPECT_TRUE(rig.run(Flow::CertificateList));
 
-    const std::vector everyList{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList};
-    std::vector<CardEntry> expected = everyList;
-    expected.insert(expected.end(), everyList.begin(), everyList.end());
-    EXPECT_EQ(rig.card.card->log.entries(), expected) << describe(rig.card.card->log.calls());
-    EXPECT_EQ(entriesOf(rig.card, kFirst), everyList);
-    EXPECT_EQ(entriesOf(rig.card, kSecond), everyList);
+    EXPECT_EQ(rig.card.card->log.entries(), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
+        << describe(rig.card.card->log.calls());
+    EXPECT_TRUE(rig.card.card->log.entries(kSecond).empty());
     EXPECT_EQ(rig.cardViews.reads, readsFor(Flow::CertificateList));
 }

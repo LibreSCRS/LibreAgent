@@ -282,8 +282,18 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
             verdict.refusal = key.error();
             return ended(KeyUseEnd::KeyRefused);
         }
-        Facts f = factsOf(*view, std::move(*key));
         const bool underSecureMessaging = view->underSecureMessagingRules();
+        // A step the view offers short for the key or its PIN is asked of the
+        // plugin after it, by the rule the listing and every step the client
+        // asks for go by; the request is then judged on what that adds.
+        if (!underSecureMessaging) {
+            auto supplemented = withSupplements(view, m_deps.steps.session, m_deps.steps.token, key->record.id);
+            if (supplemented != view) {
+                view = std::move(supplemented);
+                continue;
+            }
+        }
+        Facts f = factsOf(*view, std::move(*key));
 
         // The first row that holds.
         Row row = Row::Use;

@@ -66,6 +66,11 @@ struct StepPin
     LibreSCRS::Plugin::PinStatusEntry record;
     // The plugin every change of the PIN goes through; null: none.
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin;
+    // The plugin that carries out a step `plugin` does not offer; null:
+    // `plugin` does.
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> changeBy;
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> unblockBy;
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> activateBy;
     // The PIN can be activated and a key it protects is on offer.
     bool activatable = false;
     // The holder's name from the certificate of a key the PIN protects;
@@ -81,6 +86,8 @@ struct StepKey
     bool offered = false;
     // The plugin every operation with the key goes through; null: none.
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin;
+    // The plugin that activates the key when `plugin` cannot; null: `plugin`.
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> activateBy;
     // What the dialog calls the key: its label on the card, else the label of
     // its certificate, else the start of its identity in hex.
     std::string label;

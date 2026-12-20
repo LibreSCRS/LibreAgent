@@ -98,16 +98,15 @@ public:
     [[nodiscard]] virtual std::shared_ptr<const CardView>
     read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
          LibreSCRS::Auth::CredentialProvider credentials, LibreSCRS::CancelToken token) = 0;
-    // For a listing of certificates. The same read, but that a card served by
-    // one plugin is not asked for its PINs: nothing of the listing comes from
-    // them.
+    // For a listing of certificates. The same read, but that no PIN is read:
+    // nothing of the listing comes from them.
     [[nodiscard]] virtual std::shared_ptr<const CardView>
     readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                               const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
                               LibreSCRS::CancelToken token) = 0;
-    // For a listing of PINs or a change of a PIN the holder named. The same
-    // read while the card runs without secure messaging; under it, the PINs
-    // are listed and no certificate is read, as such a listing always did.
+    // For a listing of PINs or a change of a PIN the holder named. The card's
+    // view is the first plugin with PINs; without secure messaging its
+    // certificates and keys are read too, under it no certificate is.
     [[nodiscard]] virtual std::shared_ptr<const CardView>
     readForPinManagement(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                          const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,

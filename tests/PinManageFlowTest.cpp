@@ -22,6 +22,7 @@
 #include "operations/CardView.h"
 #include "operations/CredentialListFlow.h" // recordDecisions
 #include "operations/KeyActivationFlow.h"
+#include "operations/KeyUsePreparation.h"
 
 #include "fakes/CardScenarios.h"
 #include "fakes/FakeCardViewSource.h"
@@ -85,18 +86,37 @@ std::unique_ptr<CardSessionHolder> holderOver(const Scenarios::CardScenario& car
     return std::make_unique<CardSessionHolder>("Scripted reader", std::move(factory), std::move(resolver));
 }
 
-// The snapshot the list flow makes of @p card, read the way it reads it.
+// The snapshot the list flow makes of @p card: the production flow, over the
+// production card view and the production seam.
 CredentialSnapshot listingOf(const Scenarios::CardScenario& card)
 {
-    const auto view =
-        resolveCardView(*card.session, card.candidates(), CardViewPurpose::PinManagement, LibreSCRS::CancelToken{});
-    const auto listing = LmCredentialManager{}.list(*view);
-    CredentialSnapshot snapshot;
-    snapshot.records = toCredentialRecords(listing.entries, listing.keys);
-    snapshot.keys = toCredentialKeys(listing.keys);
-    recordDecisions(snapshot.records, *view);
-    snapshot.version = 1;
-    return snapshot;
+    int opens = 0;
+    const auto holder = holderOver(card, opens);
+    FakeCardViewSource cardViews;
+    LmCredentialManager credentials;
+    FakePrompter prompter;
+    PromptSerializer serializer;
+    CredentialCache cache;
+    CredentialSnapshotCache snapshotCache;
+    RecordingPhaseSink phaseSink;
+    const auto result = CredentialListFlow{
+        CredentialListFlowDeps{
+            .holder = *holder,
+            .cardViews = cardViews,
+            .credentials = credentials,
+            .prompter = prompter,
+            .serializer = serializer,
+            .cache = cache,
+            .snapshotCache = snapshotCache,
+            .phaseSink = phaseSink,
+            .cardKey = "card-A",
+            .requester = "test-client",
+            .artifact = "credentials",
+            .token = LibreSCRS::CancelToken{},
+            .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
+        }}.run();
+    EXPECT_EQ(result.outcome, CredentialListFlow::Outcome::Ok);
+    return result.snapshot;
 }
 
 [[nodiscard]] bool isMutation(CardEntry entry)
@@ -703,13 +723,20 @@ TEST(PinManageFlow, PluginErrorWithoutRetriesIsNotAWrongPin)
 
 namespace {
 
-// Two plugins read one card; the first reads no state, so the second decides
-// for the PIN and for the key.
+// Two plugins read one card; the first, the card's view, offers every step
+// short and has no source for how a PIN is recovered, so the second is asked
+// and decides for the PIN and for the key.
 Scenarios::CardScenario secondPluginDecides(void (*state)(Scenarios::CardScenario&))
 {
     auto s = Scenarios::Detail::twoPluginCard();
     state(s);
-    Scenarios::Detail::readsNoState(s.plugin(0));
+    Scenarios::Detail::knowsNoRecovery(s.plugin(0));
+    s.plugin(0).script.pinView = [said = s.plugin(0).script.pinView](LibreSCRS::Plugin::PinStatusEntry& pin) {
+        (void)said(pin);
+        pin.canChange = false;
+        pin.activatable = false;
+        return true;
+    };
     return s;
 }
 
@@ -1254,5 +1281,450 @@ TEST(PinManageFlow, AStepThatNeedsAStateOfAPinListedUnderSecureMessagingDoesNotO
         EXPECT_EQ(rig.opens, 0) << verb;
         EXPECT_TRUE(rig.prompter.calls.empty()) << verb;
         EXPECT_TRUE(rig.card.card->log.calls().empty()) << verb;
+    }
+}
+
+// --- what the plugin after the card's view adds ------------------------------
+
+namespace {
+
+const CredentialRecord* recordOf(const CredentialSnapshot& snapshot, const LibreSCRS::Plugin::PinId& pin)
+{
+    const auto found = std::ranges::find(snapshot.records, pin, &CredentialRecord::pin);
+    return found != snapshot.records.end() ? &*found : nullptr;
+}
+
+// Every PIN of the card offers every step it can have: no step is short.
+void everyStepOffered(Scenarios::CardScenario& s)
+{
+    s.card->pin(s.puk).declared.canChange = true;
+}
+
+} // namespace
+
+// A listing reads the plugin after the card's view only for a step the view
+// offers short: a card whose view offers everything is read through it alone.
+TEST(PinManageFlow, TheListingReadsOnlyTheCardsViewWhenItOffersEveryStep)
+{
+    auto card = Scenarios::twoPluginsAgree();
+    everyStepOffered(card);
+
+    const auto snapshot = listingOf(card);
+
+    EXPECT_EQ(card.card->log.entries("scripted-first"),
+              (std::vector{CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}))
+        << describe(card.card->log.calls());
+    EXPECT_TRUE(card.card->log.entries("scripted-second").empty()) << describe(card.card->log.calls());
+    const CredentialRecord* pin = recordOf(snapshot, card.pin);
+    ASSERT_NE(pin, nullptr);
+    EXPECT_EQ(pin->pinPluginId, "scripted-first");
+}
+
+// One plugin: nothing to add, and nothing is asked beyond its three lists.
+TEST(PinManageFlow, TheListingOfACardWithOnePluginReadsNothingMore)
+{
+    const auto card = Scenarios::blockedPinRecoveryUnknown();
+    ASSERT_EQ(card.candidates().size(), 1U);
+
+    (void)listingOf(card);
+
+    EXPECT_EQ(card.card->log.entries(),
+              (std::vector{CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}))
+        << describe(card.card->log.calls());
+}
+
+// The card's view offers no unblock for its blocked PIN; the plugin after it
+// does. The listing asks that plugin for its PINs, and nothing else, and offers
+// the unblock through it; the unblock goes through it.
+TEST(PinManageFlow, TheListingOffersTheUnblockOnlyThePluginAfterTheViewOffers)
+{
+    Rig rig{Scenarios::onlyTheSecondPluginOffersTheUnblock()};
+    const auto listed = listingOf(rig.card);
+    const auto secondAsked = rig.card.card->log.entries("scripted-second");
+
+    const CredentialRecord* pin = recordOf(listed, rig.card.pin);
+    ASSERT_NE(pin, nullptr);
+    EXPECT_TRUE(pin->unblockable);
+    EXPECT_EQ(pin->pinPluginId, "scripted-first") << "the record is the card's view's";
+    EXPECT_EQ(secondAsked, std::vector{CardEntry::GetPinList}) << describe(rig.card.card->log.calls());
+
+    rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
+    const auto result = rig.manage("unblock");
+
+    EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+    const auto mutations = mutationsOf(rig.card);
+    ASSERT_EQ(mutations.size(), 1U) << describe(rig.card.card->log.calls());
+    EXPECT_EQ(mutations.front().pluginId, "scripted-second");
+    EXPECT_EQ(rig.card.card->pin(rig.card.pin).retriesLeft, 3) << "the PIN was reset";
+}
+
+// The plugin after the view reads the PIN apart from it: under another
+// identity, or in another state, or with another way to recover it. Nothing
+// is offered that the view does not offer, and the PIN is listed as the view
+// reads it; an unblock asked anyway is refused before any dialog.
+TEST(PinManageFlow, APluginAfterTheViewThatReadsThePinApartAddsNothing)
+{
+    using Make = Scenarios::CardScenario (*)();
+    for (const auto& [name, make] :
+         {std::pair<std::string_view, Make>{"another identity", &Scenarios::theSecondPluginNamesThePinOtherwise},
+          {"another state", &Scenarios::theSecondPluginReadsAnotherState},
+          {"another recovery", &Scenarios::theSecondPluginReadsAnotherRecovery}}) {
+        SCOPED_TRACE(name);
+        Rig rig{make()};
+        const CredentialRecord* pin = recordOf(rig.snapshot, rig.card.pin);
+        ASSERT_NE(pin, nullptr);
+        EXPECT_FALSE(pin->unblockable);
+        EXPECT_EQ(pin->state, "blocked");
+        if (rig.card.otherPin != LibreSCRS::Plugin::PinId{}) {
+            EXPECT_EQ(recordOf(rig.snapshot, rig.card.otherPin), nullptr)
+                << "nothing the plugin after the view lists under another identity is listed";
+        }
+
+        const auto result = rig.manage("unblock");
+
+        EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+        EXPECT_TRUE(rig.prompter.calls.empty());
+        EXPECT_TRUE(mutationsOf(rig.card).empty());
+    }
+}
+
+// One verdict: for every card of the table of agreement and every step, what
+// the listing offers is what the step carries out, through the plugin the
+// listing named; what it does not offer is refused before any dialog.
+TEST(PinManageFlow, TheListingAndTheStepGiveOneVerdict)
+{
+    using Make = Scenarios::CardScenario (*)();
+    const std::pair<std::string_view, Make> cards[] = {
+        {"twoPluginsAgree", &Scenarios::twoPluginsAgree},
+        {"twoPluginsOneReadsState", &Scenarios::twoPluginsOneReadsState},
+        {"twoPluginsDisagreeOnPinState", &Scenarios::twoPluginsDisagreeOnPinState},
+        {"twoPluginsDisagreeOnPinScope", &Scenarios::twoPluginsDisagreeOnPinScope},
+        {"twoPluginsOneWithoutRecoveryKnowledge", &Scenarios::twoPluginsOneWithoutRecoveryKnowledge},
+        {"firstPluginReadsNoStateSecondKnowsNoRecovery", &Scenarios::firstPluginReadsNoStateSecondKnowsNoRecovery},
+        {"onlyTheSecondPluginOffersTheUnblock", &Scenarios::onlyTheSecondPluginOffersTheUnblock},
+        {"theSecondPluginNamesThePinOtherwise", &Scenarios::theSecondPluginNamesThePinOtherwise},
+        {"theSecondPluginReadsAnotherState", &Scenarios::theSecondPluginReadsAnotherState},
+        {"theSecondPluginReadsAnotherRecovery", &Scenarios::theSecondPluginReadsAnotherRecovery},
+    };
+    std::size_t carried = 0;
+    std::size_t refused = 0;
+    for (const auto& [name, make] : cards) {
+        for (const std::string_view verb : {"change", "unblock"}) {
+            SCOPED_TRACE(std::string{name} + " " + std::string{verb});
+            Rig rig{make()};
+            const CredentialRecord* pin = recordOf(rig.snapshot, rig.card.pin);
+            ASSERT_NE(pin, nullptr);
+            // An unblock is for a blocked PIN, a change for one that is not.
+            if ((verb == "unblock") != (rig.card.card->pin(rig.card.pin).retriesLeft == 0)) {
+                continue;
+            }
+            // An unblock is offered for a PIN the listing shows blocked.
+            const bool offered = verb == "change" ? pin->canChange : pin->unblockable && pin->state == "blocked";
+            if (verb == "change") {
+                rig.prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
+            } else {
+                rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
+            }
+
+            const auto result = rig.manage(std::string{verb});
+
+            const auto mutations = mutationsOf(rig.card);
+            if (offered) {
+                ++carried;
+                EXPECT_NE(result.outcome, CredentialOutcome::Unsupported);
+                ASSERT_FALSE(mutations.empty()) << describe(rig.card.card->log.calls());
+                // Through the plugin the listing decided for the PIN, but for
+                // the one step the card says only the second plugin offers.
+                const bool secondOffersIt = name == "onlyTheSecondPluginOffersTheUnblock" && verb == "unblock";
+                EXPECT_EQ(mutations.front().pluginId,
+                          secondOffersIt ? std::string{"scripted-second"} : pin->pinPluginId);
+            } else {
+                ++refused;
+                EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
+                EXPECT_TRUE(rig.prompter.calls.empty());
+                EXPECT_TRUE(mutations.empty()) << describe(rig.card.card->log.calls());
+            }
+        }
+    }
+    EXPECT_GE(carried, 3U);
+    EXPECT_GE(refused, 3U);
+}
+
+// --- one rule for the steps the plugin after the view adds --------------------
+
+namespace {
+
+using PinEdit = void (*)(LibreSCRS::Plugin::PinStatusEntry&);
+using KeyEdit = void (*)(LibreSCRS::Plugin::KeyData&);
+
+// Adds @p edit to what @p plugin says of every PIN.
+void sayOfPins(ScriptedCardPlugin& plugin, PinEdit edit)
+{
+    plugin.script.pinView = [said = plugin.script.pinView, edit](LibreSCRS::Plugin::PinStatusEntry& pin) {
+        if (said && !said(pin)) {
+            return false;
+        }
+        edit(pin);
+        return true;
+    };
+}
+
+// Adds @p edit to what @p plugin says of every key.
+void sayOfKeys(ScriptedCardPlugin& plugin, KeyEdit edit)
+{
+    plugin.script.keyView = [said = plugin.script.keyView, edit](LibreSCRS::Plugin::KeyData& key) {
+        if (said && !said(key)) {
+            return false;
+        }
+        edit(key);
+        return true;
+    };
+}
+
+// The four states a step mends, each with what a plugin says when it does not
+// offer that step, and what a plugin says that contradicts the card.
+struct StepState
+{
+    std::string_view name;
+    void (*state)(Scenarios::CardScenario&);
+    void (*offersNoStep)(ScriptedCardPlugin&);
+    void (*contradicts)(ScriptedCardPlugin&);
+};
+
+void contradictTheState(ScriptedCardPlugin& plugin)
+{
+    sayOfPins(plugin, [](LibreSCRS::Plugin::PinStatusEntry& pin) {
+        if (pin.kind != LibreSCRS::Plugin::PinKind::Puk) {
+            pin.state = PinState::Operational;
+        }
+    });
+}
+
+const StepState kStepStates[] = {
+    {"blocked", [](Scenarios::CardScenario& s) { Scenarios::Detail::block(s, s.pin); },
+     [](ScriptedCardPlugin& p) {
+         sayOfPins(p, [](LibreSCRS::Plugin::PinStatusEntry& pin) {
+             pin.unblockable = false;
+             pin.unblockedBy.reset();
+             pin.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
+             pin.recovery = LibreSCRS::Plugin::PinRecovery::Unknown;
+         });
+     },
+     &contradictTheState},
+    {"needsChange", [](Scenarios::CardScenario& s) { s.card->pin(s.pin).lifecycle = PinState::NeedsChange; },
+     [](ScriptedCardPlugin& p) { sayOfPins(p, [](LibreSCRS::Plugin::PinStatusEntry& pin) { pin.canChange = false; }); },
+     &contradictTheState},
+    {"transport", [](Scenarios::CardScenario& s) { Scenarios::Detail::putInTransport(s, true); },
+     [](ScriptedCardPlugin& p) {
+         sayOfPins(p, [](LibreSCRS::Plugin::PinStatusEntry& pin) { pin.activatable = false; });
+     },
+     &contradictTheState},
+    {"pending", [](Scenarios::CardScenario& s) { Scenarios::Detail::keyWaitsForActivation(s, true); },
+     [](ScriptedCardPlugin& p) { sayOfKeys(p, [](LibreSCRS::Plugin::KeyData& key) { key.activatable = false; }); },
+     [](ScriptedCardPlugin& p) {
+         sayOfKeys(p, [](LibreSCRS::Plugin::KeyData& key) {
+             key.protection = LibreSCRS::Plugin::KeyProtection::None;
+             key.pin.reset();
+         });
+     }},
+};
+
+enum class Through { View, Supplement, Nobody };
+
+struct StepVariant
+{
+    std::string_view name;
+    bool viewOffers;
+    // What the second plugin says: 0 offers the step, 1 does not, 2 contradicts
+    // the card, 3 knows how the PIN is recovered and cannot unblock it.
+    int second;
+    // The view also has no way to recover the PIN: outside the blocked state a
+    // step short besides the one in question; in it, the unblock is short.
+    bool viewKnowsNoRecovery;
+    Through expected;
+    // The variant is about the unblock alone.
+    bool blockedOnly = false;
+};
+
+const StepVariant kStepVariants[] = {
+    {"view offers", true, 0, false, Through::View},
+    {"view offers, second does not", true, 1, false, Through::View},
+    {"view offers, knows no recovery, second does not", true, 1, true, Through::View},
+    {"view offers, knows no recovery, second offers too", true, 0, true, Through::View},
+    {"only the second offers", false, 0, false, Through::Supplement},
+    {"neither offers", false, 1, false, Through::Nobody},
+    {"second contradicts the card", false, 2, false, Through::Nobody},
+    {"view knows no recovery, second knows it and cannot unblock", true, 3, true, Through::Nobody, true},
+};
+
+Scenarios::CardScenario stepCard(const StepState& state, const StepVariant& variant)
+{
+    auto s = Scenarios::Detail::twoPluginCard();
+    s.card->pin(s.puk).declared.canChange = true; // no step short but the one in question
+    state.state(s);
+    if (!variant.viewOffers) {
+        state.offersNoStep(s.plugin(0));
+    }
+    if (variant.viewKnowsNoRecovery) {
+        sayOfPins(s.plugin(0), [](LibreSCRS::Plugin::PinStatusEntry& pin) {
+            pin.recovery = LibreSCRS::Plugin::PinRecovery::Unknown;
+        });
+    }
+    if (variant.second == 1) {
+        state.offersNoStep(s.plugin(1));
+    } else if (variant.second == 2) {
+        state.contradicts(s.plugin(1));
+    } else if (variant.second == 3) {
+        sayOfPins(s.plugin(1), [](LibreSCRS::Plugin::PinStatusEntry& pin) {
+            pin.unblockable = false;
+            pin.unblockedBy.reset();
+        });
+    }
+    return s;
+}
+
+// Answers every dialog a step of @p state raises.
+void answerTheStep(FakePrompter& prompter, std::string_view state)
+{
+    if (state == "blocked") {
+        prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
+    } else if (state == "needsChange") {
+        prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
+    } else if (state == "transport") {
+        prompter.pinChangeResult = twoSecrets(Scenarios::kTransportValue, Scenarios::kNewPinValue);
+    } else {
+        prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), ""};
+    }
+    prompter.noticeStatus = PromptStatus::Ok;
+}
+
+// The plugins the card's PIN and key were changed through, in order.
+std::vector<std::string> changedThrough(const Scenarios::CardScenario& card)
+{
+    std::vector<std::string> out;
+    for (const auto& call : mutationsOf(card)) {
+        out.push_back(call.pluginId);
+    }
+    return out;
+}
+
+// The preparation before a signature, over @p card as the signature reads it.
+std::vector<std::string> preparedThrough(Rig& rig)
+{
+    auto& card = rig.card;
+    card.card->log.clear();
+    const auto read = [&card] {
+        return resolveCardView(*card.session, card.candidates(), CardViewPurpose::KeyUse, LibreSCRS::CancelToken{});
+    };
+    KeyUsePreparation preparation{KeyUsePreparationDeps{
+        .steps = PinStepEnv{.session = *card.session,
+                            .credentials = rig.credentials,
+                            .prompter = rig.prompter,
+                            .serializer = rig.serializer,
+                            .phaseSink = rig.phaseSink,
+                            .cardKey = "card-A",
+                            .requester = "test-client",
+                            .artifact = "signature",
+                            .token = rig.source.token(),
+                            .underSecureMessaging = false,
+                            .readAgain = read,
+                            .forgetDeposit = [](const LibreSCRS::Plugin::PinId&) {},
+                            .keyLabel = {}},
+        .resolve = [key = card.key](const CardView& view) { return view.resolveByKey(key); },
+        .mayManageCredentials = [] { return true; },
+        .chargeRequest = {},
+        .operationActivatesTheKey = false,
+        .listing = {},
+    }};
+    (void)preparation.prepare(read());
+    return changedThrough(card);
+}
+
+} // namespace
+
+// What the plugin after the card's view adds is the one step the view does not
+// offer, carried out by that plugin; every step the view offers is the view's.
+// For each state a step mends and each way two plugins can read it, the
+// listing, the step a client asks for and the preparation before a signature
+// give the one verdict, through the one plugin.
+TEST(PinManageFlow, TheListingTheStepAndThePreparationGiveOneVerdictForEveryState)
+{
+    for (const auto& state : kStepStates) {
+        for (const auto& variant : kStepVariants) {
+            if ((state.name == "blocked") != variant.blockedOnly &&
+                (variant.viewKnowsNoRecovery || variant.blockedOnly)) {
+                continue; // in the blocked state no recovery is the step in question
+            }
+            SCOPED_TRACE(std::string{state.name} + ": " + std::string{variant.name});
+            const std::vector<std::string> expected =
+                variant.expected == Through::View         ? std::vector<std::string>{"scripted-first"}
+                : variant.expected == Through::Supplement ? std::vector<std::string>{"scripted-second"}
+                                                          : std::vector<std::string>{};
+
+            Rig asked{stepCard(state, variant)};
+            const CredentialRecord* pin = recordOf(asked.snapshot, asked.card.pin);
+            ASSERT_NE(pin, nullptr);
+            const auto key = std::ranges::find(asked.snapshot.keys, asked.card.key, &CredentialKey::id);
+            ASSERT_NE(key, asked.snapshot.keys.end());
+            // An unblock is on offer when the listing names the code and says
+            // the holder recovers the PIN with it.
+            const bool listed = state.name == "blocked"       ? pin->unblockable && pin->recovery == "holderViaPuk"
+                                : state.name == "needsChange" ? pin->canChange
+                                : state.name == "transport"   ? pin->activatable
+                                                              : key->activatable;
+            EXPECT_EQ(listed, variant.expected != Through::Nobody) << "the listing";
+
+            answerTheStep(asked.prompter, state.name);
+            const auto result = state.name == "blocked"       ? asked.manage("unblock")
+                                : state.name == "needsChange" ? asked.manage("change")
+                                : state.name == "transport"   ? asked.manage("activate_pin")
+                                                              : asked.activateKey(asked.card.key);
+            EXPECT_EQ(result.outcome == CredentialOutcome::Ok, variant.expected != Through::Nobody)
+                << "the step asked for";
+            EXPECT_EQ(changedThrough(asked.card), expected) << describe(asked.card.card->log.calls());
+
+            Rig signing{stepCard(state, variant)};
+            answerTheStep(signing.prompter, state.name);
+            EXPECT_EQ(preparedThrough(signing), expected) << "the preparation\n"
+                                                          << describe(signing.card.card->log.calls());
+        }
+    }
+}
+
+// A step the card's view offers for the PIN or key a client names reads no
+// other plugin, even when another PIN of the card -- here the unblocking code,
+// which the view cannot change -- would send a listing to the next plugin.
+TEST(PinManageFlow, AStepTheViewOffersReadsNoOtherPluginForAnotherPinsShortStep)
+{
+    const auto card = [] {
+        auto s = Scenarios::Detail::twoPluginCard();
+        Scenarios::Detail::keyWaitsForActivation(s, true);
+        return s;
+    };
+    {
+        auto listed = card();
+        ASSERT_FALSE(listed.card->pin(listed.puk).declared.canChange) << "the unblocking code is short a change";
+        (void)listingOf(listed);
+        EXPECT_EQ(listed.card->log.count("scripted-second", CardEntry::GetPinList), 1U)
+            << "the listing asks the next plugin, for the unblocking code";
+    }
+    for (const std::string_view step : {"change", "activate key"}) {
+        SCOPED_TRACE(step);
+        Rig rig{card()};
+        if (step == "change") {
+            rig.prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
+        } else {
+            rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), ""};
+        }
+
+        const auto result = step == "change" ? rig.manage("change") : rig.activateKey(rig.card.key);
+
+        EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
+        EXPECT_EQ(changedThrough(rig.card), std::vector<std::string>{"scripted-first"});
+        // Nothing of the next plugin is read; every plugin still forgets a
+        // value deposited for the changed PIN.
+        for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadKeys, CardEntry::ReadCertificates}) {
+            EXPECT_EQ(rig.card.card->log.count("scripted-second", entry), 0U) << describe(rig.card.card->log.calls());
+        }
     }
 }

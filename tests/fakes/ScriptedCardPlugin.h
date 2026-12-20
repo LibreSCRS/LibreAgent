@@ -484,6 +484,15 @@ public:
         }
         return out;
     }
+    // The entries @p pluginId got, in order.
+    [[nodiscard]] std::vector<CardEntry> entries(std::string_view pluginId) const
+    {
+        std::vector<CardEntry> out;
+        for (const auto& call : calls(pluginId)) {
+            out.push_back(call.entry);
+        }
+        return out;
+    }
     [[nodiscard]] std::size_t count(CardEntry entry) const
     {
         const auto all = calls();

@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,25 +26,24 @@
 // What the card's plugins say about its certificates, keys and PINs, read
 // once and resolved in one place.
 //
-// A card may be served by several plugins. Each plugin that reads keys or
-// manages PINs gives a view: its certificates, its keys, its PINs. This file
-// reads the views and answers, for a certificate, a key or a PIN, which plugin
-// decides and with which record -- or that nothing can be said. Every list the
-// agent publishes and every operation it runs with a key or a PIN starts from
-// the answer given here, so a list and an operation cannot disagree about what
-// the card offers, and a record and the action taken on it come from one
-// plugin.
+// A card may be served by several plugins. The first that reads keys or
+// manages PINs and has data gives the card's view: its certificates, its keys,
+// its PINs. A plugin after it is asked only for a step the card's view does
+// not offer, and carries out that step alone (CardView::supplementFor). This
+// file reads the views and answers, for a certificate, a key or a PIN, which
+// plugin decides and with which record -- or that nothing can be said. Every
+// list the agent publishes and every operation it runs with a key or a PIN
+// starts from the answer given here, so a list and an operation cannot
+// disagree about what the card offers, and a record and the action taken on it
+// come from one plugin.
 namespace LibreSCRS::Agent::Operations {
 
-// What a card is read for. Without secure messaging each reads every list of
-// every plugin, except that a listing of certificates from a single plugin
-// leaves out its PINs (see resolveCardView). They differ again when the rules
-// of secure messaging apply, where a read may send only what was sent before.
+// What a card is read for: which list makes a plugin the card's view, and
+// which lists of it are read (see resolveCardView).
 enum class CardViewPurpose : std::uint8_t {
     // An operation with a key.
     KeyUse,
-    // A listing of certificates. Read as for KeyUse, but that a single plugin
-    // asked is not asked for its PINs.
+    // A listing of certificates. Read as for KeyUse, but no PIN is read.
     CertificateListing,
     // A listing of PINs, or -- outside secure messaging -- a change the holder
     // asked for by naming a PIN.
@@ -56,37 +56,44 @@ enum class KeyRefusal : std::uint8_t {
     // offers no key, the key is not described, its protection is unknown, or
     // no plugin that may run an operation describes it.
     NotFound,
-    // The plugins do not agree about it, or one plugin lists the certificate
-    // under two keys. Nothing is chosen between two answers.
+    // The card's view lists the certificate under two keys, or describes two
+    // keys under the identity. Nothing is chosen between two answers.
     Ambiguous,
 };
 
 // Why a PIN was not resolved.
 enum class PinRefusal : std::uint8_t {
     NotFound,
-    // One plugin lists two PINs under the identity.
+    // The card's view lists two PINs under the identity.
     ListedTwice,
-    // Two plugins read a different state, or a different way to recover it.
-    Disagreed,
 };
 
 // A PIN, and the plugin every change of it goes through.
 struct ResolvedPin
 {
-    // Whole, as the deciding plugin publishes it.
+    // As the deciding plugin publishes it, with a step it does not offer
+    // taken from the plugin after it, when that plugin offers the step: the
+    // change, the unblock (its code, its way, and how the PIN is recovered)
+    // or the activation.
     LibreSCRS::Plugin::PinStatusEntry record;
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin; // never null
+    // The plugin that carries out each step `plugin` does not offer; null:
+    // `plugin` does.
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> changeBy;
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> unblockBy;
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> activateBy;
 };
 
 // A key, and the plugin every operation with it goes through: the signature,
 // the decryption, the activation and the deposit of its PIN.
 struct ResolvedKey
 {
-    // Whole, as the deciding plugin publishes it. activationPending is true
-    // when any plugin read it so: what one plugin did not read does not undo
-    // what another did.
+    // As the card's view publishes it, with an activation it does not offer
+    // taken from the plugin after it, when that plugin offers it.
     LibreSCRS::Plugin::KeyData record;
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin; // never null
+    // The plugin that activates the key when `plugin` cannot; null: `plugin`.
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> activateBy;
     // The certificate the key is offered through.
     LibreSCRS::Plugin::CertificateData certificate;
     // The certificates read with it, for the chain of a signature.
@@ -98,8 +105,9 @@ struct ListedCertificate
 {
     // As the plugin the list comes from gives it, pairing included.
     LibreSCRS::Plugin::CertificateData certificate;
-    // The record of its key. Engaged exactly when the certificate is offered
-    // with one key the plugins agree on and an operation can run with.
+    // The record of its key. Engaged exactly when the card's view offers the
+    // certificate with one key, described once, that an operation can run
+    // with.
     std::optional<LibreSCRS::Plugin::KeyData> key;
 };
 
@@ -112,6 +120,8 @@ struct ListedKey
     // The plugin that decides for the key: the one an operation with it goes
     // through. Null when no plugin of the card may run one.
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin;
+    // The plugin that activates the key when `plugin` cannot; null: `plugin`.
+    std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> activateBy;
 };
 
 // A plugin that was read, and how much it gave. No data of the card.
@@ -145,9 +155,14 @@ public:
         // PINs -- whether or not it then listed anything.
         bool readsKeys = true;
         bool managesPins = true;
+        // The plugin after the card's view that manages PINs: the one asked
+        // for a step the view does not offer. None under the rules of secure
+        // messaging.
+        std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> supplementSource;
     };
 
-    // Resolves what @p views say.
+    // Resolves what the card's view says: the first of @p views with data.
+    // The others are kept only as what the read touched (readViews).
     CardView(std::vector<PluginView> views, ReadFacts facts);
 
     // Whether the card was read under the rules of secure messaging. A
@@ -182,10 +197,9 @@ public:
     {
         return m_keys;
     }
-    // The PINs of the first plugin that lists any, in its order, each as the
-    // plugin that decides for it publishes it. A PIN the plugins disagree
-    // about is listed with no change offered; a PIN without a name is left
-    // out.
+    // The PINs of the card's view, in its order, each with a step it does not
+    // offer added from the plugin after it. A PIN the view lists twice is
+    // listed with no step offered; a PIN without a name is left out.
     [[nodiscard]] const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins() const noexcept
     {
         return m_pins;
@@ -196,10 +210,10 @@ public:
     [[nodiscard]] std::expected<ResolvedKey, KeyRefusal> resolveByCert(std::string_view certId) const;
     // The key @p key, when an offered certificate names it.
     [[nodiscard]] std::expected<ResolvedKey, KeyRefusal> resolveByKey(const LibreSCRS::Plugin::KeyId& key) const;
-    // The PIN @p pin, from whichever plugin lists it.
+    // The PIN @p pin, as the card's view lists it.
     [[nodiscard]] std::expected<ResolvedPin, PinRefusal> pin(const LibreSCRS::Plugin::PinId& pin) const;
-    // The record of @p key whether it is offered or not; none when no plugin
-    // describes it.
+    // The record of @p key whether it is offered or not; none when the card's
+    // view does not describe it.
     [[nodiscard]] std::optional<LibreSCRS::Plugin::KeyData> describedKey(const LibreSCRS::Plugin::KeyId& key) const;
 
     // The plugins that gave a view, in the order they were read.
@@ -208,7 +222,43 @@ public:
         return m_readViews;
     }
 
+    // This view with what the supplement source offers for @p pin, when this
+    // view offers a step for it short: no change (an unblocking code
+    // included), no unblock of a blocked PIN or no known way to recover it
+    // (a PIN that is not an unblocking code), or no activation of a transport
+    // PIN. The source's PINs are read once, on @p session. When the source
+    // lists @p pin once and agrees with this view on its state and recovery,
+    // each step this view offers short and the source offers is taken from
+    // it, and carried out by it; the record and every step this view offers
+    // stay this view's. None when nothing is read: under the rules of secure
+    // messaging, without a source, for a PIN this view does not resolve or
+    // offers every step for, or one asked before. A read that raises a
+    // channel gives this view under the rules of secure messaging and adds
+    // nothing.
+    [[nodiscard]] std::shared_ptr<const CardView> supplementFor(const LibreSCRS::Plugin::PinId& pin,
+                                                                LibreSCRS::SmartCard::CardSession& session,
+                                                                const LibreSCRS::CancelToken& token) const;
+    // The same for @p key, when it waits for an activation this view does
+    // not offer: the source's keys are read, when it reads keys, and the
+    // activation is taken from it when it agrees on the key's protection.
+    [[nodiscard]] std::shared_ptr<const CardView> supplementFor(const LibreSCRS::Plugin::KeyId& key,
+                                                                LibreSCRS::SmartCard::CardSession& session,
+                                                                const LibreSCRS::CancelToken& token) const;
+
 private:
+    // What the supplement source gave, and for which PINs and keys it counts.
+    struct Supplement
+    {
+        std::optional<std::vector<LibreSCRS::Plugin::PinStatusEntry>> pins;
+        std::optional<std::vector<LibreSCRS::Plugin::KeyData>> keys;
+        std::set<LibreSCRS::Plugin::PinId> pinIds;
+        std::set<LibreSCRS::Plugin::KeyId> keyIds;
+    };
+    CardView(std::vector<PluginView> views, ReadFacts facts, Supplement supplement);
+    // This view with @p supplement, read on @p session.
+    [[nodiscard]] std::shared_ptr<const CardView> supplemented(Supplement supplement,
+                                                               LibreSCRS::SmartCard::CardSession& session) const;
+
     struct PinEntry
     {
         std::optional<ResolvedPin> resolved; // the deciding plugin's, also when refused
@@ -217,7 +267,8 @@ private:
     struct KeyEntry
     {
         LibreSCRS::Plugin::KeyData record;
-        std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin; // null: no plugin may run an operation
+        std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin;     // null: no plugin may run an operation
+        std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> activateBy; // null: `plugin`
         bool agreed = true;
     };
     struct CertEntry
@@ -229,9 +280,15 @@ private:
 
     void resolvePins();
     void resolveKeys();
+    // What the supplement adds to one PIN or key; see supplementFor.
+    void supplementPin(PinEntry& entry) const;
+    void supplementKey(KeyEntry& entry) const;
     void resolveCertificates();
     [[nodiscard]] std::expected<ResolvedKey, KeyRefusal> resolved(const CertEntry& entry) const;
 
+    // The views as given: what a view with a supplement is made of again.
+    std::vector<PluginView> m_given;
+    Supplement m_supplement;
     std::vector<PluginView> m_views;
     ReadFacts m_facts;
     std::map<LibreSCRS::Plugin::PinId, PinEntry> m_pinTable;
@@ -244,6 +301,26 @@ private:
     std::vector<ReadView> m_readViews;
 };
 
+// @p view with every step it offers short added from its supplement source
+// (CardView::supplementFor), PIN by listed PIN and then key by listed key.
+// @p view itself when nothing is added. The listing of PINs, a step a client
+// asks for and the preparation before an operation with a key all go through
+// this one rule, and so give the one verdict.
+[[nodiscard]] std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
+                                                              LibreSCRS::SmartCard::CardSession& session,
+                                                              const LibreSCRS::CancelToken& token);
+// The same for @p onlyKey and the PIN it is under alone: an activation of the
+// key and the preparation before an operation with it.
+[[nodiscard]] std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
+                                                              LibreSCRS::SmartCard::CardSession& session,
+                                                              const LibreSCRS::CancelToken& token,
+                                                              const LibreSCRS::Plugin::KeyId& onlyKey);
+// The same for @p onlyPin and the keys under it alone: a step of that PIN.
+[[nodiscard]] std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
+                                                              LibreSCRS::SmartCard::CardSession& session,
+                                                              const LibreSCRS::CancelToken& token,
+                                                              const LibreSCRS::Plugin::PinId& onlyPin);
+
 // The answer of a signature whose certificate did not resolve to a key: no
 // prompt was raised and the card was not asked to sign.
 [[nodiscard]] SignOutcome unresolvedKeyOutcome(KeyRefusal refusal);
@@ -253,11 +330,12 @@ private:
 //
 // Only a plugin that reads keys (PKI) or manages PINs (PinManagement) is
 // asked anything: certificates and keys of the first kind, PINs of the
-// second. Without secure messaging every such plugin gives its three lists,
-// each read once -- except for a listing of certificates when that plugin is
-// the only one: no part of the listing comes from its PINs, and with one
-// plugin there is no other reading to agree with or rank against, so its PINs
-// are not read.
+// second. The card's view is the first of them whose list the read is for
+// has data: certificates for KeyUse and CertificateListing, PINs for
+// PinManagement. A plugin whose list is empty is passed over with that one
+// call; no plugin after the card's view is touched. Of the card's view each
+// list is read once, but that a listing of certificates reads no PIN. A
+// plugin after it is read only for a step it does not offer (supplementFor).
 //
 // The rules of secure messaging apply when one of those plugins says the card
 // asks for a channel before a read (asked before the first read), or when the
@@ -274,7 +352,7 @@ private:
 //                  that plugin's keys are read if it reads keys, and the read
 //                  ends. No certificate is read.
 // No plugin after the first with data is touched: a second plugin's command
-// can end the channel the first one raised.
+// can end the channel the first one raised. Nothing is added to such a view.
 //
 // A cancelled @p token ends the read between two plugin calls; the view then
 // holds what was read, and the caller asks the token before it uses it.

@@ -280,7 +280,8 @@ agent_core_test(CredentialListFlowTest)
 agent_core_test(KeyActivationFlowTest)
 
 # The one resolution of a card: which plugin decides for a certificate, a key
-# or a PIN, when two plugins agree, and what is read under secure messaging.
+# or a PIN, what the plugin after the card's view adds, and what is read under
+# secure messaging.
 agent_core_test(CardViewTest)
 
 # PIN-management flow (increment #1: change drives the seam; unblock/activate_pin

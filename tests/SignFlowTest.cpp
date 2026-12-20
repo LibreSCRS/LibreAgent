@@ -44,6 +44,7 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -405,11 +406,11 @@ TEST(SignFlow, ARejectionSignalAfterAnAnsweredWindowStillEvicts)
 
 // The flow reads the card once and hands the signer the key that read resolved:
 // its record and its certificate, and the plugin that decides for it -- which
-// here is not the first plugin of the card.
+// here is not the first plugin of the card, as the first makes nothing of it.
 TEST(SignFlow, SignerReceivesTheKeyTheFlowResolved)
 {
     Harness h;
-    h.card = CardScenarios::firstPluginWithoutPinManagement();
+    h.card = CardScenarios::firstPluginListsNothing();
 
     const auto r = h.make().run();
 
@@ -419,7 +420,7 @@ TEST(SignFlow, SignerReceivesTheKeyTheFlowResolved)
     EXPECT_EQ(key.record.id, h.card.key);
     EXPECT_EQ(key.certificate.derBytes, h.card.certificate);
     ASSERT_NE(key.plugin, nullptr);
-    EXPECT_EQ(key.plugin->pluginId(), "scripted-second") << "the plugin that can present the key's PIN";
+    EXPECT_EQ(key.plugin->pluginId(), "scripted-second") << "the card's view";
     EXPECT_FALSE(key.cardCertificates.empty());
 }
 
@@ -457,17 +458,40 @@ TEST(SignFlow, CertificateTheCardDoesNotOfferIsKeyNotFoundWithoutAPrompt)
     EXPECT_EQ(h.prompter.pinCalls, 0);
 }
 
-// Two plugins that read the certificate's key differently: no key is chosen
-// for it, and nothing is asked.
-TEST(SignFlow, CertificateTwoPluginsPairDifferentlyIsKeyAmbiguousWithoutAPrompt)
+// The card's view names two keys for one certificate: there is no verdict,
+// with or without secure messaging, and nothing is asked for.
+TEST(SignFlow, CertificateTheCardsViewNamesTwoKeysForIsKeyAmbiguousWithoutAPrompt)
+{
+    for (const bool secureMessaging : {false, true}) {
+        SCOPED_TRACE(secureMessaging);
+        Harness h;
+        h.card = CardScenarios::certificateListedUnderTwoKeys();
+        if (secureMessaging) {
+            LibreSCRS::SmartCard::Testing::installStandInChannel(
+                *h.card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+        }
+
+        const auto r = h.make().run();
+
+        EXPECT_EQ(r.outcome, SignFlow::Outcome::Error);
+        EXPECT_EQ(r.code, ErrorCode::KeyAmbiguous);
+        EXPECT_EQ(h.signer.calls, 0);
+        EXPECT_EQ(h.prompter.pinCalls, 0);
+    }
+}
+
+// The card's view finds no key for the certificate; the plugin after it would
+// pair it. The view decides: no key, and nothing is asked.
+TEST(SignFlow, CertificateTheCardsViewPairsWithNoKeyIsKeyNotFoundWithoutAPrompt)
 {
     Harness h;
     h.card = CardScenarios::twoPluginsPairCertificateAsProvenAndUnpaired();
+    std::ranges::reverse(h.card.plugins);
 
     const auto r = h.make().run();
 
     EXPECT_EQ(r.outcome, SignFlow::Outcome::Error);
-    EXPECT_EQ(r.code, ErrorCode::KeyAmbiguous);
+    EXPECT_EQ(r.code, ErrorCode::KeyNotFound);
     EXPECT_EQ(h.signer.calls, 0);
     EXPECT_EQ(h.prompter.pinCalls, 0);
 }

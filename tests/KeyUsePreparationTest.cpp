@@ -278,6 +278,60 @@ TEST(KeyUsePreparation, BlockedPinWithHolderRecoveryOffersUnblock)
     EXPECT_TRUE(rig.preparation->reachedCard());
 }
 
+// The card's view offers no unblock for the key's blocked PIN; the plugin
+// after it does. The preparation asks that plugin for its PINs, offers the
+// unblock and carries it out through it.
+TEST(KeyUsePreparation, AnUnblockOnlyThePluginAfterTheViewOffersIsOfferedThroughIt)
+{
+    Rig rig{Scenarios::onlyTheSecondPluginOffersTheUnblock()};
+    rig.prompter.pins.push_back(oneSecret(Scenarios::kPukValue));
+
+    const auto verdict = rig.prepare();
+
+    EXPECT_EQ(verdict.end, KeyUseEnd::Ready);
+    EXPECT_EQ(rig.prompter.kinds(), (std::vector{Kind::Pin}));
+    EXPECT_EQ(rig.prompter.shown.front().options.purpose, PromptPurpose::Unblock);
+    std::vector<std::string> through;
+    for (const auto& call : rig.card.card->log.calls()) {
+        if (isMutation(call.entry)) {
+            through.push_back(call.pluginId);
+        }
+    }
+    EXPECT_EQ(through, std::vector<std::string>{"scripted-second"}) << describe(rig.card.card->log.calls());
+    EXPECT_EQ(rig.card.card->pin(rig.card.pin).retriesLeft, 3) << "the PIN was reset";
+}
+
+// The plugin after the view reads the blocked PIN apart from it: no step is
+// offered, the operation ends with the notice the view gives, and no secret is
+// asked for.
+TEST(KeyUsePreparation, APluginAfterTheViewThatReadsThePinApartOffersNoStep)
+{
+    using Make = Scenarios::CardScenario (*)();
+    for (const Make make :
+         {&Scenarios::theSecondPluginNamesThePinOtherwise, &Scenarios::theSecondPluginReadsAnotherState,
+          &Scenarios::theSecondPluginReadsAnotherRecovery}) {
+        Rig rig{make()};
+
+        const auto verdict = rig.prepare();
+
+        EXPECT_EQ(verdict.end, KeyUseEnd::PinBlocked);
+        EXPECT_FALSE(rig.prompter.askedForASecret());
+        EXPECT_TRUE(mutationsOf(rig.card).empty());
+    }
+}
+
+// A key whose PIN the view offers every step for: the read and the
+// preparation ask the plugin after the view nothing.
+TEST(KeyUsePreparation, AKeyTheViewOffersEverythingForAsksNoOtherPlugin)
+{
+    Rig rig{Scenarios::twoPluginsAgree()};
+
+    const auto verdict = rig.prepare();
+
+    EXPECT_EQ(verdict.end, KeyUseEnd::Ready);
+    EXPECT_TRUE(rig.card.card->log.calls("scripted-second").empty()) << describe(rig.card.card->log.calls());
+}
+
 class BlockedPinWithoutHolderRecovery
     : public ::testing::TestWithParam<std::pair<std::string, Scenarios::CardScenario (*)()>>
 {};

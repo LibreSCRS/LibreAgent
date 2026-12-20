@@ -186,7 +186,12 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         // same.
         std::shared_ptr<const CardView> view;
         if (!underSecureMessaging) {
-            view = deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token);
+            // What the listing added to that plugin's view for this PIN and its
+            // keys is added here the same way, so the step is judged as the
+            // listing offered it; another PIN's step reads nothing.
+            view =
+                withSupplements(deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token),
+                                *session, deps.token, record->pin);
             if (deps.token.isCancelled()) {
                 return resultWith(CredentialOutcome::UserCancelled);
             }
@@ -232,8 +237,8 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             }
             step = changePin(env, stepPinFromListing(*record, std::move(plugin)));
         } else {
-            // A PIN that the deciding plugin no longer lists, lists twice or
-            // reads apart from another is offered for no step.
+            // A PIN that the card's view no longer lists, or lists twice, is
+            // offered for no step.
             const auto pin = stepPinFrom(*view, record->pin);
             if (!pin) {
                 return resultWith(CredentialOutcome::Unsupported);

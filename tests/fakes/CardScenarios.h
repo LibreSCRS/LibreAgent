@@ -663,6 +663,70 @@ inline CardScenario twoPluginsOneWithoutRecoveryKnowledge()
     return s;
 }
 
+// --- what a second plugin adds ---------------------------------------------------
+//
+// The key's PIN is blocked. The first plugin reads the state and has no source
+// for how a PIN is recovered, so it offers no unblock; the second offers it.
+inline CardScenario onlyTheSecondPluginOffersTheUnblock()
+{
+    CardScenario s = Detail::twoPluginCard();
+    Detail::block(s, s.pin);
+    Detail::knowsNoRecovery(s.plugin(0));
+    return s;
+}
+
+// As above, and the second plugin names the key's PIN as local to another
+// directory: it lists no PIN under the identity the first one names.
+inline CardScenario theSecondPluginNamesThePinOtherwise()
+{
+    CardScenario s = onlyTheSecondPluginOffersTheUnblock();
+    s.otherPin = Detail::kPinInFirstDirectory;
+    s.plugin(1).script.pinView = [from = s.pin, to = s.otherPin](LibreSCRS::Plugin::PinStatusEntry& pin) {
+        if (pin.id == from) {
+            pin.id = to;
+        }
+        return true;
+    };
+    s.plugin(1).script.keyView = [from = s.pin, to = s.otherPin](LibreSCRS::Plugin::KeyData& key) {
+        if (key.pin == from) {
+            key.pin = to;
+        }
+        return true;
+    };
+    return s;
+}
+
+// As above, and the second plugin reads the blocked PIN as usable.
+inline CardScenario theSecondPluginReadsAnotherState()
+{
+    CardScenario s = onlyTheSecondPluginOffersTheUnblock();
+    s.plugin(1).script.pinView = [id = s.pin](LibreSCRS::Plugin::PinStatusEntry& pin) {
+        if (pin.id == id) {
+            pin.state = LibreSCRS::Plugin::PinState::Operational;
+        }
+        return true;
+    };
+    return s;
+}
+
+// The key's PIN is blocked. The first plugin says only the issuer recovers
+// it; the second that the holder can, with the unblocking code.
+inline CardScenario theSecondPluginReadsAnotherRecovery()
+{
+    CardScenario s = Detail::twoPluginCard();
+    Detail::block(s, s.pin);
+    s.plugin(0).script.pinView = [id = s.pin](LibreSCRS::Plugin::PinStatusEntry& pin) {
+        if (pin.id == id) {
+            pin.recovery = LibreSCRS::Plugin::PinRecovery::IssuerProcess;
+            pin.unblockable = false;
+            pin.unblockedBy.reset();
+            pin.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
+        }
+        return true;
+    };
+    return s;
+}
+
 // One certificate: the first plugin proves its key, the second finds another
 // public key on the card under the same iD.
 inline CardScenario twoPluginsPairCertificateAsProvenAndMismatched()

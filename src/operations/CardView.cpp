@@ -38,12 +38,10 @@ namespace {
 
 // --- agreement ------------------------------------------------------------------
 
-// What two plugins can contradict each other about. Everything else a record
-// carries is taken whole from the plugin that decides and is never compared.
+// What the card's view and the plugin after it can contradict each other
+// about. Everything else a record carries is the view's and is never compared.
 struct Facts
 {
-    // A certificate: the key it is offered with, none when it offers no key.
-    std::optional<std::optional<KeyId>> pairedKey;
     // A key: how it is protected, and under which PIN.
     KeyProtection protection = KeyProtection::Unknown;
     std::optional<PinId> keyPin;
@@ -51,13 +49,6 @@ struct Facts
     PinState state = PinState::Unknown;
     PinRecovery recovery = PinRecovery::Unknown;
 };
-
-[[nodiscard]] Facts factsOf(const std::optional<KeyId>& pairedKey)
-{
-    Facts facts;
-    facts.pairedKey = pairedKey;
-    return facts;
-}
 
 [[nodiscard]] Facts factsOf(const KeyData& key)
 {
@@ -78,15 +69,9 @@ struct Facts
 }
 
 // The whole table of agreement. What a plugin did not read (Unknown) never
-// contradicts what another did; two different readings do. Which key a
-// certificate is offered with is an identity: any difference contradicts,
-// "no key" against a key included. How the pairing was established (proven or
-// declared by the card) is not compared -- only which key it names.
+// contradicts what another did; two different readings do.
 [[nodiscard]] bool agree(const Facts& a, const Facts& b)
 {
-    if (a.pairedKey && b.pairedKey && *a.pairedKey != *b.pairedKey) {
-        return false;
-    }
     if (a.protection != KeyProtection::Unknown && b.protection != KeyProtection::Unknown) {
         if (a.protection != b.protection || a.keyPin != b.keyPin) {
             return false;
@@ -99,36 +84,6 @@ struct Facts
         return false;
     }
     return true;
-}
-
-[[nodiscard]] bool allAgree(const std::vector<Facts>& facts)
-{
-    for (std::size_t i = 0; i < facts.size(); ++i) {
-        for (std::size_t j = i + 1; j < facts.size(); ++j) {
-            if (!agree(facts[i], facts[j])) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// --- rank -----------------------------------------------------------------------
-
-// What a plugin knows about one PIN or one key, most telling first.
-using Knowledge = std::array<bool, 2>;
-
-// The one that knows most decides; among equals, the first in priority order.
-// @p known is in priority order and not empty.
-[[nodiscard]] std::size_t deciding(const std::vector<Knowledge>& known)
-{
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < known.size(); ++i) {
-        if (known[i] > known[best]) {
-            best = i;
-        }
-    }
-    return best;
 }
 
 // --- reading --------------------------------------------------------------------
@@ -161,7 +116,8 @@ SignOutcome unresolvedKeyOutcome(KeyRefusal refusal)
     SignOutcome out;
     if (refusal == KeyRefusal::Ambiguous) {
         out.status = SignOutcome::Status::KeyAmbiguous;
-        out.msgFallback = "the plugins of the present card do not agree about this certificate's key";
+        out.msgFallback =
+            "the present card lists this certificate under two keys, or two keys under its key's identity";
     } else {
         out.status = SignOutcome::Status::KeyNotFound;
         out.msgFallback = "certId did not resolve to a key on the present card";
@@ -258,12 +214,11 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
                                                   : std::array{CardList::Certificates, CardList::Keys, CardList::Pins};
     const CardList primary = order.front();
     const CardList alsoUnderSecureMessaging = CardList::Keys;
-    // A listing of certificates takes nothing from the PINs; they count only
-    // where a second plugin may read them differently. With one plugin there
-    // is no reading to agree with and no rank to win, so they are not read.
-    const bool readsPins = purpose != CardViewPurpose::CertificateListing || set.size() > 1;
+    // A listing of certificates takes nothing from the PINs.
+    const bool readsPins = purpose != CardViewPurpose::CertificateListing;
 
     std::vector<CardView::PluginView> views;
+    std::shared_ptr<const CardPlugin> cardView;
     const auto readOne = [&](const std::shared_ptr<const CardPlugin>& candidate, bool& underSecureMessaging) {
         CardView::PluginView view;
         view.plugin = candidate;
@@ -278,13 +233,11 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
             if (list == CardList::Pins && !readsPins) {
                 continue;
             }
-            if (underSecureMessaging) {
-                if (list != primary && list != alsoUnderSecureMessaging) {
-                    continue;
-                }
-                if (list != primary && !primaryHasData) {
-                    break; // an empty plugin is passed over with the one call
-                }
+            if (list != primary && !primaryHasData) {
+                break; // an empty plugin is passed over with the one call
+            }
+            if (underSecureMessaging && list != primary && list != alsoUnderSecureMessaging) {
+                continue;
             }
             bool empty = true;
             switch (list) {
@@ -316,9 +269,25 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
         if (hasData) {
             views.push_back(std::move(view));
         }
-        return PluginVisit{.primaryHasData = primaryHasData};
+        if (primaryHasData) {
+            cardView = candidate;
+        }
+        // The first plugin with data is the card's view, and the last one read.
+        return PluginVisit{.primaryHasData = primaryHasData, .done = primaryHasData};
     };
     const bool underSecureMessaging = walkCardPlugins(session, candidates, capabilityFor(primary), token, readOne);
+
+    // The one asked for a step the card's view does not offer: the next plugin
+    // that manages PINs. A listing of certificates asks for no step.
+    std::shared_ptr<const CardPlugin> supplementSource;
+    if (!underSecureMessaging && cardView && purpose != CardViewPurpose::CertificateListing) {
+        const auto after = std::ranges::find(set, cardView);
+        const auto next = std::find_if(after == set.end() ? set.end() : std::next(after), set.end(),
+                                       [](const auto& c) { return has(*c, CardCapabilities::PinManagement); });
+        if (next != set.end()) {
+            supplementSource = *next;
+        }
+    }
 
     const auto any = [&set](CardCapabilities capability) {
         return std::ranges::any_of(set, [&](const auto& candidate) { return has(*candidate, capability); });
@@ -326,7 +295,8 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
     auto resolved = std::make_shared<const CardView>(
         std::move(views), CardView::ReadFacts{.underSecureMessagingRules = underSecureMessaging,
                                               .readsKeys = any(CardCapabilities::PKI),
-                                              .managesPins = any(CardCapabilities::PinManagement)});
+                                              .managesPins = any(CardCapabilities::PinManagement),
+                                              .supplementSource = std::move(supplementSource)});
     // The one line of the resolution, at debug priority: the facade's trace
     // level is the one it writes as debug (`<7>`), and it has no other.
     if (LibreSCRS::log::traceEnabled(LibreSCRS::log::TraceChannel::Sign)) {
@@ -344,13 +314,18 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
     return resolved;
 }
 
-CardView::CardView(std::vector<PluginView> views, ReadFacts facts) : m_views(std::move(views)), m_facts(facts)
+CardView::CardView(std::vector<PluginView> views, ReadFacts facts) : CardView(std::move(views), std::move(facts), {}) {}
+
+CardView::CardView(std::vector<PluginView> views, ReadFacts facts, Supplement supplement)
+    : m_given(views), m_supplement(std::move(supplement)), m_views(std::move(views)), m_facts(std::move(facts))
 {
     std::erase_if(m_views, [](const PluginView& view) {
         return !view.plugin || (view.certificates.empty() && view.keys.empty() && view.pins.empty());
     });
     for (auto& view : m_views) {
         m_readViews.push_back({view.plugin->pluginId(), view.certificates.size(), view.keys.size(), view.pins.size()});
+    }
+    for (auto& view : m_views) {
 
         // A certificate without a body is nothing a caller can name or use.
         const auto bodiless = std::erase_if(
@@ -378,58 +353,118 @@ CardView::CardView(std::vector<PluginView> views, ReadFacts facts) : m_views(std
             }
         }
     }
+    // The card's view is the first plugin with data: a plugin before it was
+    // passed over with its one empty list, and none after it is read.
+    std::erase_if(m_views, [](const PluginView& view) {
+        return view.certificates.empty() && view.keys.empty() && view.pins.empty();
+    });
+    if (m_views.size() > 1) {
+        m_views.resize(1);
+    }
     resolvePins();
     resolveKeys();
     resolveCertificates();
 }
 
-void CardView::resolvePins()
-{
-    std::set<PinId> ids;
-    for (const auto& view : m_views) {
-        for (const auto& pin : view.pins) {
-            ids.insert(pin.id);
-        }
-    }
-    for (const auto& id : ids) {
-        // One record per plugin that lists the PIN, in priority order.
-        std::vector<std::pair<const PluginView*, const PinStatusEntry*>> listedBy;
-        bool twice = false;
-        for (const auto& view : m_views) {
-            const auto first = std::ranges::find(view.pins, id, &PinStatusEntry::id);
-            if (first == view.pins.end()) {
-                continue;
-            }
-            twice = twice || std::ranges::count(view.pins, id, &PinStatusEntry::id) > 1;
-            if (has(*view.plugin, CardCapabilities::PinManagement)) {
-                listedBy.emplace_back(&view, &*first);
-            }
-        }
-        if (listedBy.empty()) {
-            continue;
-        }
-        std::vector<Facts> facts;
-        std::vector<Knowledge> known;
-        for (const auto& [view, record] : listedBy) {
-            facts.push_back(factsOf(*record));
-            known.push_back({record->state != PinState::Unknown, record->recovery != PinRecovery::Unknown});
-        }
-        const auto& [view, record] = listedBy[deciding(known)];
-        PinEntry entry;
-        entry.resolved = ResolvedPin{*record, view->plugin};
-        if (twice) {
-            entry.refusal = PinRefusal::ListedTwice;
-        } else if (!allAgree(facts)) {
-            entry.refusal = PinRefusal::Disagreed;
-        }
-        m_pinTable.emplace(id, std::move(entry));
-    }
+namespace {
 
-    // The list: the PINs of the first plugin that lists any.
-    const auto listView = std::ranges::find_if(m_views, [](const PluginView& view) { return !view.pins.empty(); });
-    if (listView == m_views.end()) {
+// The one record @p list gives under @p id; none for none or two.
+template <typename Record, typename Id>
+[[nodiscard]] const Record* onlyOne(const std::optional<std::vector<Record>>& list, const Id& id)
+{
+    if (!list) {
+        return nullptr;
+    }
+    const Record* found = nullptr;
+    for (const auto& record : *list) {
+        if (record.id == id) {
+            if (found != nullptr) {
+                return nullptr;
+            }
+            found = &record;
+        }
+    }
+    return found;
+}
+
+// Whether @p pin offers no unblock: it is not an unblocking code, and it
+// cannot be unblocked here or how it is recovered is not known.
+[[nodiscard]] bool offersNoUnblock(const PinStatusEntry& pin)
+{
+    return pin.kind != LibreSCRS::Plugin::PinKind::Puk && (!pin.unblockable || pin.recovery == PinRecovery::Unknown);
+}
+
+} // namespace
+
+void CardView::supplementPin(PinEntry& entry) const
+{
+    const PinStatusEntry* added = onlyOne(m_supplement.pins, entry.resolved->record.id);
+    PinStatusEntry& pin = entry.resolved->record;
+    if (added == nullptr || !agree(factsOf(pin), factsOf(*added))) {
+        return; // a supplement that reads the PIN apart adds nothing
+    }
+    const auto& source = m_facts.supplementSource;
+    if (!pin.canChange && added->canChange) {
+        pin.canChange = true;
+        entry.resolved->changeBy = source;
+    }
+    // The way to recover the PIN is taken only with the unblock that goes by
+    // it: the view's own unblock never runs on what another plugin knows.
+    if (pin.state == PinState::Blocked && offersNoUnblock(pin) && added->unblockable &&
+        added->recovery != PinRecovery::Unknown) {
+        pin.unblockable = true;
+        pin.unblockedBy = added->unblockedBy;
+        pin.unblockStyle = added->unblockStyle;
+        pin.unblocksLeft = added->unblocksLeft;
+        pin.recovery = added->recovery;
+        if (!pin.blockedGuidance) {
+            pin.blockedGuidance = added->blockedGuidance;
+        }
+        entry.resolved->unblockBy = source;
+    }
+    if (pin.state == PinState::Transport && !pin.activatable && added->activatable) {
+        pin.activatable = true;
+        entry.resolved->activateBy = source;
+    }
+}
+
+void CardView::supplementKey(KeyEntry& entry) const
+{
+    const KeyData* added = onlyOne(m_supplement.keys, entry.record.id);
+    if (added == nullptr || !agree(factsOf(entry.record), factsOf(*added))) {
         return;
     }
+    if (entry.record.activationPending && !entry.record.activatable && added->activatable) {
+        entry.record.activatable = true;
+        entry.activateBy = m_facts.supplementSource;
+    }
+}
+
+void CardView::resolvePins()
+{
+    if (m_views.empty()) {
+        return;
+    }
+    const PluginView& view = m_views.front();
+    // A plugin that manages no PINs decides for none; its PINs are listed as
+    // it reads them.
+    if (has(*view.plugin, CardCapabilities::PinManagement)) {
+        for (const auto& record : view.pins) {
+            if (m_pinTable.contains(record.id)) {
+                continue;
+            }
+            PinEntry entry;
+            entry.resolved =
+                ResolvedPin{.record = record, .plugin = view.plugin, .changeBy = {}, .unblockBy = {}, .activateBy = {}};
+            if (std::ranges::count(view.pins, record.id, &PinStatusEntry::id) > 1) {
+                entry.refusal = PinRefusal::ListedTwice;
+            } else if (m_supplement.pinIds.contains(record.id)) {
+                supplementPin(entry);
+            }
+            m_pinTable.emplace(record.id, std::move(entry));
+        }
+    }
+
     // A PIN no mutation can reach is listed with none offered: the list
     // and the mutation give the one verdict.
     const auto offeringNothing = [](PinStatusEntry record) {
@@ -440,20 +475,14 @@ void CardView::resolvePins()
         record.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
         return record;
     };
-    for (const auto& listed : listView->pins) {
+    for (const auto& listed : view.pins) {
         const auto found = m_pinTable.find(listed.id);
         if (found == m_pinTable.end()) {
             m_pins.push_back(listed);
-            continue;
-        }
-        const auto& refusal = found->second.refusal;
-        if (refusal == PinRefusal::ListedTwice) {
-            // As listed, whichever plugin lists it twice: two records under
-            // one name, of which a mutation could not tell which it changes.
+        } else if (found->second.refusal == PinRefusal::ListedTwice) {
+            // Two records under one name, of which a mutation could not tell
+            // which it changes.
             m_pins.push_back(offeringNothing(listed));
-        } else if (refusal == PinRefusal::Disagreed) {
-            // Nothing is chosen between two readings.
-            m_pins.push_back(offeringNothing(found->second.resolved->record));
         } else {
             m_pins.push_back(found->second.resolved->record);
         }
@@ -462,79 +491,31 @@ void CardView::resolvePins()
 
 void CardView::resolveKeys()
 {
-    std::set<KeyId> ids;
-    for (const auto& view : m_views) {
-        for (const auto& key : view.keys) {
-            ids.insert(key.id);
-        }
+    if (m_views.empty()) {
+        return;
     }
-    for (const auto& id : ids) {
-        struct Described
-        {
-            std::size_t view;
-            const KeyData* record;
-        };
-        std::vector<Described> describedBy;
-        bool agreed = true;
-        bool pending = false;
-        for (std::size_t v = 0; v < m_views.size(); ++v) {
-            const auto& keys = m_views[v].keys;
-            const auto first = std::ranges::find(keys, id, &KeyData::id);
-            if (first == keys.end()) {
-                continue;
-            }
-            // One plugin describing two keys under one identity describes neither.
-            agreed = agreed && std::ranges::count(keys, id, &KeyData::id) == 1;
-            pending = pending || first->activationPending;
-            describedBy.push_back({v, &*first});
+    const PluginView& view = m_views.front();
+    for (const auto& record : view.keys) {
+        if (m_keyTable.contains(record.id)) {
+            continue;
         }
-        std::vector<Facts> facts;
-        for (const auto& described : describedBy) {
-            facts.push_back(factsOf(*described.record));
-            // A key under a PIN the plugins read differently is as undecided
-            // as the PIN.
-            if (described.record->protection == KeyProtection::Pin) {
-                const auto pin = m_pinTable.find(*described.record->pin);
-                agreed = agreed && (pin == m_pinTable.end() || pin->second.refusal != PinRefusal::Disagreed);
-            }
-        }
-        agreed = agreed && allAgree(facts);
-
-        // The plugins that may run an operation with the key: one that reads
-        // keys, and for a key under a PIN one that also presents PINs.
-        std::vector<Described> able;
-        std::vector<Knowledge> known;
-        for (const auto& described : describedBy) {
-            const KeyData& record = *described.record;
-            const CardPlugin& plugin = *m_views[described.view].plugin;
-            if (!has(plugin, CardCapabilities::PKI)) {
-                continue;
-            }
-            bool decidesThePin = false;
-            if (record.protection == KeyProtection::Pin) {
-                if (!has(plugin, CardCapabilities::PinManagement)) {
-                    continue;
-                }
-                const auto pin = m_pinTable.find(*record.pin);
-                decidesThePin =
-                    pin != m_pinTable.end() && pin->second.resolved->plugin == m_views[described.view].plugin;
-            } else if (record.protection != KeyProtection::None) {
-                continue;
-            }
-            able.push_back(described);
-            known.push_back(
-                {decidesThePin || record.protection == KeyProtection::None, pending && record.activationPending});
-        }
-
         KeyEntry entry;
-        entry.agreed = agreed;
-        const Described& from = able.empty() ? describedBy.front() : able[deciding(known)];
-        entry.record = *from.record;
-        entry.record.activationPending = pending;
-        if (!able.empty()) {
-            entry.plugin = m_views[from.view].plugin;
+        entry.record = record;
+        // One plugin describing two keys under one identity describes neither.
+        entry.agreed = std::ranges::count(view.keys, record.id, &KeyData::id) == 1;
+        // An operation with the key needs a plugin that reads keys, and for a
+        // key under a PIN one that also presents PINs.
+        const bool able =
+            has(*view.plugin, CardCapabilities::PKI) &&
+            (record.protection == KeyProtection::None ||
+             (record.protection == KeyProtection::Pin && has(*view.plugin, CardCapabilities::PinManagement)));
+        if (able) {
+            entry.plugin = view.plugin;
         }
-        m_keyTable.emplace(id, std::move(entry));
+        if (entry.agreed && m_supplement.keyIds.contains(record.id)) {
+            supplementKey(entry);
+        }
+        m_keyTable.emplace(record.id, std::move(entry));
     }
 }
 
@@ -556,34 +537,25 @@ void CardView::resolveCertificates()
             entry.certId = sha256Hex(certificate.derBytes);
             entry.listIndex = m_certificates.size();
 
-            // The verdict of every plugin that lists this certificate.
-            std::vector<Facts> verdicts;
-            bool twoKeysInOnePlugin = false;
-            for (const auto& view : m_views) {
-                std::optional<std::optional<KeyId>> verdict;
-                for (const auto& other : view.certificates) {
-                    if (other.derBytes != certificate.derBytes) {
-                        continue;
-                    }
-                    const std::optional<KeyId> names =
-                        LibreSCRS::Plugin::offersKey(other.pairing) ? other.key : std::nullopt;
-                    if (!verdict || !verdict->has_value()) {
-                        verdict = names;
-                    } else if (names && *names != **verdict) {
-                        twoKeysInOnePlugin = true;
-                    }
+            // The key the view names for the certificate; two keys named for
+            // it are no answer.
+            std::optional<KeyId> key;
+            bool twoKeys = false;
+            for (const auto& other : listView->certificates) {
+                if (other.derBytes != certificate.derBytes || !LibreSCRS::Plugin::offersKey(other.pairing) ||
+                    !other.key) {
+                    continue;
                 }
-                if (verdict) {
-                    verdicts.push_back(factsOf(*verdict));
+                if (key && *key != *other.key) {
+                    twoKeys = true;
                 }
+                key = key ? key : other.key;
             }
-            const std::optional<KeyId>& named = *verdicts.front().pairedKey;
-            const bool sameKeyEverywhere = !twoKeysInOnePlugin && allAgree(verdicts);
-            // What the first plugin's verdict is, is not what decides: with
-            // two verdicts there is none.
-            std::optional<KeyId> key = sameKeyEverywhere ? named : std::nullopt;
+            if (twoKeys) {
+                key.reset();
+            }
             const auto described = key ? m_keyTable.find(*key) : m_keyTable.end();
-            if (!sameKeyEverywhere) {
+            if (twoKeys) {
                 entry.key = std::unexpected(KeyRefusal::Ambiguous);
             } else if (!key || described == m_keyTable.end()) {
                 entry.key = std::unexpected(KeyRefusal::NotFound);
@@ -610,9 +582,11 @@ void CardView::resolveCertificates()
             const auto described = m_keyTable.find(key.id);
             ListedKey listed{.record = described != m_keyTable.end() ? described->second.record : key,
                              .offered = offered.contains(key.id),
-                             .plugin = nullptr};
+                             .plugin = nullptr,
+                             .activateBy = nullptr};
             if (described != m_keyTable.end() && described->second.agreed) {
                 listed.plugin = described->second.plugin;
+                listed.activateBy = described->second.activateBy;
             }
             m_keys.push_back(std::move(listed));
         }
@@ -628,6 +602,7 @@ std::expected<ResolvedKey, KeyRefusal> CardView::resolved(const CertEntry& entry
     ResolvedKey out;
     out.record = key.record;
     out.plugin = key.plugin;
+    out.activateBy = key.activateBy;
     out.certificate = m_certificates[entry.listIndex].certificate;
     out.cardCertificates = m_views[*m_certificateListView].certificates;
     return out;
@@ -681,6 +656,155 @@ std::optional<KeyData> CardView::describedKey(const KeyId& key) const
         return std::nullopt;
     }
     return found->second.record;
+}
+
+namespace {
+
+// Whether @p pin, as the card's view gives it, offers a step short: no
+// change (an unblocking code included), no unblock of a blocked PIN, no
+// activation of a transport PIN.
+[[nodiscard]] bool offersAStepShort(const PinStatusEntry& pin)
+{
+    return !pin.canChange || (pin.state == PinState::Blocked && offersNoUnblock(pin)) ||
+           (pin.state == PinState::Transport && !pin.activatable);
+}
+
+} // namespace
+
+std::shared_ptr<const CardView> CardView::supplemented(Supplement supplement,
+                                                       LibreSCRS::SmartCard::CardSession& session) const
+{
+    ReadFacts facts = m_facts;
+    if (session.carriesSecureMessaging()) {
+        // The source raised a channel: nothing it said is used, and nothing
+        // more is read.
+        LibreSCRS::log::trace(
+            LibreSCRS::log::TraceChannel::Sign,
+            std::format("card-view: {} raised a channel; nothing is added", m_facts.supplementSource->pluginId()));
+        facts.underSecureMessagingRules = true;
+        facts.supplementSource.reset();
+        return std::shared_ptr<const CardView>(new CardView(m_given, std::move(facts), {}));
+    }
+    if (LibreSCRS::log::traceEnabled(LibreSCRS::log::TraceChannel::Sign)) {
+        LibreSCRS::log::trace(LibreSCRS::log::TraceChannel::Sign,
+                              std::format("card-view: {} supplements {} PIN(s) and {} key(s)",
+                                          m_facts.supplementSource->pluginId(), supplement.pinIds.size(),
+                                          supplement.keyIds.size()));
+    }
+    return std::shared_ptr<const CardView>(new CardView(m_given, std::move(facts), std::move(supplement)));
+}
+
+std::shared_ptr<const CardView> CardView::supplementFor(const PinId& pin, LibreSCRS::SmartCard::CardSession& session,
+                                                        const LibreSCRS::CancelToken& token) const
+{
+    const auto& source = m_facts.supplementSource;
+    if (m_facts.underSecureMessagingRules || !source || token.isCancelled() || m_supplement.pinIds.contains(pin)) {
+        return nullptr;
+    }
+    const auto found = m_pinTable.find(pin);
+    if (found == m_pinTable.end() || found->second.refusal || !offersAStepShort(found->second.resolved->record)) {
+        return nullptr;
+    }
+    Supplement next = m_supplement;
+    if (!next.pins) {
+        next.pins = guarded(*source, "getPINList", [&] { return source->getPINList(session); });
+    }
+    next.pinIds.insert(pin);
+    return supplemented(std::move(next), session);
+}
+
+std::shared_ptr<const CardView> CardView::supplementFor(const KeyId& key, LibreSCRS::SmartCard::CardSession& session,
+                                                        const LibreSCRS::CancelToken& token) const
+{
+    const auto& source = m_facts.supplementSource;
+    if (m_facts.underSecureMessagingRules || !source || token.isCancelled() || m_supplement.keyIds.contains(key)) {
+        return nullptr;
+    }
+    const auto found = m_keyTable.find(key);
+    if (found == m_keyTable.end() || !found->second.agreed) {
+        return nullptr;
+    }
+    const KeyData& record = found->second.record;
+    // Only a plugin that reads keys is asked for them.
+    if (!record.activationPending || record.activatable || !has(*source, CardCapabilities::PKI)) {
+        return nullptr;
+    }
+    Supplement next = m_supplement;
+    if (!next.keys) {
+        next.keys = guarded(*source, "readKeys", [&] { return source->readKeys(session); });
+    }
+    next.keyIds.insert(key);
+    return supplemented(std::move(next), session);
+}
+
+namespace {
+
+// @p view with what its supplement source offers for @p pins, then @p keys.
+std::shared_ptr<const CardView> supplemented(std::shared_ptr<const CardView> view, const std::vector<PinId>& pins,
+                                             const std::vector<KeyId>& keys, LibreSCRS::SmartCard::CardSession& session,
+                                             const LibreSCRS::CancelToken& token)
+{
+    for (const auto& pin : pins) {
+        if (auto next = view->supplementFor(pin, session, token)) {
+            view = std::move(next);
+        }
+    }
+    for (const auto& key : keys) {
+        if (auto next = view->supplementFor(key, session, token)) {
+            view = std::move(next);
+        }
+    }
+    return view;
+}
+
+} // namespace
+
+std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
+                                                LibreSCRS::SmartCard::CardSession& session,
+                                                const LibreSCRS::CancelToken& token)
+{
+    if (!view) {
+        return view;
+    }
+    std::vector<PinId> pins;
+    for (const auto& pin : view->pins()) {
+        pins.push_back(pin.id);
+    }
+    std::vector<KeyId> keys;
+    for (const auto& key : view->keys()) {
+        keys.push_back(key.record.id);
+    }
+    return supplemented(std::move(view), pins, keys, session, token);
+}
+
+std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
+                                                LibreSCRS::SmartCard::CardSession& session,
+                                                const LibreSCRS::CancelToken& token, const KeyId& onlyKey)
+{
+    if (!view) {
+        return view;
+    }
+    std::vector<PinId> pins;
+    if (const auto key = view->describedKey(onlyKey); key && key->pin) {
+        pins.push_back(*key->pin);
+    }
+    return supplemented(std::move(view), pins, {onlyKey}, session, token);
+}
+
+std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
+                                                LibreSCRS::SmartCard::CardSession& session,
+                                                const LibreSCRS::CancelToken& token, const PinId& onlyPin)
+{
+    if (!view) {
+        return view;
+    }
+    std::vector<KeyId> keys;
+    for (const auto& key : view->keys()) {
+        if (key.record.pin == onlyPin) {
+            keys.push_back(key.record.id);
+        }
+    }
+    return supplemented(std::move(view), {onlyPin}, keys, session, token);
 }
 
 } // namespace LibreSCRS::Agent::Operations

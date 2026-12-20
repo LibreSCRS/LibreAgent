@@ -194,11 +194,11 @@ TEST(LmSeamsRouting, NoCandidateOwnsCertIdYieldsNullopt)
     EXPECT_EQ(unresolvedKeyOutcome(sel.error()).status, SignOutcome::Status::KeyNotFound);
 }
 
-// A certificate whose plugin does not describe the key it names: the key is
-// the record of the plugin that does, and the operation goes through that
-// plugin -- the view of the card is one, whichever plugin listed the
-// certificate first.
-TEST(LmSeamsRouting, AKeyOnlyAnotherPluginDescribesIsUsedThroughThatPlugin)
+// A certificate whose plugin does not describe the key it names: the card's
+// view is that plugin, and the plugin after it is not read to find the key.
+// The key is not offered; an operation does not reach for a plugin the view is
+// not.
+TEST(LmSeamsRouting, AKeyOnlyAPluginAfterTheCardsViewDescribesIsNotOffered)
 {
     const std::vector<std::uint8_t> der{0x6C, 0x6D};
     auto owner = mkStub("plugin-owner", {certWithDer(der, 0x10)});
@@ -208,9 +208,16 @@ TEST(LmSeamsRouting, AKeyOnlyAnotherPluginDescribesIsUsedThroughThatPlugin)
     auto session = detachedSession();
 
     auto sel = viewOf(candidates, session)->resolveByCert(sha256Hex(der));
-    ASSERT_TRUE(sel.has_value());
-    EXPECT_EQ(sel->plugin->pluginId(), "plugin-other");
-    EXPECT_EQ(sel->record.id, keyNamed(0x10));
+    ASSERT_FALSE(sel.has_value());
+    EXPECT_EQ(sel.error(), KeyRefusal::NotFound);
+
+    // With the plugins the other way round, the one that describes the key
+    // is the card's view, and the key is used through it.
+    CandidateList reversed{other, owner};
+    auto through = viewOf(reversed, session)->resolveByCert(sha256Hex(der));
+    ASSERT_TRUE(through.has_value());
+    EXPECT_EQ(through->plugin->pluginId(), "plugin-other");
+    EXPECT_EQ(through->record.id, keyNamed(0x10));
 }
 
 // --- LmSigner::sign: one read of the card per signature -----------------
@@ -356,9 +363,10 @@ TEST(LmCertReaderRouting, UnderSecureMessagingAKeyOnlyAMismatchedCertificateName
     }
 }
 
-// The production card-view source: a listing of certificates from a card of
-// one plugin asks it for its certificates and keys only; an operation with a
-// key and a listing of PINs ask it for every list.
+// The production card-view source: a listing of certificates asks the card's
+// view for its certificates and keys only; an operation with a key and a
+// listing of PINs ask it for every list. A plugin after the card's view is not
+// asked.
 TEST(LmCardViewSourceRouting, OnlyTheCertificateListingOfOnePluginLeavesOutItsPins)
 {
     namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
@@ -385,10 +393,8 @@ TEST(LmCardViewSourceRouting, OnlyTheCertificateListingOfOnePluginLeavesOutItsPi
     {
         const auto s = Scenarios::twoPluginsAgree();
         (void)source.readForCertificateListing(s.session, s.candidates(), noSecret, LibreSCRS::CancelToken{});
-        const std::vector everyList{Entry::ReadCertificates, Entry::ReadKeys, Entry::GetPinList};
-        std::vector<Entry> expected = everyList;
-        expected.insert(expected.end(), everyList.begin(), everyList.end());
-        EXPECT_EQ(s.card->log.entries(), expected) << "two plugins: their PINs are read";
+        EXPECT_EQ(s.card->log.entries(), (std::vector{Entry::ReadCertificates, Entry::ReadKeys}))
+            << "two plugins: the card's view alone, and no PIN";
     }
 }
 
