@@ -394,15 +394,28 @@ void OperationManager::workerLoop(ReaderWorker& worker, std::stop_token st)
             }
             continue;
         }
-        // 3. A queued op always goes before the background slot.
+        // 3. A queued op always goes before the background slot. An op that
+        //    worked with the card (a successful acquire on the holder) pushes
+        //    the slot to a full settle after it ends, so the background read
+        //    starts only once the user has been idle; one that never opened
+        //    the card (a cache hit) leaves it where it was. Same clock as the
+        //    due time; the holder is read on this thread only.
         if (!worker.queue.empty()) {
             auto op = std::move(worker.queue.front());
             worker.queue.pop_front();
             worker.inFlight = op.get();
             ++worker.runSeq;
             lock.unlock();
+            const std::uint64_t acquiresBefore = worker.holder ? worker.holder->acquireCount() : 0;
             if (runAndHandOff(worker, std::move(op))) {
                 return;
+            }
+            if (worker.holder && worker.holder->acquireCount() != acquiresBefore) {
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard relock(worker.mutex);
+                if (worker.background) {
+                    worker.backgroundDue = std::max(worker.backgroundDue, now + worker.backgroundSettle);
+                }
             }
             continue;
         }
@@ -564,6 +577,7 @@ void OperationManager::installBackground(std::shared_ptr<ReaderWorker> worker, s
         } else {
             discarded = std::exchange(worker->background, std::move(op));
             worker->backgroundDue = std::chrono::steady_clock::now() + settle;
+            worker->backgroundSettle = settle;
             ++worker->backgroundRequests;
             worker->cv.notify_all();
         }

@@ -134,6 +134,18 @@ public:
     ///        missed sweep; the next one retries. Worker-thread only.
     void sweep(bool holdWanted) noexcept;
 
+    /// @brief How many times acquire() has succeeded on this holder: a session
+    ///        handed out, new or reused. A failed open is not counted -- the
+    ///        card was not used. The worker compares it before and after an
+    ///        operation to tell whether that operation worked with the card.
+    ///        Read only on the worker thread, like every other method here, so
+    ///        it needs no atomic.
+    /// @since 5.0
+    [[nodiscard]] std::uint64_t acquireCount() const noexcept
+    {
+        return m_acquires;
+    }
+
     /// @brief Test seam: whether a power hold is currently held.
     [[nodiscard]] bool hasHoldForTest() const noexcept
     {
@@ -169,6 +181,7 @@ private:
     std::optional<LibreSCRS::Auth::PreReadAuthMethod> m_preReadAuth; // memoized per held session
     Clock m_clock;
     std::chrono::steady_clock::time_point m_lastUsed{}; // stamped on every acquire
+    std::uint64_t m_acquires{0};                        // successful acquire() calls (acquireCount)
     // Power hold (see acquireHold): the same connection as m_session, parked
     // with no secrets while no operation uses it. Never both set; never
     // resolved or handed out while parked here.

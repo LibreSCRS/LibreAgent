@@ -304,6 +304,7 @@ class CardAdaptor : public QDBusAbstractAdaptor
     Q_PROPERTY(QString PreReadAuthMethod READ preReadAuthMethod)
     Q_PROPERTY(QString CardType READ cardType)
     Q_PROPERTY(QString Atr READ atr)
+    Q_PROPERTY(QString Resolution READ resolution)
 public:
     CardAdaptor(QObject* parent, FakeAgent* agent, uint capabilities, QDBusObjectPath reader, QString preReadAuth,
                 QString cardType = {}, QString atrHex = {});
@@ -312,9 +313,13 @@ public:
     [[nodiscard]] QString preReadAuthMethod() const;
     [[nodiscard]] QString cardType() const;
     [[nodiscard]] QString atr() const;
+    /// @brief Card1.Resolution: "resolving", "resolved", or empty (an agent
+    ///        predating the property; GetAll still reports it, as "").
+    [[nodiscard]] QString resolution() const;
     void setCapabilities(uint v);
     void setPreReadAuthMethod(QString v);
     void setCardType(QString v);
+    void setResolution(QString v);
 
 public Q_SLOTS:
     QDBusObjectPath ReadIdentity();
@@ -354,6 +359,7 @@ private:
     QString m_preReadAuth;
     QString m_cardType;
     QString m_atrHex;
+    QString m_resolution;
 };
 
 /// @brief Credentials1 adaptor; parented to the same `ContextObject` as
@@ -661,6 +667,10 @@ public:
         // "agent predating this surface" absence case.
         QString cardType;
         QString atrHex;
+        /// Card1.Resolution the initial card carries ("resolving" / "resolved").
+        /// Empty (default) models an agent predating the property: the
+        /// discovery snapshot and InterfacesAdded leave it out.
+        QString resolution;
         /// The Phase property a running operation reports (4 = Reading, 8 =
         /// Queued): a phase the agent was already in when the client subscribed.
         uint initialPhase = 4;
@@ -1021,6 +1031,10 @@ public:
     ///        emitCardCapabilitiesChanged's pattern.
     void emitCardTypeChanged(const QString& cardType);
 
+    /// @brief Change the card's Resolution and emit a Properties.PropertiesChanged
+    ///        carrying the FULL new value, mirroring emitCardTypeChanged's pattern.
+    void emitCardResolutionChanged(const QString& resolution);
+
     /// @brief Change the card's Capabilities and emit a PropertiesChanged that
     ///        marks the property `invalidated` (empty `changed`), forcing the
     ///        client onto its single-GetAll fallback path.
@@ -1030,6 +1044,11 @@ public:
     ///        client-vs-agent capability desync, so the Credentials1 entry gate
     ///        can refuse a client whose cached caps still advertise the bit.
     void setCardCapabilitiesSilently(uint capabilities);
+
+    /// @brief Change the card's Resolution WITHOUT any signal -- a transition
+    ///        the client never heard: sent before it subscribed, or lost. Only
+    ///        a fresh read (GetAll, GetManagedObjects) can reveal it.
+    void setCardResolutionSilently(const QString& resolution);
 
     /// @brief How many Operation1.Cancel calls reached minted operations so far
     ///        — the observable seam for "an abandoned op was cancelled

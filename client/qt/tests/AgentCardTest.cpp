@@ -1461,3 +1461,134 @@ TEST(AgentCard, ManagePinIgnoresActivateKeyOptionOutsideActivatePin)
     expectStarted(
         op, "activateKey is not applicable to Change; it must not be sent, so this mutation still starts normally");
 }
+
+namespace {
+// How many cardChanged(@p id) the client reported.
+[[nodiscard]] int cardChangedFor(const QSignalSpy& spy, const QString& id)
+{
+    return static_cast<int>(
+        std::count_if(spy.begin(), spy.end(), [&id](const QList<QVariant>& args) { return args.value(0) == id; }));
+}
+} // namespace
+
+// Resolution follows the agent: "resolving" while it recognises the card, then
+// "resolved" once PropertiesChanged says so.
+TEST(AgentCard, IsResolvingFollowsTheProperty)
+{
+    FakeAgent::Config cfg;
+    cfg.resolution = QStringLiteral("resolving");
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    ASSERT_NE(card, nullptr);
+    EXPECT_TRUE(card->isResolving()) << "the discovery snapshot says the card is still being resolved";
+
+    h.emitCardResolutionChanged(QStringLiteral("resolved"));
+    EXPECT_TRUE(waitFor([&]() { return !card->isResolving(); })) << "the resolved card must stop resolving";
+}
+
+// An agent predating the property publishes only resolved cards: no property,
+// or one this build does not know, is resolved.
+TEST(AgentCard, OldAgentWithoutPropertyIsResolved)
+{
+    FakeAgent::Config cfg;
+    cfg.capabilities = Cap::IdentityData;
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    ASSERT_NE(card, nullptr);
+    QSignalSpy endedSpy(card, &AgentCard::resolutionEnded);
+    EXPECT_FALSE(card->isResolving());
+
+    h.emitCardResolutionChanged(QStringLiteral("a-later-state"));
+    h.emitCardCapabilitiesChanged(Cap::IdentityData | Cap::Pki);
+    ASSERT_TRUE(waitFor([&]() { return capabilityBits(card->capabilities()) == (Cap::IdentityData | Cap::Pki); }));
+    EXPECT_FALSE(card->isResolving()) << "a value this build does not name reads as resolved";
+    EXPECT_EQ(endedSpy.count(), 0) << "a card that never resolved cannot end resolving";
+}
+
+// The end of resolution is reported once, by the card and as the client's
+// cardChanged(cardId); a later change of another property reports neither.
+TEST(AgentCard, ResolutionEndedFiresOnceAndTheClientReportsTheCard)
+{
+    FakeAgent::Config cfg;
+    cfg.resolution = QStringLiteral("resolving");
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    ASSERT_NE(card, nullptr);
+    QSignalSpy endedSpy(card, &AgentCard::resolutionEnded);
+    QSignalSpy cardChangedSpy(client.get(), &AgentClient::cardChanged);
+
+    h.emitCardResolutionChanged(QStringLiteral("resolved"));
+    EXPECT_TRUE(waitFor([&]() { return endedSpy.count() >= 1; })) << "the end of resolution was never reported";
+    EXPECT_EQ(endedSpy.count(), 1);
+    EXPECT_EQ(cardChangedFor(cardChangedSpy, h.cardPath()), 1) << "the client must report the card once";
+
+    const auto next = static_cast<unsigned>(Cap::IdentityData | Cap::Pki);
+    h.emitCardCapabilitiesChanged(next);
+    ASSERT_TRUE(waitFor([&]() { return capabilityBits(card->capabilities()) == next; }));
+    EXPECT_EQ(endedSpy.count(), 1) << "another property's change is not the end of resolution";
+    EXPECT_EQ(cardChangedFor(cardChangedSpy, h.cardPath()), 1);
+}
+
+// The agent can end resolution before this client has subscribed to the card:
+// its PropertiesChanged then never arrives. The card announced as resolving
+// reads its properties once more, sees the end, and reports it once.
+TEST(AgentCard, ATransitionSentBeforeTheSubscriptionIsStillSeen)
+{
+    FakeAgent::Config cfg;
+    cfg.hasCard = false; // the card arrives after discovery
+    cfg.resolution = QStringLiteral("resolving");
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    ASSERT_EQ(client->card(h.cardPath()), nullptr);
+    QSignalSpy cardChangedSpy(client.get(), &AgentClient::cardChanged);
+
+    // Both run on the agent's thread while this one is blocked: InterfacesAdded
+    // announces "resolving", and the end follows with no signal at all.
+    h.setCardPresent(true);
+    h.setCardResolutionSilently(QStringLiteral("resolved"));
+
+    ASSERT_TRUE(waitFor([&]() { return client->card(h.cardPath()) != nullptr; }));
+    AgentCard* card = client->card(h.cardPath());
+    QSignalSpy endedSpy(card, &AgentCard::resolutionEnded);
+    EXPECT_TRUE(waitFor([&]() { return endedSpy.count() >= 1; })) << "the transition before the subscription was lost";
+    EXPECT_FALSE(card->isResolving());
+    EXPECT_EQ(endedSpy.count(), 1);
+    // One cardChanged when the card was added, one when its resolution ended.
+    EXPECT_EQ(cardChangedFor(cardChangedSpy, h.cardPath()), 2);
+}
+
+// The read after the first prime can fail: the agent is slow or the call times
+// out. A card that still reads "resolving" then asks again, a bounded number of
+// times, so one lost read does not leave it resolving until the next change.
+TEST(AgentCard, AFailedReadAfterThePrimeIsAskedAgain)
+{
+    FakeAgent::Config cfg;
+    cfg.resolution = QStringLiteral("resolving");
+    cfg.wedgeCardProperties = true; // the first read never answers and times out
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    ASSERT_NE(card, nullptr);
+    ASSERT_TRUE(card->isResolving());
+    QSignalSpy endedSpy(card, &AgentCard::resolutionEnded);
+
+    // The prime's read is wedged. Every read after it is answered: the agent
+    // has resolved the card meanwhile, without a signal the client saw.
+    ASSERT_TRUE(waitFor([&]() { return h.cardGetAllCallCount() >= 1; }));
+    h.scriptCardGetAll(0, QVariantMap{{QStringLiteral("Resolution"), QStringLiteral("resolved")},
+                                      {QStringLiteral("Capabilities"), static_cast<unsigned>(Cap::Pki)}});
+
+    EXPECT_TRUE(waitFor([&]() { return endedSpy.count() >= 1; }, kDefaultCallTimeoutMs + 4000))
+        << "a failed read after the prime was never asked again";
+    EXPECT_FALSE(card->isResolving());
+    EXPECT_EQ(endedSpy.count(), 1);
+    EXPECT_EQ(h.cardGetAllCallCount(), 2) << "one failed read is followed by exactly one more";
+}

@@ -62,32 +62,33 @@ TEST(AgentCapabilities, BitValuesMirrorTheWireContract)
 TEST(AgentCapabilities, ResolveCardStateNotPresentIsNoCard)
 {
     // Capabilities / preAuth are irrelevant when no card is present.
-    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::None, false, false), UiState::NoCard);
-    EXPECT_EQ(resolveCardState(Cap::Pki, PreReadAuth::Can, false, true), UiState::NoCard);
-    EXPECT_EQ(resolveCardState(0u, PreReadAuth::Mrz, false, false), UiState::NoCard);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::None, false, false, false), UiState::NoCard);
+    EXPECT_EQ(resolveCardState(Cap::Pki, PreReadAuth::Can, false, true, false), UiState::NoCard);
+    EXPECT_EQ(resolveCardState(0u, PreReadAuth::Mrz, false, false, false), UiState::NoCard);
 }
 
 TEST(AgentCapabilities, ResolveCardStatePreAuthLatch)
 {
     // A pre-read unlock is required and identity has not been read yet ->
     // PreAuthRequired, regardless of the capability grouping.
-    EXPECT_EQ(resolveCardState(Cap::IdentityData, PreReadAuth::Can, true, false), UiState::PreAuthRequired);
-    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::Mrz, true, false), UiState::PreAuthRequired);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData, PreReadAuth::Can, true, false, false), UiState::PreAuthRequired);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::Mrz, true, false, false),
+              UiState::PreAuthRequired);
 
     // Once identity has been read the latch clears and we fall through to the
     // coarse grouping.
-    EXPECT_EQ(resolveCardState(Cap::IdentityData, PreReadAuth::Can, true, true), UiState::IdentityOnly);
-    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::Mrz, true, true), UiState::Hybrid);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData, PreReadAuth::Can, true, true, false), UiState::IdentityOnly);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::Mrz, true, true, false), UiState::Hybrid);
 }
 
 TEST(AgentCapabilities, ResolveCardStateGroupingWhenNoPreAuth)
 {
     // present, PreReadAuth::None -> the uiStateFor grouping (identityRead is
     // irrelevant without a pre-auth latch).
-    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::None, true, false), UiState::Hybrid);
-    EXPECT_EQ(resolveCardState(Cap::IdentityData, PreReadAuth::None, true, false), UiState::IdentityOnly);
-    EXPECT_EQ(resolveCardState(Cap::Pki, PreReadAuth::None, true, false), UiState::PkiOnly);
-    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::EmrtdCrypto, PreReadAuth::None, true, false),
+    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::None, true, false, false), UiState::Hybrid);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData, PreReadAuth::None, true, false, false), UiState::IdentityOnly);
+    EXPECT_EQ(resolveCardState(Cap::Pki, PreReadAuth::None, true, false, false), UiState::PkiOnly);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::EmrtdCrypto, PreReadAuth::None, true, false, false),
               UiState::IdentityOnly);
 }
 
@@ -96,10 +97,11 @@ TEST(AgentCapabilities, ResolveCardStateEmptyIsUnknownAncillaryIsError)
     // Empty capability set on a present card = no plugin matched -> UnknownCard
     // (a calm, distinct state). Ancillary-only sets (Emrtd/PinManagement without
     // IdentityData or PKI) have no user surface and remain Error.
-    EXPECT_EQ(resolveCardState(0u, PreReadAuth::None, true, false), UiState::UnknownCard);
-    EXPECT_EQ(resolveCardState(Cap::EmrtdCrypto, PreReadAuth::None, true, false), UiState::Error);
-    EXPECT_EQ(resolveCardState(Cap::PinManagement, PreReadAuth::None, true, false), UiState::Error);
-    EXPECT_EQ(resolveCardState(Cap::EmrtdCrypto | Cap::PinManagement, PreReadAuth::None, true, true), UiState::Error);
+    EXPECT_EQ(resolveCardState(0u, PreReadAuth::None, true, false, false), UiState::UnknownCard);
+    EXPECT_EQ(resolveCardState(Cap::EmrtdCrypto, PreReadAuth::None, true, false, false), UiState::Error);
+    EXPECT_EQ(resolveCardState(Cap::PinManagement, PreReadAuth::None, true, false, false), UiState::Error);
+    EXPECT_EQ(resolveCardState(Cap::EmrtdCrypto | Cap::PinManagement, PreReadAuth::None, true, true, false),
+              UiState::Error);
 }
 
 // ---- token vocabulary (new in the lift: the public API speaks tokens) ---------
@@ -158,4 +160,16 @@ TEST(AgentCapabilityTokens, AnUnknownMethodRequiresAnUnlock)
     EXPECT_TRUE(preReadUnlockRequired(u"Can"));
     EXPECT_TRUE(preReadUnlockRequired(u"SomethingFuture"));
     EXPECT_TRUE(preReadUnlockRequired(u"Unknown3"));
+}
+
+// A card the agent is still recognising has Capabilities 0, which would read as
+// an unrecognised card. While it resolves it is Resolving, whatever else it
+// reports -- the pre-read latch included; absent, it is still no card.
+TEST(AgentCapabilities, ResolvingIsNeverUnknownCard)
+{
+    EXPECT_EQ(resolveCardState(0u, PreReadAuth::None, true, false, true), UiState::Resolving);
+    EXPECT_EQ(resolveCardState(0u, PreReadAuth::Can, true, false, true), UiState::Resolving);
+    EXPECT_EQ(resolveCardState(Cap::IdentityData | Cap::Pki, PreReadAuth::Mrz, true, false, true), UiState::Resolving);
+    EXPECT_EQ(resolveCardState(0u, PreReadAuth::None, false, false, true), UiState::NoCard);
+    EXPECT_EQ(resolveCardState(0u, PreReadAuth::None, true, false, false), UiState::UnknownCard);
 }

@@ -221,6 +221,12 @@ public:
         runOnThread(m_context, [this, cardType]() { m_agent->emitCardTypeChanged(cardType); });
     }
 
+    /// @brief Emit a PropertiesChanged carrying the full new Resolution value.
+    void emitCardResolutionChanged(const QString& resolution)
+    {
+        runOnThread(m_context, [this, resolution]() { m_agent->emitCardResolutionChanged(resolution); });
+    }
+
     /// @brief Relabel the initial reader: Reader1 PropertiesChanged carrying
     ///        Model and Interface together.
     void emitReaderRelabelled(const QString& model, const QString& interfaceToken)
@@ -241,6 +247,13 @@ public:
     void setCardCapabilitiesSilently(unsigned capabilities)
     {
         runOnThread(m_context, [this, capabilities]() { m_agent->setCardCapabilitiesSilently(capabilities); });
+    }
+
+    /// @brief Change the card's Resolution WITHOUT any signal (a transition the
+    ///        client never heard).
+    void setCardResolutionSilently(const QString& resolution)
+    {
+        runOnThread(m_context, [this, resolution]() { m_agent->setCardResolutionSilently(resolution); });
     }
 
     /// @brief Re-emit InterfacesAdded for the existing card path with new caps.

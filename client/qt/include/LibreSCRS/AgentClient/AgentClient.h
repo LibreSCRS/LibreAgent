@@ -418,13 +418,18 @@ Q_SIGNALS:
     ///        added or removed, including as the reconcile outcome of
     ///        `refreshDiscovery()` (fired even when a re-scan finds nothing
     ///        new, so consumers always recompute after asking). Contrast
-    ///        `cardChanged()`, which fires for a property change on an
-    ///        object already in the roster. Re-fetch `readers()` on this
+    ///        `cardChanged()`, which fires for a reader's property change and,
+    ///        for a card, on its appearance, its removal and the end of its
+    ///        resolution -- not on every change of a card property (follow
+    ///        `AgentCard::changed()` for that). Re-fetch `readers()` on this
     ///        signal rather than diffing incrementally.
     void readersChanged();
     /// @brief The card situation behind one registry object changed: a card
-    ///        appeared/vanished (@p objectId is the card id) or a reader's
+    ///        appeared/vanished or a card's resolution ended (@p objectId is
+    ///        the card id; see `AgentCard::resolutionEnded()`), or a reader's
     ///        tracked properties changed (@p objectId is the reader id).
+    ///        During a `refreshDiscovery()` the end of a card's resolution can
+    ///        be reported before that pass's `readersChanged()`.
     void cardChanged(const QString& objectId);
     /// @brief One agent setting changed — from THIS client's own
     ///        `setConfigValue()`/`resetConfigValue()`, from another client's,

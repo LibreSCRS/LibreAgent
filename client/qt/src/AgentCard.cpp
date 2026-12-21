@@ -11,11 +11,17 @@
 #include "dbus/ErrorNameMap.h" // transport-neutral short-name -> SeamError classification (see its file comment)
 
 #include <QLoggingCategory>
+#include <QTimer>
 
 namespace LibreSCRS::AgentClient {
 
 namespace {
 Q_LOGGING_CATEGORY(lcAgentCard, "librescrs.agentclient.card")
+
+// A failed read after the first prime is asked again this many times while the
+// card still reads "resolving", after a wait that starts here and doubles.
+constexpr int kResolvingRereads = 3;
+constexpr int kResolvingRereadFirstWaitMs = 250;
 
 QString tokenString(std::string_view token)
 {
@@ -63,7 +69,12 @@ QVariantMap signOptionsMap(const SignOptions& options)
 
 // Live-proxy property discipline identical to AgentReader's (see the comment
 // there): no ctor full fetch, direct apply of changed subsets, one superseding
-// asynchronous refresh for invalidated properties, generation-guarded.
+// asynchronous refresh for invalidated properties, generation-guarded -- plus
+// a refresh when the first prime still reads "resolving". The agent exports
+// the card before this proxy subscribes to it, so the PropertiesChanged that
+// ends resolution can precede the match rule and never arrive; reading the
+// properties after subscribing catches it. A read that fails while the card
+// still reads "resolving" is asked again, kResolvingRereads times at most.
 struct AgentCard::Private final : public PropertyListener
 {
     AgentCard* q;
@@ -83,12 +94,29 @@ struct AgentCard::Private final : public PropertyListener
     // Empty until known (see AgentCard::cardType()'s doc comment).
     QString cardType;
     QString atrHex;
+    // Card1.Resolution is "resolving". Absent or any other value is resolved:
+    // an agent predating the property publishes resolved cards only.
+    bool resolving = false;
+    // primeFrom has run once: the first prime is the one that may refresh.
+    bool primed = false;
+    // Reads still allowed after a failed one while the card reads "resolving".
+    int rereadsLeft = 0;
+    QTimer rereadTimer;
 
-    Private(AgentCard* owner, TransportSeam* t, QString objectId) : q(owner), transport(t), id(std::move(objectId)) {}
+    Private(AgentCard* owner, TransportSeam* t, QString objectId) : q(owner), transport(t), id(std::move(objectId))
+    {
+        rereadTimer.setSingleShot(true);
+        QObject::connect(&rereadTimer, &QTimer::timeout, q, [this]() { refreshAll(); });
+    }
 
-    /// @returns whether CardType (specifically) moved, so the caller can fire
-    ///          the dedicated `cardTypeChanged()` signal alongside `changed()`.
-    bool applyProps(const QVariantMap& props)
+    /// What one apply moved, for the dedicated signals beside `changed()`.
+    struct Applied
+    {
+        bool cardTypeMoved = false;
+        bool resolutionEnded = false; ///< was resolving, is not any more
+    };
+
+    Applied applyProps(const QVariantMap& props)
     {
         if (props.contains(QStringLiteral("Capabilities"))) {
             capabilities = props.value(QStringLiteral("Capabilities")).toUInt();
@@ -99,16 +127,36 @@ struct AgentCard::Private final : public PropertyListener
         if (props.contains(QStringLiteral("Reader"))) {
             readerId = props.value(QStringLiteral("Reader")).toString();
         }
-        bool cardTypeMoved = false;
+        Applied applied;
         if (props.contains(QStringLiteral("CardType"))) {
             const QString newCardType = props.value(QStringLiteral("CardType")).toString();
-            cardTypeMoved = newCardType != cardType;
+            applied.cardTypeMoved = newCardType != cardType;
             cardType = newCardType;
         }
         if (props.contains(QStringLiteral("Atr"))) {
             atrHex = props.value(QStringLiteral("Atr")).toString();
         }
-        return cardTypeMoved;
+        if (props.contains(QStringLiteral("Resolution"))) {
+            const bool nowResolving =
+                props.value(QStringLiteral("Resolution")).toString() == QLatin1String("resolving");
+            applied.resolutionEnded = resolving && !nowResolving;
+            resolving = nowResolving;
+            if (!resolving) {
+                rereadsLeft = 0;
+                rereadTimer.stop();
+            }
+        }
+        return applied;
+    }
+
+    void emitFor(const Applied& applied)
+    {
+        if (applied.cardTypeMoved) {
+            Q_EMIT q->cardTypeChanged();
+        }
+        if (applied.resolutionEnded) {
+            Q_EMIT q->resolutionEnded();
+        }
     }
 
     void refreshAll()
@@ -120,14 +168,12 @@ struct AgentCard::Private final : public PropertyListener
     void onPropertiesChanged(const QVariantMap& changed, const QStringList& invalidated) override
     {
         ++propsGeneration;
-        const bool cardTypeMoved = applyProps(changed);
+        const Applied applied = applyProps(changed);
         if (!invalidated.isEmpty()) {
             refreshAll();
         }
         Q_EMIT q->changed();
-        if (cardTypeMoved) {
-            Q_EMIT q->cardTypeChanged();
-        }
+        emitFor(applied);
     }
 
     void onPropertiesFetched(quint64 token, const std::optional<QVariantMap>& properties) override
@@ -141,13 +187,18 @@ struct AgentCard::Private final : public PropertyListener
             return;
         }
         if (!properties) {
-            return; // fetch failed or timed out — leave cached values
+            // Fetch failed or timed out — leave cached values. While the card
+            // still reads "resolving", only a read may see the end.
+            if (resolving && rereadsLeft > 0) {
+                const int wait = kResolvingRereadFirstWaitMs << (kResolvingRereads - rereadsLeft);
+                --rereadsLeft;
+                rereadTimer.start(wait);
+            }
+            return;
         }
-        const bool cardTypeMoved = applyProps(*properties);
+        const Applied applied = applyProps(*properties);
         Q_EMIT q->changed();
-        if (cardTypeMoved) {
-            Q_EMIT q->cardTypeChanged();
-        }
+        emitFor(applied);
     }
 };
 
@@ -192,12 +243,29 @@ QString AgentCard::atrHex() const
     return d->atrHex;
 }
 
+bool AgentCard::isResolving() const
+{
+    return d->resolving;
+}
+
 void AgentCard::primeFrom(const QVariantMap& card1Props)
 {
     // Discovery-fresh data: bump the generation so a fetch still in flight
     // cannot overwrite this newer state when its older reply lands.
     ++d->propsGeneration;
-    d->applyProps(card1Props);
+    const Private::Applied applied = d->applyProps(card1Props);
+    const bool first = !d->primed;
+    d->primed = true;
+    // No changed() here (the caller has the snapshot), but the end of
+    // resolution is reported on every path: a refresh may be the only one to
+    // see it.
+    if (applied.resolutionEnded) {
+        Q_EMIT resolutionEnded();
+    }
+    if (first && d->resolving) {
+        d->rereadsLeft = kResolvingRereads;
+        d->refreshAll(); // the end may have been sent before the subscription
+    }
 }
 
 // One shared minting path: a refused entry never returns nullptr — it mints

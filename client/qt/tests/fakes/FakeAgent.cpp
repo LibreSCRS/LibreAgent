@@ -1215,6 +1215,19 @@ void ReaderAdaptor::setCard(QDBusObjectPath v)
     m_card = std::move(v);
 }
 
+// The hand-built Card1 maps (GetManagedObjects, InterfacesAdded) carry
+// Resolution only when the card has one, so a card left at the default models
+// an agent predating the property. Properties.GetAll reflects every Q_PROPERTY
+// and so reports it as "", which a client reads as resolved.
+namespace {
+void insertResolution(QVariantMap& cardProps, const CardAdaptor& card)
+{
+    if (!card.resolution().isEmpty()) {
+        cardProps.insert(QStringLiteral("Resolution"), card.resolution());
+    }
+}
+} // namespace
+
 // --- CardAdaptor -----------------------------------------------------------
 CardAdaptor::CardAdaptor(QObject* parent, FakeAgent* agent, uint capabilities, QDBusObjectPath reader,
                          QString preReadAuth, QString cardType, QString atrHex)
@@ -1241,6 +1254,10 @@ QString CardAdaptor::atr() const
 {
     return m_atrHex;
 }
+QString CardAdaptor::resolution() const
+{
+    return m_resolution;
+}
 void CardAdaptor::setCapabilities(uint v)
 {
     m_capabilities = v;
@@ -1252,6 +1269,10 @@ void CardAdaptor::setPreReadAuthMethod(QString v)
 void CardAdaptor::setCardType(QString v)
 {
     m_cardType = std::move(v);
+}
+void CardAdaptor::setResolution(QString v)
+{
+    m_resolution = std::move(v);
 }
 
 QDBusObjectPath CardAdaptor::sendMethodEntryError()
@@ -1556,6 +1577,7 @@ void FakeAgent::exportTree()
         m_cardObject = new ContextObject(this);
         m_cardAdaptor = new CardAdaptor(m_cardObject, this, m_config.capabilities, QDBusObjectPath(m_readerPath),
                                         m_config.preReadAuth, m_config.cardType, m_config.atrHex);
+        m_cardAdaptor->setResolution(m_config.resolution);
         new CredentialsAdaptor(m_cardObject, this, m_cardAdaptor);
         if (m_config.wedgeCardProperties) {
             // Attached AFTER CardAdaptor: it shadows Card1's auto-exported
@@ -1687,6 +1709,7 @@ FakeManagedObjects FakeAgent::managedObjects() const
         cardProps.insert(QStringLiteral("PreReadAuthMethod"), m_cardAdaptor->preReadAuthMethod());
         cardProps.insert(QStringLiteral("CardType"), m_cardAdaptor->cardType());
         cardProps.insert(QStringLiteral("Atr"), m_cardAdaptor->atr());
+        insertResolution(cardProps, *m_cardAdaptor);
         cardIfaces.insert(QStringLiteral("org.librescrs.Agent.Card1"), cardProps);
         out.insert(QDBusObjectPath(m_cardPath), cardIfaces);
     }
@@ -1708,6 +1731,7 @@ FakeManagedObjects FakeAgent::managedObjects() const
         card2Props.insert(QStringLiteral("PreReadAuthMethod"), m_card2Adaptor->preReadAuthMethod());
         card2Props.insert(QStringLiteral("CardType"), m_card2Adaptor->cardType());
         card2Props.insert(QStringLiteral("Atr"), m_card2Adaptor->atr());
+        insertResolution(card2Props, *m_card2Adaptor);
         card2Ifaces.insert(QStringLiteral("org.librescrs.Agent.Card1"), card2Props);
         out.insert(QDBusObjectPath(m_card2Path), card2Ifaces);
     }
@@ -1928,6 +1952,15 @@ void FakeAgent::emitCardTypeChanged(const QString& cardType)
     emitCardPropertiesChanged(QVariantMap{{QStringLiteral("CardType"), cardType}});
 }
 
+void FakeAgent::emitCardResolutionChanged(const QString& resolution)
+{
+    if (!m_cardAdaptor) {
+        return;
+    }
+    m_cardAdaptor->setResolution(resolution);
+    emitCardPropertiesChanged(QVariantMap{{QStringLiteral("Resolution"), resolution}});
+}
+
 void FakeAgent::invalidateCardCapabilities(uint capabilities)
 {
     if (!m_cardAdaptor) {
@@ -1947,6 +1980,15 @@ void FakeAgent::setCardCapabilitiesSilently(uint capabilities)
     // Deliberately NO PropertiesChanged: the client's cached caps stay stale,
     // modelling a client-vs-agent capability desync.
     m_cardAdaptor->setCapabilities(capabilities);
+}
+
+void FakeAgent::setCardResolutionSilently(const QString& resolution)
+{
+    if (!m_cardAdaptor) {
+        return;
+    }
+    // Deliberately NO PropertiesChanged: only a fresh read can reveal it.
+    m_cardAdaptor->setResolution(resolution);
 }
 
 int FakeAgent::cancelledOperationCount() const
@@ -2001,6 +2043,7 @@ void FakeAgent::reAddCardWithCapabilities(uint capabilities)
     cardProps.insert(QStringLiteral("Capabilities"), capabilities);
     cardProps.insert(QStringLiteral("Reader"), QVariant::fromValue(m_cardAdaptor->reader()));
     cardProps.insert(QStringLiteral("PreReadAuthMethod"), m_cardAdaptor->preReadAuthMethod());
+    insertResolution(cardProps, *m_cardAdaptor);
     cardIfaces.insert(QStringLiteral("org.librescrs.Agent.Card1"), cardProps);
     Q_EMIT m_objectManager->InterfacesAdded(QDBusObjectPath(m_cardPath), cardIfaces);
 }
@@ -2033,6 +2076,7 @@ QString FakeAgent::emitArrivedReaderCardAdded(uint capabilities, const QString& 
     cardProps.insert(QStringLiteral("Capabilities"), capabilities);
     cardProps.insert(QStringLiteral("Reader"), QVariant::fromValue(QDBusObjectPath(m_reader2Path)));
     cardProps.insert(QStringLiteral("PreReadAuthMethod"), preReadAuth);
+    insertResolution(cardProps, *m_card2Adaptor);
     cardIfaces.insert(QStringLiteral("org.librescrs.Agent.Card1"), cardProps);
     Q_EMIT m_objectManager->InterfacesAdded(QDBusObjectPath(m_card2Path), cardIfaces);
     return m_card2Path;
@@ -2079,6 +2123,7 @@ void FakeAgent::setCardPresent(bool present)
         m_cardObject = new ContextObject(this);
         m_cardAdaptor = new CardAdaptor(m_cardObject, this, m_config.capabilities, QDBusObjectPath(m_readerPath),
                                         m_config.preReadAuth, m_config.cardType, m_config.atrHex);
+        m_cardAdaptor->setResolution(m_config.resolution);
         new CredentialsAdaptor(m_cardObject, this, m_cardAdaptor); // a re-inserted card keeps its Credentials1 surface
         if (m_config.wedgeCardProperties) {
             m_cardPropsWedge = new WedgedPropertiesAdaptor(m_cardObject);
@@ -2093,6 +2138,7 @@ void FakeAgent::setCardPresent(bool present)
         cardProps.insert(QStringLiteral("PreReadAuthMethod"), m_cardAdaptor->preReadAuthMethod());
         cardProps.insert(QStringLiteral("CardType"), m_cardAdaptor->cardType());
         cardProps.insert(QStringLiteral("Atr"), m_cardAdaptor->atr());
+        insertResolution(cardProps, *m_cardAdaptor);
         cardIfaces.insert(QStringLiteral("org.librescrs.Agent.Card1"), cardProps);
         Q_EMIT m_objectManager->InterfacesAdded(QDBusObjectPath(m_cardPath), cardIfaces);
         m_readerAdaptor->setCard(QDBusObjectPath(m_cardPath));
@@ -2140,6 +2186,7 @@ void FakeAgent::exportCardSilently()
     m_cardObject = new ContextObject(this);
     m_cardAdaptor =
         new CardAdaptor(m_cardObject, this, m_config.capabilities, QDBusObjectPath(m_readerPath), m_config.preReadAuth);
+    m_cardAdaptor->setResolution(m_config.resolution);
     new CredentialsAdaptor(m_cardObject, this, m_cardAdaptor);
     m_connection.registerObject(m_cardPath, m_cardObject);
     m_readerAdaptor->setHasCard(true);

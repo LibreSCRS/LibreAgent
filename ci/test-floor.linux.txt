@@ -25,11 +25,11 @@ CertDerExportTest 6
 CertReadFlowTest 27
 ClientCodecTest 103
 ClientQtAgentActivationTest 11
-ClientQtAgentCardTest 52
-ClientQtAgentDiscoveryTest 17
+ClientQtAgentCardTest 57
+ClientQtAgentDiscoveryTest 18
 ClientQtAgentOperationTest 19
 ClientQtAgentResultSignatureTest 8
-ClientQtCapabilitiesTest 16
+ClientQtCapabilitiesTest 17
 ClientQtCardDateTest 5
 ClientQtConfigKeyMirrorTest 2
 ClientQtCredentialTypesTest 8
@@ -53,7 +53,7 @@ ClientQtSocketIntegrationTest 62
 ClientQtSocketPathTest 2
 ClientQtSyncErrorTest 10
 ClientQtTokenMapTest 14
-ClientQtTransportParityTest 129
+ClientQtTransportParityTest 131
 ClientQtTypesTest 16
 ConfigStoreTest 32
 CredentialCacheRequestTest 46
@@ -75,7 +75,7 @@ FieldKeyParityTest 4
 FrameReassemblerTest 8
 FramingTest 11
 GetPhotoOperationTest 5
-IdentityPrefetchTest 17
+IdentityPrefetchTest 19
 IdentityReadFlowTest 49
 IdentityTest 3
 KeyActivationFlowTest 28
@@ -92,7 +92,7 @@ MrzPayloadTest 18
 ObjectRegistryTest 16
 OperationBaseTest 8
 OperationLauncherTest 27
-OperationManagerTest 75
+OperationManagerTest 76
 OperationPhaseTest 2
 OperationStateTest 8
 PinChangeFlowTest 42

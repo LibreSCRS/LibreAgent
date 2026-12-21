@@ -165,6 +165,13 @@ TEST_F(DBusContract, TheMembersTheClientCallsAndReadsExist)
     expectMember(kReaderIface, Kind::Property, "Card", QStringLiteral("o"));
     expectMember(kReaderIface, Kind::Property, "Model", QStringLiteral("s"));
     expectMember(kReaderIface, Kind::Property, "Interface", QStringLiteral("s"));
+    // Every Card1 property AgentCard reads, Resolution included.
+    expectMember(kCardIface, Kind::Property, "Capabilities", QStringLiteral("u"));
+    expectMember(kCardIface, Kind::Property, "Reader", QStringLiteral("o"));
+    expectMember(kCardIface, Kind::Property, "PreReadAuthMethod", QStringLiteral("s"));
+    expectMember(kCardIface, Kind::Property, "CardType", QStringLiteral("s"));
+    expectMember(kCardIface, Kind::Property, "Atr", QStringLiteral("s"));
+    expectMember(kCardIface, Kind::Property, "Resolution", QStringLiteral("s"));
     expectMember(kPkcs11Iface, Kind::Method, "CertDer", QStringLiteral("os"));
     expectMember(kOperationIface, Kind::Method, "Cancel", QString());
     for (const char* property : {"Completed", "Status", "ErrorCode", "Phase"}) {

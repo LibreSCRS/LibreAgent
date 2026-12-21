@@ -55,6 +55,10 @@ enum class UiState : std::uint32_t {
     Hybrid,          ///< Both IdentityData and PKI.
     Error,           ///< Resolution failed / capabilities unusable (ancillary-only).
     UnknownCard,     ///< Card present but the agent matched no plugin (empty capability set).
+    Resolving,       ///< Card present but the agent is still recognising it
+                     ///< (`AgentCard::isResolving()`): nothing about it is known
+                     ///< yet, so it is neither an unknown card nor an error.
+                     ///< @since 5.0
 };
 
 /// @brief True when @p flag is present in @p caps.
@@ -88,6 +92,8 @@ enum class UiState : std::uint32_t {
 ///
 /// The single pure source of truth for "what does the user see for this card":
 ///   - not present                       -> NoCard
+///   - present but still being resolved  -> Resolving (its empty capability
+///                                           set means nothing yet)
 ///   - present, a pre-read unlock is required AND identity not yet read
 ///                                        -> PreAuthRequired (the surface must
 ///                                           prompt for the CAN/MRZ first)
@@ -101,11 +107,18 @@ enum class UiState : std::uint32_t {
 /// @param present       Whether a card is present in the reader.
 /// @param identityRead  Whether identity has already been read (clears the
 ///                      pre-auth latch once the unlock succeeded).
+/// @param resolving     Whether the agent is still recognising the card
+///                      (`AgentCard::isResolving()`); checked before the
+///                      pre-auth latch and the capability grouping.
+///                      @since 5.0
 [[nodiscard]] constexpr UiState resolveCardState(std::uint32_t caps, PreReadAuth preAuth, bool present,
-                                                 bool identityRead) noexcept
+                                                 bool identityRead, bool resolving) noexcept
 {
     if (!present) {
         return UiState::NoCard;
+    }
+    if (resolving) {
+        return UiState::Resolving;
     }
     if (preAuth != PreReadAuth::None && !identityRead) {
         return UiState::PreAuthRequired;
@@ -161,7 +174,8 @@ enum class UiState : std::uint32_t {
 /// @brief Decode the verbatim pre-read-auth wire token AgentCard::preReadAuth()
 ///        forwards ("None" / "Mrz" / "Can").
 ///
-/// An EMPTY token (an agent predating the property) decodes to
+/// An EMPTY token (an agent predating the property, or a card that is still
+/// being resolved -- see `AgentCard::isResolving()`) decodes to
 /// PreReadAuth::None. Any other token this build does not name -- a method
 /// appended to the wire later -- decodes to std::nullopt: the card wants
 /// SOMETHING before it can be read, this client just cannot say what. Treat

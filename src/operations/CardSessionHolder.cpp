@@ -42,6 +42,7 @@ std::expected<AcquiredCard, LibreSCRS::SmartCard::OpenError> CardSessionHolder::
     // Stamp on every successful acquire (new or reused session) so a busy
     // reader is never swept.
     m_lastUsed = m_clock();
+    ++m_acquires;
     return AcquiredCard{m_session, m_candidates};
 }
 

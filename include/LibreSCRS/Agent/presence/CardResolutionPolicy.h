@@ -59,7 +59,7 @@ struct ResolveRetryBudget
 };
 
 /// A pending card's progress through its budget. The host keeps one beside
-/// each card it has not published yet; the policy advances it.
+/// each card whose resolution has not ended; the policy advances it.
 ///
 /// @since 5.0
 struct ResolveAttempts

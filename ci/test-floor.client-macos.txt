@@ -5,7 +5,7 @@ CborRelocationTest 3
 CborRoundTripTest 14
 CddlVocabularyTest 17
 ClientCodecTest 103
-ClientQtCapabilitiesTest 15
+ClientQtCapabilitiesTest 16
 ClientQtCardDateTest 5
 ClientQtConfigKeyMirrorTest 2
 ClientQtCredentialTypesTest 8

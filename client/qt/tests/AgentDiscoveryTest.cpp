@@ -21,6 +21,7 @@
 #include "fakes/TestBus.h"
 
 #include <QSignalSpy>
+#include <algorithm>
 #include <gtest/gtest.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -505,4 +506,39 @@ TEST(AgentDiscovery, ReaderWithCardByNameResolvesAndFiltersEmpty)
     EXPECT_EQ(readerWithCardByName(*client, QStringLiteral("Fake2")), nullptr);
     // Unknown name never matches.
     EXPECT_EQ(readerWithCardByName(*client, QStringLiteral("Nope")), nullptr);
+}
+
+// refreshDiscovery() after a lost end of resolution: the client knows the card
+// as resolving, the agent has resolved it without a signal, and a manual refresh
+// finds the new state in GetManagedObjects. The client must report it -- once.
+TEST(AgentDiscovery, RefreshDiscoveryAfterALostTransitionReportsTheCard)
+{
+    FakeAgent::Config cfg;
+    cfg.capabilities = Cap::Pki;
+    cfg.resolution = QStringLiteral("resolving");
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    AgentCard* card = client->card(h.cardPath());
+    ASSERT_NE(card, nullptr);
+    ASSERT_TRUE(card->isResolving());
+    // The card announced as resolving reads its properties once more; let that
+    // read end (its reply is the first changed()) before the agent moves on, so
+    // only the refresh below can reveal the end.
+    QSignalSpy changedSpy(card, &AgentCard::changed);
+    EXPECT_TRUE(waitFor([&]() { return changedSpy.count() >= 1; })) << "the card read its properties only once";
+    ASSERT_TRUE(card->isResolving());
+
+    QSignalSpy endedSpy(card, &AgentCard::resolutionEnded);
+    QSignalSpy cardChangedSpy(client.get(), &AgentClient::cardChanged);
+    h.setCardResolutionSilently(QStringLiteral("resolved"));
+    EXPECT_EQ(endedSpy.count(), 0);
+
+    client->refreshDiscovery();
+    EXPECT_TRUE(waitFor([&]() { return endedSpy.count() >= 1; })) << "the refresh never reported the resolved card";
+    EXPECT_FALSE(card->isResolving());
+    EXPECT_EQ(endedSpy.count(), 1);
+    const auto forCard = std::count_if(cardChangedSpy.begin(), cardChangedSpy.end(),
+                                       [&h](const QList<QVariant>& args) { return args.value(0) == h.cardPath(); });
+    EXPECT_EQ(forCard, 1) << "the client must report the resolved card once";
 }

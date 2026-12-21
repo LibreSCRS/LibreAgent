@@ -582,6 +582,10 @@ void AgentClient::addCard(const QString& cardId, const QVariantMap& props)
         return;
     }
     auto* trackedCard = new AgentCard(d->transport.get(), cardId, this);
+    // Connected BEFORE the first prime, which can itself end resolution. For
+    // a card, cardChanged reports its appearance, its removal and the end of
+    // its resolution: until then it has not really appeared.
+    connect(trackedCard, &AgentCard::resolutionEnded, this, [this, cardId]() { Q_EMIT cardChanged(cardId); });
     trackedCard->primeFrom(props);
     d->cards.insert(cardId, trackedCard);
 }

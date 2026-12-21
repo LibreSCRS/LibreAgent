@@ -12,21 +12,27 @@
 
 #include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
+#include <LibreSCRS/Agent/operations/OperationManager.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include "fakes/FakeLogSink.h"
+#include "fakes/FakeOperationChannel.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 
 using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -393,4 +399,141 @@ TEST(IdentityPrefetch, TheCacheIsFilledBeforeTheFeedCloses)
     op->runOnWorker();
     EXPECT_FALSE(cachedWhileOpen) << "nothing is cached while the read is still running";
     EXPECT_TRUE(rig.readCache.get(kCard).has_value());
+}
+
+// When the background read comes due on a real worker. The slot is parked with
+// a short settle and real time passes, read by the same steady clock the worker
+// times the slot with. An operation lands well inside the settle; whether it
+// worked with the card decides whether the read waits a full settle after it.
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+// Long enough that the gap between "due at install" and "due after the
+// operation" is far beyond any scheduling delay.
+constexpr auto kSettle = 600ms;
+constexpr auto kOperationAt = 300ms;
+constexpr auto kWait = 5s;
+
+// An operation that never touches the card -- what a cache hit is to the worker.
+class CardFreeOp final : public OperationBase
+{
+public:
+    explicit CardFreeOp(std::atomic<SteadyClock::rep>& endedAt)
+        : OperationBase(std::make_unique<FakeOperationChannel>(), std::make_shared<OperationState>()),
+          m_endedAt(endedAt)
+    {}
+
+protected:
+    void doWork() override
+    {
+        m_endedAt.store(SteadyClock::now().time_since_epoch().count());
+        finish(OperationStatus::Ok, ErrorCode::None, "ok", "ok");
+    }
+
+private:
+    std::atomic<SteadyClock::rep>& m_endedAt;
+};
+
+// The manager is the LAST member: its worker is joined before the reader, the
+// cache and the holder the slot uses are freed.
+struct DueRig
+{
+    std::unique_ptr<CardSessionHolder> holder = makeHolder();
+    FakeReader reader;
+    CardReadCache readCache;
+    std::atomic<SteadyClock::rep> readAt{0};
+    std::unique_ptr<OperationManager> mgr = std::make_unique<OperationManager>();
+
+    static ObjectId readerId()
+    {
+        return ObjectId{1};
+    }
+
+    DueRig()
+    {
+        reader.outcome = ReadOutcome{ReadOutcome::Status::Ok, someSnapshot(), ""};
+        reader.duringRead = [this] { readAt.store(SteadyClock::now().time_since_epoch().count()); };
+        // The worker's own holder opens a detached session, never a reader.
+        mgr->setSessionFactoryForTest(
+            [](const std::string& r)
+                -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
+                return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
+            });
+    }
+
+    void parkPrefetch()
+    {
+        mgr->setBackgroundForTest(readerId(),
+                                  std::make_unique<PrefetchIdentityOperation>(PrefetchIdentityOperation::Deps{
+                                      .holder = holder.get(),
+                                      .reader = reader,
+                                      .readCache = readCache,
+                                      .cardKey = kCard,
+                                      .readerName = "FakeReader",
+                                      .onCardType = {},
+                                  }),
+                                  kSettle);
+    }
+
+    [[nodiscard]] static bool waitSet(const std::atomic<SteadyClock::rep>& at)
+    {
+        const auto deadline = SteadyClock::now() + kWait;
+        while (at.load() == 0) {
+            if (SteadyClock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    }
+
+    [[nodiscard]] static SteadyClock::time_point at(const std::atomic<SteadyClock::rep>& rep)
+    {
+        return SteadyClock::time_point{SteadyClock::duration{rep.load()}};
+    }
+};
+
+} // namespace
+
+// A user operation that opened the card pushes the background read back: it
+// starts no sooner than a full settle after that operation ended.
+TEST(Prefetch, WaitsForUserIdleAfterAnOperationThatUsedTheCard)
+{
+    DueRig rig;
+    rig.parkPrefetch();
+    std::this_thread::sleep_for(kOperationAt);
+
+    std::atomic<SteadyClock::rep> endedAt{0};
+    std::atomic<std::uint64_t> countBefore{0};
+    std::atomic<std::uint64_t> countAfter{0};
+    rig.mgr->enqueueHolderProbeForTest(DueRig::readerId(), [&](CardSessionHolder& h) {
+        countBefore.store(h.acquireCount());
+        ASSERT_TRUE(h.acquire());
+        countAfter.store(h.acquireCount());
+        endedAt.store(SteadyClock::now().time_since_epoch().count());
+    });
+
+    ASSERT_TRUE(DueRig::waitSet(endedAt)) << "the operation never ran";
+    ASSERT_TRUE(DueRig::waitSet(rig.readAt)) << "the background read never ran";
+    EXPECT_EQ(countAfter.load(), countBefore.load() + 1) << "a successful acquire is counted";
+    EXPECT_GE(DueRig::at(rig.readAt) - DueRig::at(endedAt), kSettle)
+        << "the background read started before the user had been idle for a settle";
+}
+
+// An operation that never opened the card (a cache hit) leaves the read where
+// it was: due a settle after it was parked, not after the operation.
+TEST(Prefetch, CacheHitsDoNotPostponeIt)
+{
+    DueRig rig;
+    rig.parkPrefetch();
+    std::this_thread::sleep_for(kOperationAt);
+
+    std::atomic<SteadyClock::rep> endedAt{0};
+    rig.mgr->enqueueForTest(DueRig::readerId(), std::make_unique<CardFreeOp>(endedAt));
+
+    ASSERT_TRUE(DueRig::waitSet(endedAt)) << "the operation never ran";
+    ASSERT_TRUE(DueRig::waitSet(rig.readAt)) << "the background read never ran";
+    EXPECT_LT(DueRig::at(rig.readAt) - DueRig::at(endedAt), kSettle)
+        << "an operation that did not use the card postponed the background read";
 }

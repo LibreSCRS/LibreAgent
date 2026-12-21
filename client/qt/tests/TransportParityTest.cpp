@@ -3416,6 +3416,22 @@ TYPED_TEST(TransportParity, CardTypeAndAtrMatchAcrossTransports)
     EXPECT_GE(cardTypeChangedCount, 1);
 }
 
+// ---- Resolution -- only the D-Bus agent can export a card it is still
+// recognising; the socket end announces a card once it is resolved. So an
+// ordinary card is resolved on both wires: the absent property reads as
+// resolved. --------------------------------------------------------------
+TYPED_TEST(TransportParity, AnOrdinaryCardIsNotResolvingOnEitherTransport)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::IdentityData;
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    EXPECT_FALSE(card->isResolving()) << "a card without the property is resolved on both transports";
+}
+
 // ---- Reader label -- the agent's model and interface reach the client
 // identically on both wires, at discovery and on a relabel, and an interface
 // token past this build reads as Unknown on both ---------------------------

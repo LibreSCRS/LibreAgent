@@ -483,7 +483,7 @@ private:
         std::chrono::milliseconds idleSweep{CardSessionHolder::kIdleClose};
         std::mutex mutex;
         std::condition_variable_any cv;
-        // Background slot (one per reader, lowest priority). All four are guarded
+        // Background slot (one per reader, lowest priority). All five are guarded
         // by `mutex` and declared BEFORE `worker`, like `holder`: the worker's
         // exit drain reads `background`, so the thread must be joined before
         // it is destroyed (members die in reverse order). `stopping` is set by
@@ -492,6 +492,10 @@ private:
         // it).
         std::unique_ptr<OperationBase> background;
         std::chrono::steady_clock::time_point backgroundDue{};
+        // The settle the slot was parked with: a queued op that used the card
+        // moves backgroundDue to its end plus this, so the read waits for the
+        // user to be idle.
+        std::chrono::steady_clock::duration backgroundSettle{};
         std::uint32_t backgroundRequests{0};
         bool stopping{false};
         // Which run the worker is on: bumped under `mutex` each time it takes an op

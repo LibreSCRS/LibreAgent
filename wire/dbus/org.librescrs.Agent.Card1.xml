@@ -18,6 +18,26 @@
   application-level consent — no DER crosses the wire, the agent parses
   everything and the Certificates1/Identity1 results carry field-groups.
 
+  Resolution: whether the agent has finished recognising the card. The card
+  object is exported as soon as the card is present, before the agent knows
+  which plugin serves it, and its values are filled in when that ends. Stable
+  string vocabulary:
+    "resolving" — the card is still being recognised. Capabilities is 0,
+                  PreReadAuthMethod and CardType are "", and none of them
+                  means anything yet. Every method refuses at entry with
+                  org.librescrs.Agent.Error.UnsupportedOnThisCard and the
+                  message "the card is still being resolved"; no Operation is
+                  created and nothing is sent to the card.
+    "resolved"  — recognition has ended; the values above are the card's own
+                  and the methods gate on them as described below. A card no
+                  plugin serves ends here with Capabilities 0.
+  The change from "resolving" to "resolved" arrives as ONE PropertiesChanged
+  that carries Resolution together with Capabilities, PreReadAuthMethod and
+  CardType (when known). A client MUST follow PropertiesChanged (or re-read the
+  properties when it sees "resolving") rather than judge the card from the
+  InterfacesAdded snapshot. A missing or unknown value means "resolved": an
+  agent predating this property publishes a card only once it is resolved.
+
   PreReadAuthMethod tells a client which unlock the card will demand before
   any data-group read, so it can pre-warn the user (e.g. "this will ask for
   your CAN") before issuing ReadIdentity. Each value names the credential the
@@ -26,18 +46,20 @@
     "None" — no pre-read unlock required.
     "Mrz"  — MRZ-derived secret (ICAO 9303 Basic Access Control or PACE).
     "Can"  — Card Access Number (PACE).
-  Resolved from the matched plugin's profile during capability resolution.
-  An unmatched card reports "None".
+    ""     — not known yet: the card is still being resolved (Resolution is
+             "resolving"). Never sent once the card is resolved.
+  Taken from the matched plugin's profile when resolution ends, and delivered
+  by the PropertiesChanged that ends it. An unmatched card reports "None".
 
   CardType (feature-gated "card-type"): the card's type identifier — the SAME
   string GUI plugin dispatch keys on (LM's CardData::cardType /
   CardPlugin::pluginId()). Empty until known: an empty string means either the
   held-session candidate list named no unambiguous winner or has not resolved
   yet, NOT "no card type exists". Two ways it becomes known:
-    - at card-object creation, from the held-session candidate list: the
-      candidate with the strictly highest probe priority names the card (the
-      same deferred resolution point that yields
-      Capabilities/PreReadAuthMethod above). Several candidates are the norm,
+    - when resolution ends, from the held-session candidate list: the
+      candidate with the strictly highest probe priority names the card. It
+      arrives in the same PropertiesChanged that ends resolution and carries
+      Capabilities/PreReadAuthMethod above. Several candidates are the norm,
       not an anomaly — a card is routinely claimed by its family driver AND by
       one or both generic drivers. Only a TIE at the top priority is
       ambiguous, and leaves this empty;
@@ -56,6 +78,7 @@
     <property name="PreReadAuthMethod" type="s" access="read"/>
     <property name="CardType"          type="s" access="read"/>
     <property name="Atr"               type="s" access="read"/>
+    <property name="Resolution"        type="s" access="read"/>
 
     <method name="ReadIdentity">
       <arg name="operation" type="o" direction="out"/>

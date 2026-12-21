@@ -63,6 +63,15 @@ public:
     ///        from insertion onward; never changes for the card's lifetime.
     ///        Empty only against an agent predating this surface.
     [[nodiscard]] QString atrHex() const;
+    /// @brief Whether the agent is still recognising the card (its
+    ///        `Resolution` is "resolving"). While it is, `capabilities()` is
+    ///        empty, `preReadAuth()` and `cardType()` are empty, none of them
+    ///        means anything yet, and every operation is refused at entry. Do
+    ///        not judge the card until this is false; `resolutionEnded()`
+    ///        reports the moment. False against an agent predating the
+    ///        property, which publishes a card only once it is resolved.
+    /// @since 5.0
+    [[nodiscard]] bool isResolving() const;
 
     /// @brief Start an identity read (typed result: `identityResult()`).
     [[nodiscard]] AgentOperation* readIdentity();
@@ -159,20 +168,38 @@ public:
 
 Q_SIGNALS:
     /// @brief A tracked card property changed (capabilities, pre-read auth,
-    ///        owning reader).
+    ///        owning reader, resolution).
     void changed();
     /// @brief `cardType()` specifically flipped (typically empty -> known,
     ///        once a read resolves it authoritatively). Fired IN ADDITION to
     ///        `changed()`, never instead of it, so an existing generic
     ///        consumer keeps working unmodified.
     void cardTypeChanged();
+    /// @brief The agent has finished recognising the card: `isResolving()`
+    ///        went from true to false, and the card's capabilities, pre-read
+    ///        auth and type are now its own. Fired once per card, IN ADDITION
+    ///        to `changed()` when a live update carried it -- and also when a
+    ///        re-read of the card (its first read after subscribing, or a
+    ///        `AgentClient::refreshDiscovery()`) is what found it, so an end
+    ///        sent before the subscription is not lost. A first read that
+    ///        fails is asked again up to three times, with a growing wait;
+    ///        past that the end waits for the card's next change or a
+    ///        `refreshDiscovery()`. `AgentClient` forwards it as
+    ///        `AgentClient::cardChanged()` for the card.
+    /// @since 5.0
+    void resolutionEnded();
 
 private:
     friend class AgentClient; // constructs/primes registry entries
 
     AgentCard(TransportSeam* transport, const QString& id, QObject* parent);
 
-    /// @brief Seed properties from a discovery snapshot map.
+    /// @brief Seed properties from a discovery snapshot map. Emits no
+    ///        `changed()`, but does emit `resolutionEnded()` when the snapshot
+    ///        ends resolution. The FIRST prime that leaves the card resolving
+    ///        also sends one asynchronous property read: the agent publishes
+    ///        before this proxy subscribes, so the PropertiesChanged that ends
+    ///        resolution can precede the subscription.
     void primeFrom(const QVariantMap& card1Props);
 
     /// @brief The one shared minting path behind every operation method: a

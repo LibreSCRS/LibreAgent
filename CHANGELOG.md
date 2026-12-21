@@ -515,6 +515,36 @@ Three targets ship, each independently usable:
 
 ### Changed
 
+- **A card can be shown while the agent is still recognising it.** The D-Bus
+  `Card1` gains a `Resolution` property, `resolving` or `resolved`, so an
+  agent may export a card as soon as it is present. While it is `resolving`,
+  `Capabilities` is 0, `PreReadAuthMethod` and `CardType` are empty, and every
+  `Card1` and `Credentials1` method refuses at entry with
+  `UnsupportedOnThisCard` and the message "the card is still being resolved".
+  The end of resolution is one `PropertiesChanged` that carries the card's
+  values. A missing or unknown value means `resolved`. The socket wire does
+  not change: it announces a card only once it is resolved.
+  - Qt client: `AgentCard::isResolving()` and the signal
+    `AgentCard::resolutionEnded()`, which `AgentClient` forwards as
+    `cardChanged()` for the card. The end is reported even when it was sent
+    before the client subscribed to the card, or when only
+    `refreshDiscovery()` finds it. The read that looks for it after the
+    subscription is asked again up to three times if it fails.
+  - Qt client: `UiState::Resolving`, and `resolveCardState()` takes a fifth
+    argument, `resolving`, with no default; a resolving card that is present
+    is `Resolving` before any other rule. Every caller passes it.
+  - A client or a PKCS#11 module built before this change, talking to an agent
+    that exports cards early, sees a card that is still being recognised as
+    one no plugin serves (about two seconds after insertion), and a module
+    that is refused during that time may take the card for one without
+    certificates until the card next changes. Both ship in the same release.
+
+- **The background identity read waits for the user.** It starts only once
+  the reader's queue has been empty for a full settle after the last
+  operation that worked with the card; an operation answered without opening
+  the card (a cache hit) does not move it. `CardSessionHolder::acquireCount()`
+  is new: how many times the holder handed out a session.
+
 - **A card served by several plugins is read through the first one that has
   data.** Outside secure messaging, a listing of certificates, an operation
   with a key and a listing of PINs read the first plugin, in priority order,

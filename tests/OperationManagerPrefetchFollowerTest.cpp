@@ -263,7 +263,7 @@ struct Rig
         return ObjectId{1};
     }
 
-    void startPrefetch(const std::string& cardKey = kCard)
+    void startPrefetch(const std::string& cardKey = kCard, std::chrono::steady_clock::duration settle = 0s)
     {
         mgr->setBackgroundForTest(readerId(),
                                   std::make_unique<PrefetchIdentityOperation>(PrefetchIdentityOperation::Deps{
@@ -274,7 +274,7 @@ struct Rig
                                       .readerName = "FakeReader",
                                       .onCardType = {},
                                   }),
-                                  0s);
+                                  settle);
     }
 
     // The client op is queued behind the running background read.
@@ -661,5 +661,42 @@ TEST(OperationManagerPrefetchFollower, TheSocketShapeIsStableOver200Runs)
     for (int i = 0; i < 200 && !::testing::Test::HasFailure(); ++i) {
         SCOPED_TRACE("iteration " + std::to_string(i));
         socketShapeScenario();
+    }
+}
+
+// A user operation in flight holds the background read off even once the slot is
+// long due; the read starts only after it ends -- and it still starts.
+TEST(Prefetch, NeverInterleavesWithAUserOperation)
+{
+    Gate userGate; // outlives the rig, whose worker waits on it
+    Rig rig;
+    rig.mgr->setSessionFactoryForTest(
+        [](const std::string& r)
+            -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
+            return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
+        });
+    std::atomic<bool> userRunning{false};
+    std::atomic<int> readsDuringUser{-1};
+    rig.mgr->enqueueHolderProbeForTest(Rig::readerId(), [&](CardSessionHolder& h) {
+        ASSERT_TRUE(h.acquire());
+        userRunning.store(true);
+        EXPECT_TRUE(userGate.wait()) << "the user operation was never released";
+        readsDuringUser.store(rig.reader.reads.load());
+    });
+    const auto deadline = std::chrono::steady_clock::now() + kBound;
+    while (!userRunning.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(userRunning.load()) << "the user operation never started";
+
+    rig.startPrefetch(kCard, 20ms);
+    std::this_thread::sleep_for(200ms); // the slot is long due
+    EXPECT_EQ(rig.reader.reads.load(), 0) << "the background read started while a user operation ran";
+
+    userGate.release();
+    ASSERT_TRUE(rig.waitReached(1)) << "the background read never ran after the user operation";
+    EXPECT_EQ(readsDuringUser.load(), 0);
+    for (auto& gate : rig.reader.gate) {
+        gate.release();
     }
 }

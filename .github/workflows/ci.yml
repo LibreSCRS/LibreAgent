@@ -288,8 +288,8 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
           # One spelling of the selection, used by the build, by the run and by
           # the count below. Three copies is how one of them stops matching.
-          SUITES="OperationManager|ZombieWorkerDrain|AgentShutdownUnderLoad|PrompterKeepAliveDrain|SignSeamKeepAliveDrain|RawCryptoCaptureGuard|Watchdog"
-          cmake --build build-tsan --target OperationManagerTest ZombieWorkerDrainTest AgentShutdownUnderLoadTest PrompterKeepAliveDrainTest SignSeamKeepAliveDrainTest RawCryptoCaptureGuardTest WatchdogTest -j4
+          SUITES="OperationManager|ZombieWorkerDrain|AgentShutdownUnderLoad|PrompterKeepAliveDrain|SignSeamKeepAliveDrain|RawCryptoCaptureGuard|Watchdog|Prefetch"
+          cmake --build build-tsan --target OperationManagerTest ZombieWorkerDrainTest AgentShutdownUnderLoadTest PrompterKeepAliveDrainTest SignSeamKeepAliveDrainTest RawCryptoCaptureGuardTest WatchdogTest IdentityPrefetchTest -j4
           ctest --test-dir build-tsan -R "$SUITES" --output-on-failure --no-tests=error
           # --no-tests=error fails only when the selection matches NOTHING, so the
           # denominator of a -R leg is the expression, not the build directory:
@@ -300,7 +300,7 @@ jobs:
           # sanitizes, and discovery writes a NOT_BUILT placeholder for every
           # other binary.)
           n=$(ctest --test-dir build-tsan -N -R "$SUITES" | grep -c '^ *Test *#' || true)
-          test "$n" -ge 55 || { echo "the sanitizer leg selected $n cases, fewer than 55"; exit 1; }
+          test "$n" -ge 133 || { echo "the sanitizer leg selected $n cases, fewer than 133"; exit 1; }
 
       - name: Every test binary still registers its tests
         # --no-tests=error catches a configuration that registers nothing at
