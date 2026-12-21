@@ -186,9 +186,9 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         // same.
         std::shared_ptr<const CardView> view;
         if (!underSecureMessaging) {
-            // What the listing added to that plugin's view for this PIN and its
-            // keys is added here the same way, so the step is judged as the
-            // listing offered it; another PIN's step reads nothing.
+            // What the listing added to that plugin's view for this PIN is
+            // added here the same way, so the step is judged as the listing
+            // offered it; another PIN's step reads nothing.
             view =
                 withSupplements(deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token),
                                 *session, deps.token, record->pin);

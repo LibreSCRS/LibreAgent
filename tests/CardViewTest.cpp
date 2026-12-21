@@ -56,15 +56,39 @@ std::string idOf(const std::vector<std::uint8_t>& der)
     return sha256Hex(der);
 }
 
-// The card's view with what the plugin after it adds for every step it offers
-// short: the view a listing of PINs, a change and an activation judge on.
+// The card's view with what the plugin after it adds for every unblock the
+// view has not judged: the view a listing of PINs judges on.
 std::shared_ptr<const CardView> judged(const CardScenario& s, CardViewPurpose purpose = CardViewPurpose::KeyUse)
 {
     return withSupplements(readCard(s, purpose), *s.session, LibreSCRS::CancelToken{});
 }
 
-// @p plugin offers no change of any PIN, on top of whatever else it says: a
-// step short, so the plugin after it is asked for its PINs.
+// The card's view read for PIN management, with what the plugin after it
+// adds for @p pin alone: the view a step of that PIN judges on.
+std::shared_ptr<const CardView> judgedFor(const CardScenario& s, const LibreSCRS::Plugin::PinId& pin)
+{
+    return withSupplements(readCard(s, CardViewPurpose::PinManagement), *s.session, LibreSCRS::CancelToken{}, pin);
+}
+
+// The first plugin, the card's view, reads @p id with no unblock offered and
+// @p recovery as how it is recovered, on top of whatever else it says.
+void viewOffersNoUnblock(CardScenario& s, const LibreSCRS::Plugin::PinId& id, PinRecovery recovery)
+{
+    s.plugin(0).script.pinView = [said = s.plugin(0).script.pinView, id, recovery](PinStatusEntry& pin) {
+        if (said && !said(pin)) {
+            return false;
+        }
+        if (pin.id == id) {
+            pin.unblockable = false;
+            pin.unblockedBy.reset();
+            pin.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
+            pin.recovery = recovery;
+        }
+        return true;
+    };
+}
+
+// @p plugin offers no change of any PIN, on top of whatever else it says.
 void offersTheChangeShort(ScriptedCardPlugin& plugin)
 {
     plugin.script.pinView = [said = plugin.script.pinView](PinStatusEntry& pin) {
@@ -122,9 +146,9 @@ const std::vector<CardEntry> kKeyUseUnderSecureMessaging{CardEntry::ReadCertific
 // --- what the plugin after the card's view adds --------------------------------
 //
 // Outside secure messaging the plugin after the card's view is read only for
-// a step the view offers short. What it adds is that step alone, and only when
-// it reads the PIN or key as the view does; the record, and every step the
-// view offers, stay the view's.
+// the unblock of a blocked PIN the view has not judged. What it adds is that
+// unblock alone, and only when it reads the PIN as the view does; the record,
+// and every other step, stay the view's.
 
 namespace {
 
@@ -141,7 +165,8 @@ TEST(CardView, OneViewKnowsStateOtherUnknownIsNotAmbiguous)
     for (const bool swapped : {false, true}) {
         SCOPED_TRACE(swapped);
         auto s = swapped ? reversed(Scenarios::twoPluginsOneReadsState()) : Scenarios::twoPluginsOneReadsState();
-        offersTheChangeShort(s.plugin(0));
+        Scenarios::Detail::block(s, s.pin);
+        viewOffersNoUnblock(s, s.pin, PinRecovery::Unknown);
         const auto view = judged(s);
 
         const auto key = view->resolveByCert(idOf(s.certificate));
@@ -150,49 +175,63 @@ TEST(CardView, OneViewKnowsStateOtherUnknownIsNotAmbiguous)
         const auto pin = view->pin(s.pin);
         ASSERT_TRUE(pin.has_value());
         EXPECT_EQ(pin->plugin->pluginId(), s.plugin(0).pluginId()) << "the record is the view's";
-        EXPECT_EQ(pin->record.state, swapped ? PinState::Unknown : PinState::Operational)
+        EXPECT_EQ(pin->record.state, swapped ? PinState::Unknown : PinState::Blocked)
             << "the state is the view's, read or not";
-        EXPECT_TRUE(pin->record.canChange) << "what one plugin did not read is no disagreement";
-        EXPECT_EQ(stepPlugin(*pin, pin->changeBy), s.plugin(1).pluginId());
+        if (swapped) {
+            // A view that did not read the PIN blocked has no unblock to leave
+            // unjudged: the plugin after it is not asked.
+            EXPECT_EQ(pin->unblockBy, nullptr);
+            EXPECT_TRUE(s.card->log.entries(s.plugin(1).pluginId()).empty()) << describe(s.card->log.calls());
+        } else {
+            EXPECT_TRUE(pin->record.unblockable) << "what one plugin did not read is no disagreement";
+            EXPECT_EQ(stepPlugin(*pin, pin->unblockBy), s.plugin(1).pluginId());
+        }
     }
 }
 
 TEST(CardView, TwoKnownPinStatesDisagreeAddNoStep)
 {
     auto s = Scenarios::twoPluginsDisagreeOnPinState();
-    offersTheChangeShort(s.plugin(0));
+    Scenarios::Detail::block(s, s.pin);
+    viewOffersNoUnblock(s, s.pin, PinRecovery::Unknown);
     const auto view = judged(s);
 
     const auto pin = view->pin(s.pin);
     ASSERT_TRUE(pin.has_value()) << "the view's PIN stands";
-    EXPECT_EQ(pin->record.state, PinState::Operational);
-    EXPECT_FALSE(pin->record.canChange) << "the change the other plugin offers is not added";
-    EXPECT_EQ(pin->changeBy, nullptr);
+    EXPECT_EQ(pin->record.state, PinState::Blocked);
+    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::GetPinList), 1U) << "the plugin after the view is asked";
+    EXPECT_FALSE(pin->record.unblockable) << "the unblock the other plugin offers is not added";
+    EXPECT_EQ(pin->unblockBy, nullptr);
     const PinStatusEntry* entry = listed(*view, s.pin);
     ASSERT_NE(entry, nullptr);
-    EXPECT_FALSE(entry->canChange);
+    EXPECT_FALSE(entry->unblockable);
     EXPECT_TRUE(view->resolveByCert(idOf(s.certificate)).has_value()) << "the key is the view's";
 }
 
 // A PIN that one plugin lists twice is offered for no change, unblock or
 // activation: a mutation of it is refused (the PIN resolves to ListedTwice),
 // and the list says the same. Listed twice by the plugin after the view, it
-// adds no step to the view's PIN.
+// adds no unblock to the view's PIN.
 TEST(CardView, PinListedTwiceByAnotherViewIsOfferedForNoMutation)
 {
     for (const std::size_t twice : {0U, 1U}) {
         SCOPED_TRACE(twice);
         CardScenario s = Scenarios::Detail::twoPluginCard();
-        s.plugin(twice).script.pinView = [puk = s.puk, to = s.pin](PinStatusEntry& pin) {
+        Scenarios::Detail::block(s, s.pin);
+        viewOffersNoUnblock(s, s.pin, PinRecovery::Unknown);
+        s.plugin(twice).script.pinView = [said = s.plugin(twice).script.pinView, puk = s.puk,
+                                          to = s.pin](PinStatusEntry& pin) {
+            if (said && !said(pin)) {
+                return false;
+            }
             if (pin.id == puk) {
                 pin.id = to;
             }
             return true;
         };
-        Scenarios::Detail::putInTransport(s, /*activatable=*/true);
-        offersTheChangeShort(s.plugin(0));
         for (const auto purpose : {CardViewPurpose::PinManagement, CardViewPurpose::KeyUse}) {
             SCOPED_TRACE(static_cast<int>(purpose));
+            s.card->log.clear();
             const auto view = judged(s, purpose);
 
             const auto pin = view->pin(s.pin);
@@ -201,35 +240,18 @@ TEST(CardView, PinListedTwiceByAnotherViewIsOfferedForNoMutation)
             if (twice == 0U) {
                 ASSERT_FALSE(pin.has_value());
                 EXPECT_EQ(pin.error(), PinRefusal::ListedTwice);
+                EXPECT_FALSE(entry->canChange);
                 EXPECT_FALSE(entry->activatable);
-                EXPECT_FALSE(entry->unblockable);
                 EXPECT_FALSE(entry->unblockedBy.has_value());
             } else {
                 ASSERT_TRUE(pin.has_value());
-                EXPECT_EQ(pin->changeBy, nullptr);
-                EXPECT_TRUE(entry->activatable) << "the view's own steps stand";
-                EXPECT_TRUE(entry->unblockable);
+                EXPECT_EQ(s.card->log.count(kSecond, CardEntry::GetPinList), 1U) << "the plugin after it is asked";
+                EXPECT_EQ(pin->unblockBy, nullptr);
+                EXPECT_TRUE(entry->canChange) << "the view's own steps stand";
             }
-            EXPECT_FALSE(entry->canChange);
+            EXPECT_FALSE(entry->unblockable);
         }
     }
-}
-
-// The key waits for an activation the card's view cannot tell is possible;
-// the plugin after it describes the key under another PIN, and so adds no
-// activation.
-TEST(CardView, AKeyThePluginAfterTheViewPutsUnderAnotherPinGetsNoActivation)
-{
-    auto s = Scenarios::twoPluginsDisagreeOnPinScope();
-    Scenarios::Detail::keyWaitsForActivation(s, true);
-    offersTheActivationShort(s.plugin(0));
-    const auto view = judged(s);
-
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_TRUE(key.has_value()) << "the view's key stands";
-    EXPECT_EQ(key->plugin->pluginId(), kFirst);
-    EXPECT_FALSE(key->record.activatable);
-    EXPECT_EQ(key->activateBy, nullptr);
 }
 
 TEST(CardView, ViewWithoutAuthoritativeReadNeitherOffersUnblockNorIsAmbiguous)
@@ -337,14 +359,14 @@ class CardViewNonStateField : public ::testing::TestWithParam<NonStateField>
 
 } // namespace
 
-// The card's view offers the change and the key's activation short, so the
-// plugin after it is asked for both PINs and the key. A field that is no
-// state never makes the two disagree: the steps are added, and every other
-// field of the records is the view's.
+// The card's view has not judged the unblock of the key's blocked PIN, so the
+// plugin after it is asked for its PINs. A field that is no state never makes
+// the two disagree: the unblock is added whenever the other offers it, and
+// every other field of the records is the view's. Keys are not asked about.
 TEST_P(CardViewNonStateField, NonStateFieldsNeverCauseAmbiguity)
 {
     const NonStateField& field = GetParam();
-    auto s = Scenarios::twoPluginsAgree();
+    auto s = Scenarios::onlyTheSecondPluginOffersTheUnblock();
     Scenarios::Detail::keyWaitsForActivation(s, true);
     if (field.pin) {
         s.plugin(1).script.pinView = [edit = field.pin](PinStatusEntry& e) {
@@ -364,35 +386,230 @@ TEST_P(CardViewNonStateField, NonStateFieldsNeverCauseAmbiguity)
             return true;
         };
     }
-    offersTheChangeShort(s.plugin(0));
-    offersTheActivationShort(s.plugin(0));
     const auto view = judged(s);
 
+    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::GetPinList), 1U);
+    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::ReadKeys), 0U) << "no key is asked about";
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value()) << "a field that is no state is never a disagreement";
     EXPECT_EQ(key->plugin->pluginId(), kFirst);
-    const auto secondKey = s.publishedKey(s.key, 1);
-    ASSERT_TRUE(secondKey.has_value());
-    EXPECT_EQ(key->record.activatable, secondKey->activatable) << "the activation is added as the other offers it";
-    auto ownKey = s.publishedKey(s.key, 0);
+    const auto ownKey = s.publishedKey(s.key, 0);
     ASSERT_TRUE(ownKey.has_value());
-    ownKey->activatable = key->record.activatable;
-    EXPECT_EQ(key->record, *ownKey) << "every other field is the view's";
+    EXPECT_EQ(key->record, *ownKey) << "the key is the view's";
     EXPECT_EQ(key->certificate.pairing, Pairing::Proven);
-    for (const auto& id : {s.pin, s.puk}) {
-        const auto pin = view->pin(id);
-        ASSERT_TRUE(pin.has_value());
-        EXPECT_EQ(pin->plugin->pluginId(), kFirst);
-        auto own = s.publishedPin(id, 0);
-        ASSERT_TRUE(own.has_value());
-        EXPECT_EQ(pin->record.canChange, s.publishedPin(id, 1)->canChange) << "the change as the other offers it";
-        own->canChange = pin->record.canChange;
-        EXPECT_EQ(pin->record, *own) << "every other field is the view's";
+
+    const auto pin = view->pin(s.pin);
+    ASSERT_TRUE(pin.has_value());
+    EXPECT_EQ(pin->plugin->pluginId(), kFirst);
+    const auto theirs = s.publishedPin(s.pin, 1);
+    ASSERT_TRUE(theirs.has_value());
+    auto expected = s.publishedPin(s.pin, 0);
+    ASSERT_TRUE(expected.has_value());
+    const bool offered = theirs->unblockable && theirs->recovery != PinRecovery::Unknown;
+    if (offered) {
+        expected->unblockable = true;
+        expected->unblockedBy = theirs->unblockedBy;
+        expected->unblockStyle = theirs->unblockStyle;
+        expected->unblocksLeft = theirs->unblocksLeft;
+        expected->recovery = theirs->recovery;
+        if (!expected->blockedGuidance) {
+            expected->blockedGuidance = theirs->blockedGuidance;
+        }
     }
+    EXPECT_EQ(pin->unblockBy != nullptr, offered) << "the unblock is added as the other offers it";
+    EXPECT_EQ(pin->record, *expected) << "every other field is the view's";
 }
 
 INSTANTIATE_TEST_SUITE_P(EveryField, CardViewNonStateField, ::testing::ValuesIn(nonStateFields()),
                          [](const ::testing::TestParamInfo<NonStateField>& info) {
+                             return std::string{info.param.name};
+                         });
+
+// --- where the plugin after the card's view is asked ---------------------------
+//
+// The card's view judges every step it publishes. The plugin after it is
+// asked only for the unblock of a blocked PIN that is no unblocking code, that
+// the view offers no unblock for and whose recovery the view has not judged
+// (Unknown). A change, the activation of a transport PIN and the activation of
+// a key are the view's alone, offered or not.
+
+TEST(CardView, ATransportPinTheViewOffersNoActivationForIsNotSupplemented)
+{
+    auto s = Scenarios::Detail::twoPluginCard();
+    Scenarios::Detail::putInTransport(s, /*activatable=*/true);
+    s.plugin(0).script.pinView = [id = s.pin](PinStatusEntry& pin) {
+        if (pin.id == id) {
+            pin.activatable = false;
+        }
+        return true;
+    };
+    ASSERT_TRUE(s.publishedPin(s.pin, 1)->activatable) << "the plugin after the view would offer it";
+    for (const auto purpose : {CardViewPurpose::PinManagement, CardViewPurpose::KeyUse}) {
+        SCOPED_TRACE(static_cast<int>(purpose));
+        s.card->log.clear();
+        const auto view = judged(s, purpose);
+
+        const auto pin = view->pin(s.pin);
+        ASSERT_TRUE(pin.has_value());
+        EXPECT_EQ(pin->record.state, PinState::Transport);
+        EXPECT_FALSE(pin->record.activatable) << "the view's judgement stands";
+        EXPECT_EQ(pin->unblockBy, nullptr);
+        EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
+        const PinStatusEntry* entry = listed(*view, s.pin);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_FALSE(entry->activatable);
+    }
+}
+
+TEST(CardView, AnUnblockingCodeTheViewOffersNoChangeForIsNotSupplemented)
+{
+    auto s = Scenarios::Detail::twoPluginCard();
+    s.plugin(1).script.pinView = [puk = s.puk](PinStatusEntry& pin) {
+        if (pin.id == puk) {
+            pin.canChange = true;
+        }
+        return true;
+    };
+    ASSERT_FALSE(s.publishedPin(s.puk, 0)->canChange);
+    for (const auto purpose : {CardViewPurpose::PinManagement, CardViewPurpose::KeyUse}) {
+        SCOPED_TRACE(static_cast<int>(purpose));
+        s.card->log.clear();
+        const auto view = judged(s, purpose);
+
+        const auto puk = view->pin(s.puk);
+        ASSERT_TRUE(puk.has_value());
+        EXPECT_FALSE(puk->record.canChange) << "the view's judgement stands";
+        EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
+        const PinStatusEntry* entry = listed(*view, s.puk);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_FALSE(entry->canChange);
+    }
+}
+
+TEST(CardView, AKeyTheViewCannotActivateIsNotSupplemented)
+{
+    auto s = Scenarios::twoPluginsAgree();
+    Scenarios::Detail::keyWaitsForActivation(s, true);
+    offersTheActivationShort(s.plugin(0));
+    // No PIN is short of a step either: the key is the only question.
+    s.card->pin(s.puk).declared.canChange = true;
+    const auto view = judged(s);
+
+    const auto key = view->resolveByCert(idOf(s.certificate));
+    ASSERT_TRUE(key.has_value());
+    EXPECT_EQ(key->plugin->pluginId(), kFirst);
+    EXPECT_TRUE(key->record.activationPending);
+    EXPECT_FALSE(key->record.activatable) << "the view's judgement stands";
+    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::ReadKeys), 0U);
+    EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
+    const ListedKey* entry = listed(*view, s.key);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_FALSE(entry->record.activatable);
+}
+
+namespace {
+
+struct UnblockJudgement
+{
+    const char* name;
+    // Arranges the card; the PIN asked about is returned.
+    LibreSCRS::Plugin::PinId (*arrange)(CardScenario& s);
+    // Whether the view has left the unblock unjudged, so the plugin after it
+    // is asked and its unblock is taken.
+    bool supplemented;
+};
+
+void PrintTo(const UnblockJudgement& c, std::ostream* os)
+{
+    *os << c.name;
+}
+
+const UnblockJudgement kUnblockJudgements[] = {
+    {"BlockedNoUnblockRecoveryUnknown",
+     [](CardScenario& s) {
+         Scenarios::Detail::block(s, s.pin);
+         viewOffersNoUnblock(s, s.pin, PinRecovery::Unknown);
+         return s.pin;
+     },
+     true},
+    {"BlockedNoUnblockIssuerRecovers",
+     [](CardScenario& s) {
+         Scenarios::Detail::block(s, s.pin);
+         viewOffersNoUnblock(s, s.pin, PinRecovery::IssuerProcess);
+         return s.pin;
+     },
+     false},
+    {"BlockedNoUnblockNoRecovery",
+     [](CardScenario& s) {
+         Scenarios::Detail::block(s, s.pin);
+         viewOffersNoUnblock(s, s.pin, PinRecovery::None);
+         return s.pin;
+     },
+     false},
+    {"BlockedUnblockableRecoveryUnknown",
+     [](CardScenario& s) {
+         Scenarios::Detail::block(s, s.pin);
+         s.plugin(0).script.pinView = [id = s.pin](PinStatusEntry& pin) {
+             if (pin.id == id) {
+                 pin.recovery = PinRecovery::Unknown;
+             }
+             return true;
+         };
+         return s.pin;
+     },
+     false},
+    {"UsableNoUnblockRecoveryUnknown",
+     [](CardScenario& s) {
+         viewOffersNoUnblock(s, s.pin, PinRecovery::Unknown);
+         return s.pin;
+     },
+     false},
+    {"BlockedUnblockingCode",
+     [](CardScenario& s) {
+         Scenarios::Detail::block(s, s.puk);
+         viewOffersNoUnblock(s, s.puk, PinRecovery::Unknown);
+         return s.puk;
+     },
+     false},
+};
+
+class CardViewUnblockJudgement : public ::testing::TestWithParam<UnblockJudgement>
+{};
+
+} // namespace
+
+// The plugin after the view is read exactly when its unblock is taken: the
+// one rule decides both whether it is asked and what is added.
+TEST_P(CardViewUnblockJudgement, ThePluginAfterTheViewIsAskedOnlyForAnUnjudgedUnblock)
+{
+    const UnblockJudgement& c = GetParam();
+    auto s = Scenarios::Detail::twoPluginCard();
+    const auto id = c.arrange(s);
+    const auto own = s.publishedPin(id, 0);
+    ASSERT_TRUE(own.has_value());
+    s.card->log.clear();
+
+    const auto view = judgedFor(s, id);
+
+    const auto pin = view->pin(id);
+    ASSERT_TRUE(pin.has_value());
+    EXPECT_EQ(pin->plugin->pluginId(), kFirst) << "the record is the view's";
+    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::GetPinList), c.supplemented ? 1U : 0U)
+        << describe(s.card->log.calls());
+    if (c.supplemented) {
+        ASSERT_NE(pin->unblockBy, nullptr);
+        EXPECT_EQ(pin->unblockBy->pluginId(), kSecond);
+        EXPECT_TRUE(pin->record.unblockable);
+        EXPECT_EQ(pin->record.recovery, PinRecovery::HolderViaPuk);
+        EXPECT_EQ(pin->record.unblockedBy, s.puk);
+    } else {
+        EXPECT_EQ(pin->unblockBy, nullptr);
+        EXPECT_EQ(pin->record, *own) << "the view's record, every step as it judges it";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryJudgement, CardViewUnblockJudgement, ::testing::ValuesIn(kUnblockJudgements),
+                         [](const ::testing::TestParamInfo<UnblockJudgement>& info) {
                              return std::string{info.param.name};
                          });
 
@@ -621,12 +838,14 @@ TEST(CardView, PinWithoutANameIsNotListedAndItsKeyIsNotOffered)
 
 // --- which plugin decides -----------------------------------------------------------
 
-// The record of a PIN is the card's view's; a step the view offers short is
-// carried out by the plugin after it when that plugin offers it.
-TEST(CardView, ThePinRecordIsTheViewsAndAMissingStepIsTheNextPlugins)
+// The record of a PIN is the card's view's, and so is every step but an
+// unblock the view has not judged, which the plugin after it carries out when
+// it offers it.
+TEST(CardView, ThePinRecordIsTheViewsAndOnlyAnUnjudgedUnblockIsTheNextPlugins)
 {
     {
-        // The card's view reads no state; the plugin after it does.
+        // The card's view reads no state and offers no change; the plugin
+        // after it does both. The change is the view's judgement.
         auto s = reversed(Scenarios::twoPluginsOneReadsState());
         ASSERT_EQ(s.plugin(0).pluginId(), kSecond);
         offersTheChangeShort(s.plugin(0));
@@ -634,7 +853,8 @@ TEST(CardView, ThePinRecordIsTheViewsAndAMissingStepIsTheNextPlugins)
         ASSERT_TRUE(pin.has_value());
         EXPECT_EQ(pin->plugin->pluginId(), kSecond);
         EXPECT_EQ(pin->record.state, PinState::Unknown);
-        EXPECT_EQ(stepPlugin(*pin, pin->changeBy), kFirst);
+        EXPECT_FALSE(pin->record.canChange);
+        EXPECT_TRUE(s.card->log.entries(kFirst).empty()) << describe(s.card->log.calls());
     }
     {
         // Both read the state; only the plugin after the view knows how the
@@ -647,15 +867,16 @@ TEST(CardView, ThePinRecordIsTheViewsAndAMissingStepIsTheNextPlugins)
         EXPECT_EQ(pin->record.recovery, PinRecovery::HolderViaPuk);
     }
     {
-        // The view knows the recovery and no state; the plugin after it the
-        // state and no recovery. Neither contradicts the other.
+        // The view knows the recovery and reads no state; the plugin after it
+        // reads the PIN blocked. The view did not read it blocked, so it left
+        // no unblock unjudged.
         auto s = Scenarios::firstPluginReadsNoStateSecondKnowsNoRecovery();
-        offersTheChangeShort(s.plugin(0));
         const auto pin = judged(s)->pin(s.pin);
         ASSERT_TRUE(pin.has_value());
         EXPECT_EQ(pin->plugin->pluginId(), kFirst);
         EXPECT_EQ(pin->record.state, PinState::Unknown) << "the state is the view's";
-        EXPECT_EQ(stepPlugin(*pin, pin->changeBy), kSecond);
+        EXPECT_EQ(pin->unblockBy, nullptr);
+        EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
     }
     {
         // A view that offers every step is the only one there is.
@@ -664,36 +885,33 @@ TEST(CardView, ThePinRecordIsTheViewsAndAMissingStepIsTheNextPlugins)
         const auto pin = judged(s)->pin(s.pin);
         ASSERT_TRUE(pin.has_value());
         EXPECT_EQ(pin->plugin->pluginId(), kFirst);
-        EXPECT_EQ(pin->changeBy, nullptr);
         EXPECT_EQ(pin->unblockBy, nullptr);
-        EXPECT_EQ(pin->activateBy, nullptr);
         EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
     }
 }
 
-// The key goes through the card's view, with its PIN; an activation the view
-// cannot offer goes through the plugin after it.
+// The key goes through the card's view, with its PIN, its activation
+// included.
 TEST(CardView, DecidingPluginForKeyFollowsItsPin)
 {
     auto s = Scenarios::twoPluginsAgree();
     Scenarios::Detail::keyWaitsForActivation(s, true);
-    offersTheActivationShort(s.plugin(0));
     const auto view = judged(s);
 
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value());
     EXPECT_EQ(key->plugin->pluginId(), kFirst);
     EXPECT_EQ(key->plugin, view->pin(s.pin)->plugin);
-    EXPECT_TRUE(key->record.activatable) << "the activation the view could not offer";
-    ASSERT_NE(key->activateBy, nullptr);
-    EXPECT_EQ(key->activateBy->pluginId(), kSecond);
+    EXPECT_TRUE(key->record.activationPending);
+    EXPECT_TRUE(key->record.activatable) << "the view's own activation";
+    EXPECT_EQ(s.card->log.count(kSecond, CardEntry::ReadKeys), 0U);
 }
 
-TEST(CardView, AnActivationTheViewDoesNotOfferIsTheNextPlugins)
+TEST(CardView, AnActivationTheViewDoesNotOfferIsNoOtherPlugins)
 {
     {
-        // The card's view reads the key as active: no step is short, and the
-        // plugin after it is not asked about the key.
+        // The card's view reads the key as active: the plugin after it, which
+        // reads it waiting, is not asked about the key.
         const auto s = Scenarios::keyWithoutPinPendingSecondPluginReadsIt();
         const auto view = judged(s);
 
@@ -705,7 +923,7 @@ TEST(CardView, AnActivationTheViewDoesNotOfferIsTheNextPlugins)
     }
     {
         // The view reads that the key waits and cannot tell it can be
-        // activated; the plugin after it can.
+        // activated; the plugin after it can. The view's word stands.
         auto s = Scenarios::keyWithoutPinPendingSecondPluginReadsIt();
         s.plugin(0).script.keyView = [](KeyData& record) {
             record.activatable = false;
@@ -717,47 +935,22 @@ TEST(CardView, AnActivationTheViewDoesNotOfferIsTheNextPlugins)
         ASSERT_TRUE(key.has_value());
         EXPECT_EQ(key->plugin->pluginId(), kFirst);
         EXPECT_TRUE(key->record.activationPending);
-        EXPECT_TRUE(key->record.activatable);
-        ASSERT_NE(key->activateBy, nullptr);
-        EXPECT_EQ(key->activateBy->pluginId(), kSecond);
+        EXPECT_FALSE(key->record.activatable);
+        EXPECT_EQ(s.card->log.count(kSecond, CardEntry::ReadKeys), 0U);
     }
-}
-
-TEST(CardView, TheViewsPendingActivationStandsWhenTheNextPluginActivates)
-{
-    // The card's view reads that the key waits for activation and cannot tell
-    // it can be activated; the plugin after it does not read that the key
-    // waits. The view's word stands, and the activation is the other's.
-    auto s = Scenarios::twoPluginsAgree();
-    Scenarios::Detail::keyWaitsForActivation(s, true);
-    offersTheActivationShort(s.plugin(0));
-    s.plugin(1).script.keyView = [](KeyData& key) {
-        key.activationPending = false;
-        return true;
-    };
-    const auto view = judged(s);
-
-    const auto key = view->resolveByCert(idOf(s.certificate));
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(key->plugin->pluginId(), kFirst);
-    EXPECT_TRUE(key->record.activationPending) << "not read is not 'active'";
-    ASSERT_NE(key->activateBy, nullptr);
-    EXPECT_EQ(key->activateBy->pluginId(), kSecond);
 }
 
 namespace {
 
-// @p pin without the fields of the steps a supplement may add.
-PinStatusEntry withoutSteps(PinStatusEntry pin)
+// @p pin without the fields of the unblock a supplement may add.
+PinStatusEntry withoutUnblock(PinStatusEntry pin)
 {
-    pin.canChange = false;
     pin.unblockable = false;
     pin.unblockedBy.reset();
     pin.unblockStyle = {};
     pin.unblocksLeft = {};
     pin.recovery = PinRecovery::Unknown;
     pin.blockedGuidance.reset();
-    pin.activatable = false;
     return pin;
 }
 
@@ -774,8 +967,8 @@ std::optional<PinStatusEntry> listedBy(const LibreSCRS::Plugin::CardPlugin& plug
 
 // The list carries the record of the plugin a change goes through. On a view
 // with a supplement the record is still the view's plugin's, but for the
-// steps the supplement offers, and each of those is offered by the plugin
-// it goes through.
+// unblock the supplement offers, which is offered by the plugin it goes
+// through. A key is always the view's own.
 TEST(CardView, RecordAndActionComeFromTheSamePlugin)
 {
     std::vector<Scenarios::NamedScenario> scenarios = Scenarios::all();
@@ -785,8 +978,6 @@ TEST(CardView, RecordAndActionComeFromTheSamePlugin)
                                                  &Scenarios::theSecondPluginNamesThePinOtherwise});
     scenarios.push_back(
         Scenarios::NamedScenario{"theSecondPluginReadsAnotherState", &Scenarios::theSecondPluginReadsAnotherState});
-    scenarios.push_back(Scenarios::NamedScenario{"theSecondPluginReadsAnotherRecovery",
-                                                 &Scenarios::theSecondPluginReadsAnotherRecovery});
     std::size_t supplementedSteps = 0;
     for (const auto& scenario : scenarios) {
         for (const bool supplemented : {false, true}) {
@@ -805,29 +996,18 @@ TEST(CardView, RecordAndActionComeFromTheSamePlugin)
                 if (view->underSecureMessagingRules()) {
                     continue;
                 }
-                if (!pin->changeBy && !pin->unblockBy && !pin->activateBy) {
+                if (!pin->unblockBy) {
                     EXPECT_EQ(pin->record, *own) << "and the record is its own";
                     continue;
                 }
-                EXPECT_EQ(withoutSteps(pin->record), withoutSteps(*own)) << "the record is the view's but for steps";
-                const auto offeredBy = [&](const auto& plugin, auto offers) {
-                    ++supplementedSteps;
-                    const auto theirs = listedBy(*plugin, pin->record.id, *s.session);
-                    ASSERT_TRUE(theirs.has_value()) << "the plugin of a step lists the PIN";
-                    EXPECT_TRUE(offers(*theirs)) << "and offers the step";
-                };
-                if (pin->changeBy) {
-                    offeredBy(pin->changeBy, [](const PinStatusEntry& p) { return p.canChange; });
-                }
-                if (pin->unblockBy) {
-                    offeredBy(pin->unblockBy, [&](const PinStatusEntry& p) {
-                        return p.unblockable && p.unblockedBy == pin->record.unblockedBy &&
-                               p.recovery == pin->record.recovery;
-                    });
-                }
-                if (pin->activateBy) {
-                    offeredBy(pin->activateBy, [](const PinStatusEntry& p) { return p.activatable; });
-                }
+                ++supplementedSteps;
+                EXPECT_EQ(withoutUnblock(pin->record), withoutUnblock(*own))
+                    << "the record is the view's but for the unblock";
+                const auto theirs = listedBy(*pin->unblockBy, pin->record.id, *s.session);
+                ASSERT_TRUE(theirs.has_value()) << "the plugin of the unblock lists the PIN";
+                EXPECT_TRUE(theirs->unblockable && theirs->unblockedBy == pin->record.unblockedBy &&
+                            theirs->recovery == pin->record.recovery)
+                    << "and offers the unblock";
             }
             for (const auto& cert : view->certificates()) {
                 const auto key = view->resolveByCert(idOf(cert.certificate.derBytes));
@@ -837,23 +1017,14 @@ TEST(CardView, RecordAndActionComeFromTheSamePlugin)
                 const auto described = key->plugin->readKeys(*s.session);
                 const auto same = std::ranges::find(described, key->record.id, &KeyData::id);
                 ASSERT_NE(same, described.end()) << "the plugin that decides describes the key";
-                KeyData own = *same;
-                if (key->activateBy) {
-                    ++supplementedSteps;
-                    const auto theirs = key->activateBy->readKeys(*s.session);
-                    const auto other = std::ranges::find(theirs, key->record.id, &KeyData::id);
-                    ASSERT_NE(other, theirs.end());
-                    EXPECT_TRUE(other->activatable) << "the plugin of the activation offers it";
-                    own.activatable = key->record.activatable;
-                }
-                EXPECT_EQ(key->record, own) << "and the record is its own";
+                EXPECT_EQ(key->record, *same) << "and the record is its own";
                 ASSERT_TRUE(cert.key.has_value());
                 EXPECT_EQ(*cert.key, key->record)
                     << "the list carries the record of the plugin the operation goes through";
             }
         }
     }
-    EXPECT_GT(supplementedSteps, 0U) << "a supplemented view adds a step for some card";
+    EXPECT_GT(supplementedSteps, 0U) << "a supplemented view adds an unblock for some card";
 }
 
 TEST(CardView, ListSetComesFromFirstNonEmptyCandidate)

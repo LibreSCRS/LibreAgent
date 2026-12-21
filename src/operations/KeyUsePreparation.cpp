@@ -283,7 +283,7 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
             return ended(KeyUseEnd::KeyRefused);
         }
         const bool underSecureMessaging = view->underSecureMessagingRules();
-        // A step the view offers short for the key or its PIN is asked of the
+        // An unblock the view has not judged for the key's PIN is asked of the
         // plugin after it, by the rule the listing and every step the client
         // asks for go by; the request is then judged on what that adds.
         if (!underSecureMessaging) {

@@ -17,7 +17,7 @@ CardReadSnapshotTest 7
 CardResolutionPolicyTest 17
 CardSessionHolderTest 20
 CardTypeArbitrationTest 8
-CardViewTest 85
+CardViewTest 92
 CborRelocationTest 3
 CborRoundTripTest 14
 CddlVocabularyTest 17
@@ -79,7 +79,7 @@ IdentityPrefetchTest 17
 IdentityReadFlowTest 49
 IdentityTest 3
 KeyActivationFlowTest 28
-KeyUsePreparationTest 47
+KeyUsePreparationTest 48
 LeaseManagerTest 20
 LmCertReaderKatTest 23
 LmRawCryptoTest 51
@@ -97,7 +97,7 @@ OperationPhaseTest 2
 OperationStateTest 8
 PinChangeFlowTest 42
 PinIdTextTest 12
-PinManageFlowTest 40
+PinManageFlowTest 41
 Pkcs11BrokerTest 51
 Pkcs11LeaseInvalidationTest 5
 Pkcs11SecurityTest 9

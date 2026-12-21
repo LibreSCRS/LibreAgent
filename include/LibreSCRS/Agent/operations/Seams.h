@@ -293,12 +293,15 @@ public:
 //     CardPlugin entry point; signatures mirror the LM virtuals (secrets are
 //     cleansing Secure::Strings — pinned by the LM's own static_asserts —
 //     never std::string copies). The session comes from the flow's
-//     CardSessionHolder exactly like the cert seam. A change is asked of ONE
+//     CardSessionHolder exactly like the cert seam. A step is asked of ONE
 //     plugin: `plugin` of a mutating entry is the plugin that decides for
-//     that PIN or key, on the SAME passed session — never a new one, and
-//     never another plugin after it. A plugin that does not implement the
-//     entry answers Unsupported: a VALID result, the answer, not an entry
-//     error. Production: LmCredentialManager; Fake* for tests.
+//     that PIN or key, on the SAME passed session — never a new one. That
+//     is the plugin of the card's view, except for the unblock of a blocked
+//     PIN the view has not judged, which goes to the plugin after it that
+//     offers it (CardView::supplementFor); a step that plugin refuses is not
+//     asked of another. A plugin that does not implement the entry answers
+//     Unsupported: a VALID result, the answer, not an entry error.
+//     Production: LmCredentialManager; Fake* for tests.
 
 // Result of CredentialManager::list: the PINs a card view lists and the keys
 // it lists, each as the plugin that decides for it publishes it. Both empty

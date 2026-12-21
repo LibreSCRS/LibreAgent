@@ -301,15 +301,21 @@ TEST(KeyUsePreparation, AnUnblockOnlyThePluginAfterTheViewOffersIsOfferedThrough
     EXPECT_EQ(rig.card.card->pin(rig.card.pin).retriesLeft, 3) << "the PIN was reset";
 }
 
-// The plugin after the view reads the blocked PIN apart from it: no step is
-// offered, the operation ends with the notice the view gives, and no secret is
-// asked for.
+// The view has not judged the unblock of the key's blocked PIN, and the plugin
+// after it reads the PIN apart (under another identity, or in another state):
+// it is asked and adds nothing. A view that knows only the issuer recovers the
+// PIN has judged the unblock: the plugin after it is not asked. Either way no
+// step is offered, the operation ends with the notice the view gives, and no
+// secret is asked for.
 TEST(KeyUsePreparation, APluginAfterTheViewThatReadsThePinApartOffersNoStep)
 {
     using Make = Scenarios::CardScenario (*)();
-    for (const Make make :
-         {&Scenarios::theSecondPluginNamesThePinOtherwise, &Scenarios::theSecondPluginReadsAnotherState,
-          &Scenarios::theSecondPluginReadsAnotherRecovery}) {
+    const std::pair<Make, std::size_t> cases[] = {
+        {&Scenarios::theSecondPluginNamesThePinOtherwise, 1U},
+        {&Scenarios::theSecondPluginReadsAnotherState, 1U},
+        {&Scenarios::theSecondPluginReadsAnotherRecovery, 0U},
+    };
+    for (const auto& [make, asked] : cases) {
         Rig rig{make()};
 
         const auto verdict = rig.prepare();
@@ -317,6 +323,58 @@ TEST(KeyUsePreparation, APluginAfterTheViewThatReadsThePinApartOffersNoStep)
         EXPECT_EQ(verdict.end, KeyUseEnd::PinBlocked);
         EXPECT_FALSE(rig.prompter.askedForASecret());
         EXPECT_TRUE(mutationsOf(rig.card).empty());
+        EXPECT_EQ(rig.card.card->log.count("scripted-second", CardEntry::GetPinList), asked)
+            << describe(rig.card.card->log.calls());
+    }
+}
+
+// The card's view offers no activation of the key's transport PIN, or of the
+// key; the plugin after it would. The preparation gives the view's notice,
+// asks no other plugin and changes nothing.
+TEST(KeyUsePreparation, AnActivationTheViewDoesNotOfferIsNotTakenFromAnotherPlugin)
+{
+    struct Case
+    {
+        const char* name;
+        void (*arrange)(Scenarios::CardScenario&);
+        NoticeKind notice;
+    };
+    const Case cases[] = {
+        {"transportPin",
+         [](Scenarios::CardScenario& s) {
+             Scenarios::Detail::putInTransport(s, /*activatable=*/true);
+             s.plugin(0).script.pinView = [id = s.pin](LibreSCRS::Plugin::PinStatusEntry& pin) {
+                 if (pin.id == id) {
+                     pin.activatable = false;
+                     pin.canChange = false;
+                 }
+                 return true;
+             };
+         },
+         NoticeKind::PinTransport},
+        {"key",
+         [](Scenarios::CardScenario& s) {
+             Scenarios::Detail::keyWaitsForActivation(s, /*activatable=*/true);
+             s.plugin(0).script.keyView = [](LibreSCRS::Plugin::KeyData& key) {
+                 key.activatable = false;
+                 return true;
+             };
+         },
+         NoticeKind::KeyNotActive},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto scenario = Scenarios::Detail::twoPluginCard();
+        c.arrange(scenario);
+        Rig rig{std::move(scenario)};
+
+        const auto verdict = rig.prepare();
+
+        EXPECT_EQ(verdict.end, KeyUseEnd::KeyNotActive);
+        ASSERT_EQ(rig.prompter.kinds(), (std::vector{Kind::Notice}));
+        EXPECT_EQ(rig.prompter.shown.front().notice, c.notice);
+        EXPECT_TRUE(mutationsOf(rig.card).empty());
+        EXPECT_TRUE(rig.card.card->log.calls("scripted-second").empty()) << describe(rig.card.card->log.calls());
     }
 }
 

@@ -723,9 +723,9 @@ TEST(PinManageFlow, PluginErrorWithoutRetriesIsNotAWrongPin)
 
 namespace {
 
-// Two plugins read one card; the first, the card's view, offers every step
-// short and has no source for how a PIN is recovered, so the second is asked
-// and decides for the PIN and for the key.
+// Two plugins read one card; the first, the card's view, offers no step and
+// has no source for how a PIN is recovered. The second offers every step;
+// of them only an unblock of a blocked PIN is taken from it.
 Scenarios::CardScenario secondPluginDecides(void (*state)(Scenarios::CardScenario&))
 {
     auto s = Scenarios::Detail::twoPluginCard();
@@ -782,9 +782,14 @@ const Step kSteps[] = {
 
 } // namespace
 
-TEST(PinManageFlow, MutationGoesThroughTheDecidingPlugin)
+// The one step the plugin after the view carries out: the unblock the view has
+// not judged.
+TEST(PinManageFlow, TheUnblockTheViewHasNotJudgedGoesThroughThePluginAfterIt)
 {
     for (const auto& step : kSteps) {
+        if (step.name != "unblock") {
+            continue; // AStepOtherThanTheUnblockGoesOnlyThroughTheCardsView
+        }
         Rig rig{secondPluginDecides(step.state)};
 
         const auto result = step.run(rig);
@@ -794,6 +799,43 @@ TEST(PinManageFlow, MutationGoesThroughTheDecidingPlugin)
         EXPECT_FALSE(mutations.empty()) << step.name;
         for (const auto& call : mutations) {
             EXPECT_EQ(call.pluginId, "scripted-second") << step.name << "\n" << describe(rig.card.card->log.calls());
+        }
+    }
+}
+
+// A change, an activation of the transport PIN and an activation of the key
+// are the card's view's alone. The view offers none of them and the plugin
+// after it offers each: the step is refused before any dialog and no plugin
+// carries it out. Offered by the view, each goes through the view's plugin,
+// though the plugin after it manages PINs as well.
+TEST(PinManageFlow, AStepOtherThanTheUnblockGoesOnlyThroughTheCardsView)
+{
+    for (const auto& step : kSteps) {
+        if (step.name == "unblock") {
+            continue; // the one step the plugin after the view may add
+        }
+        {
+            Rig rig{secondPluginDecides(step.state)};
+
+            const auto result = step.run(rig);
+
+            EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported) << step.name;
+            EXPECT_TRUE(rig.prompter.calls.empty()) << step.name;
+            EXPECT_TRUE(mutationsOf(rig.card).empty()) << step.name << "\n" << describe(rig.card.card->log.calls());
+        }
+        {
+            auto scenario = Scenarios::Detail::twoPluginCard();
+            step.state(scenario);
+            Rig rig{std::move(scenario)};
+
+            const auto result = step.run(rig);
+
+            EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << step.name;
+            const auto mutations = mutationsOf(rig.card);
+            EXPECT_FALSE(mutations.empty()) << step.name;
+            for (const auto& call : mutations) {
+                EXPECT_EQ(call.pluginId, "scripted-first") << step.name << "\n" << describe(rig.card.card->log.calls());
+            }
         }
     }
 }
@@ -1358,19 +1400,33 @@ TEST(PinManageFlow, TheListingOffersTheUnblockOnlyThePluginAfterTheViewOffers)
     EXPECT_EQ(rig.card.card->pin(rig.card.pin).retriesLeft, 3) << "the PIN was reset";
 }
 
-// The plugin after the view reads the PIN apart from it: under another
-// identity, or in another state, or with another way to recover it. Nothing
-// is offered that the view does not offer, and the PIN is listed as the view
-// reads it; an unblock asked anyway is refused before any dialog.
+// The view has not judged the unblock of the blocked PIN, and the plugin
+// after it reads the PIN apart: under another identity, or in another state.
+// That plugin is asked and adds nothing. A view that knows only the issuer
+// recovers the PIN has judged the unblock, and the plugin after it, which
+// says the holder can, is not asked at all. Either way nothing is offered that
+// the view does not offer, the PIN is listed as the view reads it, and an
+// unblock asked anyway is refused before any dialog.
 TEST(PinManageFlow, APluginAfterTheViewThatReadsThePinApartAddsNothing)
 {
     using Make = Scenarios::CardScenario (*)();
-    for (const auto& [name, make] :
-         {std::pair<std::string_view, Make>{"another identity", &Scenarios::theSecondPluginNamesThePinOtherwise},
-          {"another state", &Scenarios::theSecondPluginReadsAnotherState},
-          {"another recovery", &Scenarios::theSecondPluginReadsAnotherRecovery}}) {
+    struct Case
+    {
+        std::string_view name;
+        Make make;
+        std::size_t asked; // how often the plugin after the view lists its PINs
+    };
+    for (const auto& [name, make, asked] :
+         {Case{"another identity", &Scenarios::theSecondPluginNamesThePinOtherwise, 1U},
+          Case{"another state", &Scenarios::theSecondPluginReadsAnotherState, 1U},
+          Case{"the view knows the recovery", &Scenarios::theSecondPluginReadsAnotherRecovery, 0U}}) {
         SCOPED_TRACE(name);
         Rig rig{make()};
+        // The listing, read again on the card it was made of.
+        (void)listingOf(rig.card);
+        EXPECT_EQ(rig.card.card->log.count("scripted-second", CardEntry::GetPinList), asked)
+            << describe(rig.card.card->log.calls());
+        rig.card.card->log.clear();
         const CredentialRecord* pin = recordOf(rig.snapshot, rig.card.pin);
         ASSERT_NE(pin, nullptr);
         EXPECT_FALSE(pin->unblockable);
@@ -1385,6 +1441,7 @@ TEST(PinManageFlow, APluginAfterTheViewThatReadsThePinApartAddsNothing)
         EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
         EXPECT_TRUE(rig.prompter.calls.empty());
         EXPECT_TRUE(mutationsOf(rig.card).empty());
+        EXPECT_TRUE(rig.card.card->log.calls().empty()) << "refused before the card is read";
     }
 }
 
@@ -1642,11 +1699,11 @@ std::vector<std::string> preparedThrough(Rig& rig)
 
 } // namespace
 
-// What the plugin after the card's view adds is the one step the view does not
-// offer, carried out by that plugin; every step the view offers is the view's.
-// For each state a step mends and each way two plugins can read it, the
-// listing, the step a client asks for and the preparation before a signature
-// give the one verdict, through the one plugin.
+// What the plugin after the card's view adds is an unblock the view has not
+// judged, carried out by that plugin; every other step is the view's, offered
+// or not. For each state a step mends and each way two plugins can read it,
+// the listing, the step a client asks for and the preparation before a
+// signature give the one verdict, through the one plugin.
 TEST(PinManageFlow, TheListingTheStepAndThePreparationGiveOneVerdictForEveryState)
 {
     for (const auto& state : kStepStates) {
@@ -1656,10 +1713,13 @@ TEST(PinManageFlow, TheListingTheStepAndThePreparationGiveOneVerdictForEveryStat
                 continue; // in the blocked state no recovery is the step in question
             }
             SCOPED_TRACE(std::string{state.name} + ": " + std::string{variant.name});
+            // Only an unblock is taken from the plugin after the view.
+            const Through through =
+                variant.expected == Through::Supplement && state.name != "blocked" ? Through::Nobody : variant.expected;
             const std::vector<std::string> expected =
-                variant.expected == Through::View         ? std::vector<std::string>{"scripted-first"}
-                : variant.expected == Through::Supplement ? std::vector<std::string>{"scripted-second"}
-                                                          : std::vector<std::string>{};
+                through == Through::View         ? std::vector<std::string>{"scripted-first"}
+                : through == Through::Supplement ? std::vector<std::string>{"scripted-second"}
+                                                 : std::vector<std::string>{};
 
             Rig asked{stepCard(state, variant)};
             const CredentialRecord* pin = recordOf(asked.snapshot, asked.card.pin);
@@ -1672,15 +1732,14 @@ TEST(PinManageFlow, TheListingTheStepAndThePreparationGiveOneVerdictForEveryStat
                                 : state.name == "needsChange" ? pin->canChange
                                 : state.name == "transport"   ? pin->activatable
                                                               : key->activatable;
-            EXPECT_EQ(listed, variant.expected != Through::Nobody) << "the listing";
+            EXPECT_EQ(listed, through != Through::Nobody) << "the listing";
 
             answerTheStep(asked.prompter, state.name);
             const auto result = state.name == "blocked"       ? asked.manage("unblock")
                                 : state.name == "needsChange" ? asked.manage("change")
                                 : state.name == "transport"   ? asked.manage("activate_pin")
                                                               : asked.activateKey(asked.card.key);
-            EXPECT_EQ(result.outcome == CredentialOutcome::Ok, variant.expected != Through::Nobody)
-                << "the step asked for";
+            EXPECT_EQ(result.outcome == CredentialOutcome::Ok, through != Through::Nobody) << "the step asked for";
             EXPECT_EQ(changedThrough(asked.card), expected) << describe(asked.card.card->log.calls());
 
             Rig signing{stepCard(state, variant)};
@@ -1692,21 +1751,31 @@ TEST(PinManageFlow, TheListingTheStepAndThePreparationGiveOneVerdictForEveryStat
 }
 
 // A step the card's view offers for the PIN or key a client names reads no
-// other plugin, even when another PIN of the card -- here the unblocking code,
-// which the view cannot change -- would send a listing to the next plugin.
+// other plugin, even when another PIN of the card -- here a blocked one whose
+// unblock the view has not judged -- would send a listing to the next plugin.
 TEST(PinManageFlow, AStepTheViewOffersReadsNoOtherPluginForAnotherPinsShortStep)
 {
     const auto card = [] {
-        auto s = Scenarios::Detail::twoPluginCard();
+        auto s = Scenarios::userPinAndSignPinKeys();
+        Scenarios::Detail::addPlugin(s, "scripted-second");
         Scenarios::Detail::keyWaitsForActivation(s, true);
+        Scenarios::Detail::block(s, s.otherPin);
+        s.plugin(0).script.pinView = [other = s.otherPin](LibreSCRS::Plugin::PinStatusEntry& pin) {
+            if (pin.id == other) {
+                pin.unblockable = false;
+                pin.unblockedBy.reset();
+                pin.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
+                pin.recovery = LibreSCRS::Plugin::PinRecovery::Unknown;
+            }
+            return true;
+        };
         return s;
     };
     {
         auto listed = card();
-        ASSERT_FALSE(listed.card->pin(listed.puk).declared.canChange) << "the unblocking code is short a change";
         (void)listingOf(listed);
         EXPECT_EQ(listed.card->log.count("scripted-second", CardEntry::GetPinList), 1U)
-            << "the listing asks the next plugin, for the unblocking code";
+            << "the listing asks the next plugin, for the other PIN";
     }
     for (const std::string_view step : {"change", "activate key"}) {
         SCOPED_TRACE(step);

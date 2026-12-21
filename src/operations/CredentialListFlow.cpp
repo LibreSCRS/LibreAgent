@@ -107,9 +107,9 @@ CredentialListFlow::Result CredentialListFlow::run()
     m_deps.phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::Reading));
     // The card view lists the PINs on the same held session: the PINs of the
     // first plugin that lists any, as that plugin publishes them (a plugin
-    // whose read throws lists nothing). A step that plugin offers short is
-    // asked of the next one here, as a step of the PIN asks it, so the listing
-    // offers what a step can carry out and no more. toCredentialRecord may
+    // whose read throws lists nothing). An unblock that plugin has not judged
+    // is asked of the next one here, as a step of the PIN asks it, so the
+    // listing offers what a step can carry out and no more. toCredentialRecord may
     // throw on malformed guidance/length bounds — that is caught below and
     // mapped to an Error result, so a single unrepresentable field fails this
     // op cleanly rather than escaping into the Operation's exception funnel.

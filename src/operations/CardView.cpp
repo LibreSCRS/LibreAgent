@@ -39,32 +39,18 @@ namespace {
 // --- agreement ------------------------------------------------------------------
 
 // What the card's view and the plugin after it can contradict each other
-// about. Everything else a record carries is the view's and is never compared.
+// about: the state of the PIN. Its recovery cannot: the view is asked only
+// about a PIN whose recovery it does not know. Everything else a record
+// carries is the view's and is never compared.
 struct Facts
 {
-    // A key: how it is protected, and under which PIN.
-    KeyProtection protection = KeyProtection::Unknown;
-    std::optional<PinId> keyPin;
-    // A PIN: its state and the way it is recovered.
     PinState state = PinState::Unknown;
-    PinRecovery recovery = PinRecovery::Unknown;
 };
-
-[[nodiscard]] Facts factsOf(const KeyData& key)
-{
-    Facts facts;
-    facts.protection = key.protection;
-    if (key.protection == KeyProtection::Pin) {
-        facts.keyPin = key.pin;
-    }
-    return facts;
-}
 
 [[nodiscard]] Facts factsOf(const PinStatusEntry& pin)
 {
     Facts facts;
     facts.state = pin.state;
-    facts.recovery = pin.recovery;
     return facts;
 }
 
@@ -72,18 +58,7 @@ struct Facts
 // contradicts what another did; two different readings do.
 [[nodiscard]] bool agree(const Facts& a, const Facts& b)
 {
-    if (a.protection != KeyProtection::Unknown && b.protection != KeyProtection::Unknown) {
-        if (a.protection != b.protection || a.keyPin != b.keyPin) {
-            return false;
-        }
-    }
-    if (a.state != PinState::Unknown && b.state != PinState::Unknown && a.state != b.state) {
-        return false;
-    }
-    if (a.recovery != PinRecovery::Unknown && b.recovery != PinRecovery::Unknown && a.recovery != b.recovery) {
-        return false;
-    }
-    return true;
+    return a.state == PinState::Unknown || b.state == PinState::Unknown || a.state == b.state;
 }
 
 // --- reading --------------------------------------------------------------------
@@ -277,8 +252,8 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
     };
     const bool underSecureMessaging = walkCardPlugins(session, candidates, capabilityFor(primary), token, readOne);
 
-    // The one asked for a step the card's view does not offer: the next plugin
-    // that manages PINs. A listing of certificates asks for no step.
+    // The one asked for an unblock the card's view has not judged: the next
+    // plugin that manages PINs. A listing of certificates asks for no step.
     std::shared_ptr<const CardPlugin> supplementSource;
     if (!underSecureMessaging && cardView && purpose != CardViewPurpose::CertificateListing) {
         const auto after = std::ranges::find(set, cardView);
@@ -387,11 +362,16 @@ template <typename Record, typename Id>
     return found;
 }
 
-// Whether @p pin offers no unblock: it is not an unblocking code, and it
-// cannot be unblocked here or how it is recovered is not known.
+// Whether the card's view has left the unblock of @p pin unjudged: the PIN
+// is blocked, is no unblocking code, is offered no unblock, and how it is
+// recovered is not known. The one rule for both whether the plugin after the
+// view is asked and what is taken from it. Every other step the view offers
+// or not is its judgement: a plugin that manages PINs carries out their
+// change, and one that reads a pending activation carries it out.
 [[nodiscard]] bool offersNoUnblock(const PinStatusEntry& pin)
 {
-    return pin.kind != LibreSCRS::Plugin::PinKind::Puk && (!pin.unblockable || pin.recovery == PinRecovery::Unknown);
+    return pin.state == PinState::Blocked && pin.kind != LibreSCRS::Plugin::PinKind::Puk && !pin.unblockable &&
+           pin.recovery == PinRecovery::Unknown;
 }
 
 } // namespace
@@ -403,15 +383,10 @@ void CardView::supplementPin(PinEntry& entry) const
     if (added == nullptr || !agree(factsOf(pin), factsOf(*added))) {
         return; // a supplement that reads the PIN apart adds nothing
     }
-    const auto& source = m_facts.supplementSource;
-    if (!pin.canChange && added->canChange) {
-        pin.canChange = true;
-        entry.resolved->changeBy = source;
-    }
     // The way to recover the PIN is taken only with the unblock that goes by
-    // it: the view's own unblock never runs on what another plugin knows.
-    if (pin.state == PinState::Blocked && offersNoUnblock(pin) && added->unblockable &&
-        added->recovery != PinRecovery::Unknown) {
+    // it. The view offers no unblock of its own here (offersNoUnblock), so none
+    // runs on what another plugin knows.
+    if (offersNoUnblock(pin) && added->unblockable && added->recovery != PinRecovery::Unknown) {
         pin.unblockable = true;
         pin.unblockedBy = added->unblockedBy;
         pin.unblockStyle = added->unblockStyle;
@@ -420,23 +395,7 @@ void CardView::supplementPin(PinEntry& entry) const
         if (!pin.blockedGuidance) {
             pin.blockedGuidance = added->blockedGuidance;
         }
-        entry.resolved->unblockBy = source;
-    }
-    if (pin.state == PinState::Transport && !pin.activatable && added->activatable) {
-        pin.activatable = true;
-        entry.resolved->activateBy = source;
-    }
-}
-
-void CardView::supplementKey(KeyEntry& entry) const
-{
-    const KeyData* added = onlyOne(m_supplement.keys, entry.record.id);
-    if (added == nullptr || !agree(factsOf(entry.record), factsOf(*added))) {
-        return;
-    }
-    if (entry.record.activationPending && !entry.record.activatable && added->activatable) {
-        entry.record.activatable = true;
-        entry.activateBy = m_facts.supplementSource;
+        entry.resolved->unblockBy = m_facts.supplementSource;
     }
 }
 
@@ -454,8 +413,7 @@ void CardView::resolvePins()
                 continue;
             }
             PinEntry entry;
-            entry.resolved =
-                ResolvedPin{.record = record, .plugin = view.plugin, .changeBy = {}, .unblockBy = {}, .activateBy = {}};
+            entry.resolved = ResolvedPin{.record = record, .plugin = view.plugin, .unblockBy = {}};
             if (std::ranges::count(view.pins, record.id, &PinStatusEntry::id) > 1) {
                 entry.refusal = PinRefusal::ListedTwice;
             } else if (m_supplement.pinIds.contains(record.id)) {
@@ -511,9 +469,6 @@ void CardView::resolveKeys()
              (record.protection == KeyProtection::Pin && has(*view.plugin, CardCapabilities::PinManagement)));
         if (able) {
             entry.plugin = view.plugin;
-        }
-        if (entry.agreed && m_supplement.keyIds.contains(record.id)) {
-            supplementKey(entry);
         }
         m_keyTable.emplace(record.id, std::move(entry));
     }
@@ -582,11 +537,9 @@ void CardView::resolveCertificates()
             const auto described = m_keyTable.find(key.id);
             ListedKey listed{.record = described != m_keyTable.end() ? described->second.record : key,
                              .offered = offered.contains(key.id),
-                             .plugin = nullptr,
-                             .activateBy = nullptr};
+                             .plugin = nullptr};
             if (described != m_keyTable.end() && described->second.agreed) {
                 listed.plugin = described->second.plugin;
-                listed.activateBy = described->second.activateBy;
             }
             m_keys.push_back(std::move(listed));
         }
@@ -602,7 +555,6 @@ std::expected<ResolvedKey, KeyRefusal> CardView::resolved(const CertEntry& entry
     ResolvedKey out;
     out.record = key.record;
     out.plugin = key.plugin;
-    out.activateBy = key.activateBy;
     out.certificate = m_certificates[entry.listIndex].certificate;
     out.cardCertificates = m_views[*m_certificateListView].certificates;
     return out;
@@ -658,19 +610,6 @@ std::optional<KeyData> CardView::describedKey(const KeyId& key) const
     return found->second.record;
 }
 
-namespace {
-
-// Whether @p pin, as the card's view gives it, offers a step short: no
-// change (an unblocking code included), no unblock of a blocked PIN, no
-// activation of a transport PIN.
-[[nodiscard]] bool offersAStepShort(const PinStatusEntry& pin)
-{
-    return !pin.canChange || (pin.state == PinState::Blocked && offersNoUnblock(pin)) ||
-           (pin.state == PinState::Transport && !pin.activatable);
-}
-
-} // namespace
-
 std::shared_ptr<const CardView> CardView::supplemented(Supplement supplement,
                                                        LibreSCRS::SmartCard::CardSession& session) const
 {
@@ -687,9 +626,8 @@ std::shared_ptr<const CardView> CardView::supplemented(Supplement supplement,
     }
     if (LibreSCRS::log::traceEnabled(LibreSCRS::log::TraceChannel::Sign)) {
         LibreSCRS::log::trace(LibreSCRS::log::TraceChannel::Sign,
-                              std::format("card-view: {} supplements {} PIN(s) and {} key(s)",
-                                          m_facts.supplementSource->pluginId(), supplement.pinIds.size(),
-                                          supplement.keyIds.size()));
+                              std::format("card-view: {} supplements {} PIN(s)", m_facts.supplementSource->pluginId(),
+                                          supplement.pinIds.size()));
     }
     return std::shared_ptr<const CardView>(new CardView(m_given, std::move(facts), std::move(supplement)));
 }
@@ -702,7 +640,7 @@ std::shared_ptr<const CardView> CardView::supplementFor(const PinId& pin, LibreS
         return nullptr;
     }
     const auto found = m_pinTable.find(pin);
-    if (found == m_pinTable.end() || found->second.refusal || !offersAStepShort(found->second.resolved->record)) {
+    if (found == m_pinTable.end() || found->second.refusal || !offersNoUnblock(found->second.resolved->record)) {
         return nullptr;
     }
     Supplement next = m_supplement;
@@ -713,44 +651,15 @@ std::shared_ptr<const CardView> CardView::supplementFor(const PinId& pin, LibreS
     return supplemented(std::move(next), session);
 }
 
-std::shared_ptr<const CardView> CardView::supplementFor(const KeyId& key, LibreSCRS::SmartCard::CardSession& session,
-                                                        const LibreSCRS::CancelToken& token) const
-{
-    const auto& source = m_facts.supplementSource;
-    if (m_facts.underSecureMessagingRules || !source || token.isCancelled() || m_supplement.keyIds.contains(key)) {
-        return nullptr;
-    }
-    const auto found = m_keyTable.find(key);
-    if (found == m_keyTable.end() || !found->second.agreed) {
-        return nullptr;
-    }
-    const KeyData& record = found->second.record;
-    // Only a plugin that reads keys is asked for them.
-    if (!record.activationPending || record.activatable || !has(*source, CardCapabilities::PKI)) {
-        return nullptr;
-    }
-    Supplement next = m_supplement;
-    if (!next.keys) {
-        next.keys = guarded(*source, "readKeys", [&] { return source->readKeys(session); });
-    }
-    next.keyIds.insert(key);
-    return supplemented(std::move(next), session);
-}
-
 namespace {
 
-// @p view with what its supplement source offers for @p pins, then @p keys.
+// @p view with what its supplement source offers for @p pins.
 std::shared_ptr<const CardView> supplemented(std::shared_ptr<const CardView> view, const std::vector<PinId>& pins,
-                                             const std::vector<KeyId>& keys, LibreSCRS::SmartCard::CardSession& session,
+                                             LibreSCRS::SmartCard::CardSession& session,
                                              const LibreSCRS::CancelToken& token)
 {
     for (const auto& pin : pins) {
         if (auto next = view->supplementFor(pin, session, token)) {
-            view = std::move(next);
-        }
-    }
-    for (const auto& key : keys) {
-        if (auto next = view->supplementFor(key, session, token)) {
             view = std::move(next);
         }
     }
@@ -770,11 +679,7 @@ std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> 
     for (const auto& pin : view->pins()) {
         pins.push_back(pin.id);
     }
-    std::vector<KeyId> keys;
-    for (const auto& key : view->keys()) {
-        keys.push_back(key.record.id);
-    }
-    return supplemented(std::move(view), pins, keys, session, token);
+    return supplemented(std::move(view), pins, session, token);
 }
 
 std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
@@ -788,7 +693,7 @@ std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> 
     if (const auto key = view->describedKey(onlyKey); key && key->pin) {
         pins.push_back(*key->pin);
     }
-    return supplemented(std::move(view), pins, {onlyKey}, session, token);
+    return supplemented(std::move(view), pins, session, token);
 }
 
 std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> view,
@@ -798,13 +703,7 @@ std::shared_ptr<const CardView> withSupplements(std::shared_ptr<const CardView> 
     if (!view) {
         return view;
     }
-    std::vector<KeyId> keys;
-    for (const auto& key : view->keys()) {
-        if (key.record.pin == onlyPin) {
-            keys.push_back(key.record.id);
-        }
-    }
-    return supplemented(std::move(view), {onlyPin}, keys, session, token);
+    return supplemented(std::move(view), {onlyPin}, session, token);
 }
 
 } // namespace LibreSCRS::Agent::Operations

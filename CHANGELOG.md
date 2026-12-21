@@ -521,14 +521,16 @@ Three targets ship, each independently usable:
   whose certificates (or, for PINs, whose PINs) are not empty, and no other.
   A listing of certificates reads no PIN at all. A card with one plugin is
   read as before.
-  - A plugin after it is read only for a step the first one does not offer:
-    a change of a PIN or an unblocking code, the unblock of a blocked PIN (or
-    a way to recover it), the activation of a transport PIN or of a key that
-    waits for it. Only that step is taken from it, and that step alone is
-    carried out through it; the PIN or key record, and every step the first
-    plugin offers, stay the first plugin's. The step is taken only when the
-    second plugin reads the PIN or key as the first does; when it does not,
-    the step is not offered. `ListCredentials`, `ManagePin`,
+  - A plugin after it is read only for an unblock the first one has not
+    judged: the PIN is blocked, is no unblocking code, is offered no unblock,
+    and how it is recovered is not known. Only that unblock, with its code
+    and the way to recover the PIN, is taken from it, and it alone is carried
+    out through it; the PIN or key record, and every other step, stay the
+    first plugin's. A change, the activation of a transport PIN and the
+    activation of a key are the first plugin's judgement, offered or not, and
+    are never asked of another plugin. The unblock is taken only when the
+    second plugin reads the PIN as the first does and knows how it is
+    recovered; otherwise it is not offered. `ListCredentials`, `ManagePin`,
     `ActivateSigningKey` and the steps before a signature ask by one rule, so
     a step a listing offers is the step these carry out, through the same
     plugin.
