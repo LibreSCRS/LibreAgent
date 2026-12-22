@@ -22,6 +22,7 @@
 //   * push an unrelated event into the middle of an operation -- a client that
 //     never sees an interleaved frame has not been shown to discard one.
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/KeyType.h>
 #include "wire/ClientCodec.h"
 #include <LibreSCRS/Agent/wire/Framing.h>
@@ -94,6 +95,17 @@ enum class Call : std::uint8_t {
     PkDerive,
 };
 
+/// @brief Key facts a certificate's cert-info reports where they differ from
+///        the record of its key: each one set replaces what cert-info would
+///        otherwise copy from the record, and nothing else changes.
+struct CertKeyFacts
+{
+    std::optional<KeyType> keyType;
+    std::optional<std::uint32_t> keyBits;
+    std::optional<bool> canDerive;
+    std::optional<bool> alwaysAuthenticate;
+};
+
 /// @brief One scripted certificate a ReadCertificates operation returns.
 struct FakeCert
 {
@@ -111,10 +123,15 @@ struct FakeCert
     std::string crv;         ///< EC only: what PkPublicKey answers
     std::vector<std::uint8_t> ecX;
     std::vector<std::uint8_t> ecY;
-    bool ecPointSeated = false;     ///< setEcPoint() was called
-    std::vector<std::uint8_t> der;  ///< what GetCertDer answers; empty -> kCannedDer
-    bool keySignsPss = false;       ///< key-info `canSignPss`
-    bool offersKey = true;          ///< false: pairing `noKey`, no keyIdentity
+    bool ecPointSeated = false;    ///< setEcPoint() was called
+    std::vector<std::uint8_t> der; ///< what GetCertDer answers; empty -> kCannedDer
+    bool keySignsPss = false;      ///< key-info `canSignPss`
+    /// How the certificate pairs with its key. One that offers none carries no keyIdentity.
+    CertPairing pairing = CertPairing::Proven;
+    /// The identity of the key it offers; unset, the one keyIdentityOf(certId) names.
+    /// Two certificates given the same one offer one key.
+    std::optional<KeyIdentityBytes> keyIdentity;
+    CertKeyFacts certInfoFacts;     ///< cert-info facts that differ from the key record
     bool activationPending = false; ///< key-info `activationPending`
     bool activatable = false;       ///< key-info `activatable`
     bool keyRecordListed = true;    ///< false: the listing's `keys` carry no record for the key it names
@@ -158,7 +175,7 @@ public:
                  std::uint32_t keyUsageBits = 0, std::string subjectCn = "Fake Subject");
 
     /// @brief Mark a served certificate's key as one the card asks the PIN for
-    ///        before every use (cert-info `alwaysAuthenticate`).
+    ///        before every use (cert-info and key-info `alwaysAuthenticate`).
     void setAlwaysAuthenticate(const std::string& certId, bool on = true);
     /// @brief Mark a served certificate's key as one the agent signs RSA-PSS
     ///        with: key-info `canSignPss`, and cert-info `canSignPss` with it,
@@ -172,6 +189,22 @@ public:
     /// @brief Serve @p certId as a certificate that offers no key: pairing
     ///        `noKey` and no keyIdentity.
     void setOffersNoKey(const std::string& certId);
+    /// @brief Serve @p certId with @p pairing. One that offers no key carries
+    ///        no keyIdentity.
+    void setPairing(const std::string& certId, CertPairing pairing);
+    /// @brief The key @p certId offers is @p identity: two certificates given
+    ///        one identity offer one key, and the listing describes it once.
+    void setKeyIdentity(const std::string& certId, const KeyIdentityBytes& identity);
+    /// @brief The CKA_ID @p certId reports (cert-info `keyId`, and the record's
+    ///        `cardId`), in place of its certId's bytes.
+    void setKeyId(const std::string& certId, std::vector<std::uint8_t> keyId);
+    /// @brief Report @p facts in @p certId's cert-info alone, leaving the
+    ///        record of its key as it is: a listing whose two places disagree.
+    void setCertKeyFacts(const std::string& certId, const CertKeyFacts& facts);
+    /// @brief List every card's certificates in the reverse order.
+    void reverseCertificates();
+    /// @brief List @p certId's certificate first on its card.
+    void listFirst(const std::string& certId);
     /// @brief Serve @p certId as naming its key (pairing `proven`, a
     ///        keyIdentity) while the listing's `keys` carry no record for that
     ///        key: a listing that contradicts itself.
@@ -263,7 +296,8 @@ public:
 
     /// @brief Take the card out of the first reader that has one.
     void removeCard();
-    /// @brief Put it back, with the certificates it had.
+    /// @brief Put it back, with the certificates it had. The agent names every
+    ///        insertion anew, so the card's handle ends in a new segment.
     void insertCard();
     /// @brief Seat another card, with the same certificates, in the first
     ///        reader that has one: a card change only the token serial shows.
@@ -307,6 +341,7 @@ private:
     bool m_refuseHello = false;
     bool m_attachFd = false;
     std::uint64_t m_nextOp = 1;
+    std::uint64_t m_insertions = 0; ///< for insertCard()'s new handles
 };
 
 } // namespace LibreSCRS::Agent::Test

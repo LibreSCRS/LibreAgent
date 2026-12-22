@@ -74,6 +74,26 @@
 //
 //       // Whether this transport's login reply carries a lease duration.
 //       static bool carriesLeaseDuration();
+//
+//       // One step of a script for the double, and an agent that serves that
+//       // reader and card after running the steps, in order, before it starts.
+//       using Script = ...;
+//       static std::unique_ptr<Harness> servingScripted(std::vector<Script> steps);
+//       // The record of certId()'s key, in the listing's keys, says the key is
+//       // of @p type (EC: P-384 under ecKeyId()), whether the agent derives
+//       // with it and whether the card asks the PIN before every use.
+//       static Script scriptKeyFacts(KeyType type, bool canDerive, bool alwaysAuthenticate);
+//       // certId()'s cert-info alone says these, whatever the record says.
+//       static Script scriptCertKeyFacts(KeyType type, bool canDerive, bool alwaysAuthenticate);
+//       // One more RSA certificate of the card, listed before certId(), with
+//       // a subject CN other than holderName(), @p pairing, the key it offers
+//       // (unset: one of its own; ignored when the pairing offers none),
+//       // cert-info keyId @p keyId and DER @p der.
+//       static Script scriptCertificate(LibreSCRS::Agent::CertPairing pairing,
+//                                       std::optional<LibreSCRS::Agent::KeyIdentityBytes> keyIdentity,
+//                                       std::vector<std::uint8_t> keyId, std::vector<std::uint8_t> der);
+//       // How many times the agent of @p h has been asked for a public key.
+//       static int publicKeyReads(const Harness& h);
 //   };
 //
 // At most ONE harness is alive at a time, and every claim below is written to
@@ -87,6 +107,7 @@
 
 #pragma once
 
+#include <LibreSCRS/Agent/KeyIdentity.h>
 #include <LibreSCRS/Agent/pkcs11/AgentClient.h>
 
 #include <gtest/gtest.h>
@@ -639,6 +660,113 @@ TYPED_TEST_P(AgentClientContract, AnAgentThatDoesNotOfferTheQuestionLeavesItUnan
     EXPECT_EQ(c.login(reader).status, Status::Ok) << "and the connection is still there";
 }
 
+namespace Detail {
+template <typename Traits>
+const ReaderState* servedReaderOf(const AgentSnapshot& snap)
+{
+    const std::string want = Traits::reader();
+    const auto reader = std::find_if(snap.readers.begin(), snap.readers.end(),
+                                     [&want](const ReaderState& r) { return r.readerPath == want; });
+    return reader == snap.readers.end() ? nullptr : &*reader;
+}
+} // namespace Detail
+
+// Whether the agent derives with a key, and whether the card asks the PIN
+// before every use of it, are facts of the key: they come from the listing's
+// record of the key on both transports, whatever the certificate's entry says.
+TYPED_TEST_P(AgentClientContract, DeriveAndAlwaysAuthenticateAreTheKeysRecord)
+{
+    using LibreSCRS::Agent::KeyType;
+    for (const bool record : {true, false}) {
+        SCOPED_TRACE(record ? "the record says yes" : "the record says no");
+        auto harness = TypeParam::servingScripted({TypeParam::scriptKeyFacts(KeyType::Ec, record, record),
+                                                   TypeParam::scriptCertKeyFacts(KeyType::Ec, !record, !record)});
+        ASSERT_NE(harness, nullptr);
+        const AgentSnapshot snap = harness->client().snapshot();
+        const CertEntry* e = Detail::firstCertOn<TypeParam>(snap);
+        ASSERT_NE(e, nullptr);
+        EXPECT_EQ(e->keyType, KeyType::Ec);
+        EXPECT_EQ(e->canDerive, record);
+        EXPECT_EQ(e->alwaysAuthenticate, record);
+    }
+}
+
+// A certificate the agent could not match to a key is still listed -- as a
+// certificate without a key, under the CKA_ID the agent gave it -- and the
+// served pair is listed as before.
+TYPED_TEST_P(AgentClientContract, ACertificateThatOffersNoKeyIsStillListed)
+{
+    const std::vector<std::uint8_t> keyId(20, 0x5E);
+    const std::vector<std::uint8_t> der{0x30, 0x03, 0x02, 0x01, 0x07};
+    auto harness = TypeParam::servingScripted(
+        {TypeParam::scriptCertificate(LibreSCRS::Agent::CertPairing::KeyMismatch, std::nullopt, keyId, der)});
+    ASSERT_NE(harness, nullptr);
+    const AgentSnapshot snap = harness->client().snapshot();
+    const ReaderState* reader = Detail::servedReaderOf<TypeParam>(snap);
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->certsWithoutKey.size(), 1u);
+    EXPECT_EQ(reader->certsWithoutKey.front().ckaId, keyId);
+    EXPECT_FALSE(reader->certsWithoutKey.front().certId.empty());
+    ASSERT_EQ(reader->certs.size(), 1u) << "the served pair";
+    EXPECT_EQ(reader->certs.front().certId, TypeParam::certId());
+}
+
+// The agent is asked for a key's public half once per key, not once per
+// certificate: two certificates of one key are one read, two keys are two.
+TYPED_TEST_P(AgentClientContract, OneKeyUnderTwoCertificatesIsReadOnce)
+{
+    using LibreSCRS::Agent::KeyType;
+    const auto readsFor = [](std::optional<LibreSCRS::Agent::KeyIdentityBytes> second) -> int {
+        auto harness = TypeParam::servingScripted({TypeParam::scriptCertificate(
+            LibreSCRS::Agent::CertPairing::Proven, second, {0xC2}, {0x30, 0x03, 0x02, 0x01, 0x09})});
+        if (harness == nullptr)
+            return -1;
+        const AgentSnapshot snap = harness->client().snapshot();
+        const ReaderState* reader = Detail::servedReaderOf<TypeParam>(snap);
+        if (reader == nullptr || reader->certs.size() != 2u)
+            return -2;
+        for (const CertEntry& e : reader->certs) {
+            if (!harness->client().publicKey(TypeParam::reader(), e.keyIdentity, KeyType::Rsa).has_value())
+                return -3;
+        }
+        return TypeParam::publicKeyReads(*harness);
+    };
+    EXPECT_EQ(readsFor(TypeParam::keyIdentity()), 1) << "two certificates of one key";
+    EXPECT_EQ(readsFor(std::nullopt), 2) << "two keys";
+}
+
+// A certificate under RSA-PSS keeps the certificate's key type on both
+// transports, whatever the record of the key says: the agent judges a call by
+// the certificate. The token is still named after its holder. The double
+// reports the key type Other, as the agent does for an RSASSA-PSS key; that the
+// agent does is LmCertReaderKat.ClassifiesRsaEcAndOtherKeys.
+TYPED_TEST_P(AgentClientContract, APssCertificateKeepsTheCertificatesType)
+{
+    using LibreSCRS::Agent::KeyType;
+    auto harness = TypeParam::servingScripted({TypeParam::scriptCertKeyFacts(KeyType::Other, false, false)});
+    ASSERT_NE(harness, nullptr);
+    const AgentSnapshot snap = harness->client().snapshot();
+    const ReaderState* reader = Detail::servedReaderOf<TypeParam>(snap);
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->certs.size(), 1u);
+    EXPECT_EQ(reader->certs.front().keyType, KeyType::Other);
+    EXPECT_EQ(reader->tokenLabel, TypeParam::holderName());
+}
+
+// A certificate without a key listed ahead of the pair does not name the
+// token: the label is the pair's holder's, as it is without it.
+TYPED_TEST_P(AgentClientContract, ACertificateWithoutAKeyLeavesTheTokenLabel)
+{
+    auto harness = TypeParam::servingScripted({TypeParam::scriptCertificate(
+        LibreSCRS::Agent::CertPairing::KeyMismatch, std::nullopt, {0x5E}, {0x30, 0x03, 0x02, 0x01, 0x0B})});
+    ASSERT_NE(harness, nullptr);
+    const AgentSnapshot snap = harness->client().snapshot();
+    const ReaderState* reader = Detail::servedReaderOf<TypeParam>(snap);
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(reader->certsWithoutKey.size(), 1u);
+    EXPECT_EQ(reader->tokenLabel, TypeParam::holderName());
+}
+
 REGISTER_TYPED_TEST_SUITE_P(AgentClientContract, EveryRefusalReachesItsOwnStatus,
                             TheRefusalsStayDistinguishableFromEachOther, ACancelledPromptIsNotAFailedOne,
                             WithNoAgentEveryCallIsDeviceRemoved, AServingAgentAnswersALease,
@@ -650,6 +778,9 @@ REGISTER_TYPED_TEST_SUITE_P(AgentClientContract, EveryRefusalReachesItsOwnStatus
                             ADeriveOnlyKeyArrivesAsOneThatDoesNotSign, AnEcKeyServesItsPoint,
                             ASignTheAgentRefusesAsInvalidIsInvalidInput, ADecryptTheAgentRefusesAsInvalidIsInvalidInput,
                             OnlyASigningMechanismIsSentAsASignature, ADeriveAnswersTheSecretOrItsRefusal,
-                            ALoginHoldsUntilItEnds, AnAgentThatDoesNotOfferTheQuestionLeavesItUnanswered);
+                            ALoginHoldsUntilItEnds, AnAgentThatDoesNotOfferTheQuestionLeavesItUnanswered,
+                            DeriveAndAlwaysAuthenticateAreTheKeysRecord, ACertificateThatOffersNoKeyIsStillListed,
+                            OneKeyUnderTwoCertificatesIsReadOnce, APssCertificateKeepsTheCertificatesType,
+                            ACertificateWithoutAKeyLeavesTheTokenLabel);
 
 } // namespace LibreSCRS::Pkcs11Agent::Testing

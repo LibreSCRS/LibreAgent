@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -49,8 +50,13 @@ struct CardFacts
     /// certId's bytes unless told otherwise; the same bytes here.
     std::vector<std::uint8_t> keyId{'c', 'e', 'r', 't', 'i', 'd', '-', '1'};
     bool signingCapable = true;
-    bool canDerive = false;
-    bool canSignPss = false; ///< the agent's word, before any transport's rule
+    bool canDerive = false;          ///< the key record's
+    bool alwaysAuthenticate = false; ///< the key record's
+    bool canSignPss = false;         ///< the agent's word, before any transport's rule
+    /// What cert-info says where it differs from the key record.
+    std::optional<bool> certInfoCanDerive;
+    std::optional<bool> certInfoAlwaysAuthenticate;
+    LibreSCRS::Agent::CertPairing pairing = LibreSCRS::Agent::CertPairing::Proven;
 };
 
 /// Assemble the snapshot the way the BUS client assembles it -- the same
@@ -68,11 +74,23 @@ P::AgentSnapshot busSnapshot(const CardFacts& facts)
     reader.readerPath = "r1";
     reader.hasCard = true;
 
+    // A certificate that offers no key is its certificate alone.
+    if (!LibreSCRS::Agent::offersKey(facts.pairing)) {
+        reader.certsWithoutKey.push_back(
+            P::CertObject{.certId = "certid-1", .label = "certid-1", .ckaId = facts.keyId});
+        P::AgentSnapshot snap;
+        snap.readers.push_back(std::move(reader));
+        return snap;
+    }
+    // The facts of the key come from its record; cert-info is not read for them.
+    const P::NeutralKey key{.canDerive = facts.canDerive, .alwaysAuthenticate = facts.alwaysAuthenticate};
+
     P::CertEntry ce;
     ce.certId = "certid-1";
     ce.signingCapable = facts.signingCapable;
     ce.keyType = facts.keyType;
-    ce.canDerive = facts.canDerive && facts.keyType == LibreSCRS::Agent::KeyType::Ec;
+    ce.canDerive = key.canDerive && facts.keyType == LibreSCRS::Agent::KeyType::Ec;
+    ce.alwaysAuthenticate = key.alwaysAuthenticate;
     if (ce.signingCapable || ce.canDerive) {
         ce.label = "certid-1";
         ce.ckaId = facts.keyId;
@@ -97,6 +115,10 @@ P::AgentSnapshot socketSnapshot(const CardFacts& facts)
     fake.addCert("c1", "certid-1", facts.signingCapable, facts.keyUsageBits);
     fake.setKeyFacts("certid-1", facts.keyId, facts.keyType, facts.keyBits, facts.canDerive);
     fake.setSignsRsaPss("certid-1", facts.canSignPss);
+    fake.setAlwaysAuthenticate("certid-1", facts.alwaysAuthenticate);
+    fake.setCertKeyFacts("certid-1", T::CertKeyFacts{.canDerive = facts.certInfoCanDerive,
+                                                     .alwaysAuthenticate = facts.certInfoAlwaysAuthenticate});
+    fake.setPairing("certid-1", facts.pairing);
     fake.start();
 
     P::SocketAgentClient client{fake.path(), kFastBudgets};
@@ -122,6 +144,7 @@ void expectSameModel(const P::AgentSnapshot& a, const P::AgentSnapshot& b)
             EXPECT_EQ(ma.slots[i].objects[j].signPss, mb.slots[i].objects[j].signPss);
             EXPECT_EQ(ma.slots[i].objects[j].decrypt, mb.slots[i].objects[j].decrypt);
             EXPECT_EQ(ma.slots[i].objects[j].derive, mb.slots[i].objects[j].derive);
+            EXPECT_EQ(ma.slots[i].objects[j].alwaysAuthenticate, mb.slots[i].objects[j].alwaysAuthenticate);
             EXPECT_EQ(ma.slots[i].objects[j].keyType, mb.slots[i].objects[j].keyType);
             EXPECT_EQ(ma.slots[i].objects[j].keyBits, mb.slots[i].objects[j].keyBits);
         }
@@ -243,4 +266,43 @@ TEST(SnapshotParity, AnRsaPssKeyOffersTheSameMechanismsOnBothTransports)
     const auto hashingModel = P::ObjectModel::build(hashingSocket);
     ASSERT_EQ(hashingModel.slots.size(), 1u);
     EXPECT_EQ(hashingModel.slots[0].mechanisms, (std::vector<CK_MECHANISM_TYPE>{CKM_SHA256_RSA_PKCS}));
+}
+
+// Whether the agent derives with a key and whether the card asks the PIN before
+// every use are the key record's on both transports, when cert-info says
+// otherwise.
+TEST(SnapshotParity, KeyFactsFromTheRecordOnBothTransports)
+{
+    CardFacts facts{W::PreReadAuth::None, 0};
+    facts.keyType = LibreSCRS::Agent::KeyType::Ec;
+    facts.keyBits = 384;
+    facts.keyId = {0xF7, 0x13};
+    facts.canDerive = true;
+    facts.alwaysAuthenticate = true;
+    facts.certInfoCanDerive = false;
+    facts.certInfoAlwaysAuthenticate = false;
+    const auto sock = socketSnapshot(facts);
+    expectSameModel(busSnapshot(facts), sock);
+    const auto model = P::ObjectModel::build(sock);
+    ASSERT_EQ(model.slots.size(), 1U);
+    const auto priv = std::ranges::find(model.slots[0].objects, CKO_PRIVATE_KEY, &P::Object::cls);
+    ASSERT_NE(priv, model.slots[0].objects.end());
+    EXPECT_TRUE(priv->derive);
+    EXPECT_TRUE(priv->alwaysAuthenticate);
+}
+
+// A certificate the agent could not match to a key is the same certificate
+// alone on both transports.
+TEST(SnapshotParity, AMismatchedCertificateOnBothTransports)
+{
+    CardFacts facts{W::PreReadAuth::None, kKeyEncipherment};
+    facts.pairing = LibreSCRS::Agent::CertPairing::KeyMismatch;
+    const auto sock = socketSnapshot(facts);
+    expectSameModel(busSnapshot(facts), sock);
+    const auto model = P::ObjectModel::build(sock);
+    ASSERT_EQ(model.slots.size(), 1U);
+    ASSERT_EQ(model.slots[0].objects.size(), 1U);
+    EXPECT_EQ(model.slots[0].objects[0].cls, static_cast<CK_OBJECT_CLASS>(CKO_CERTIFICATE));
+    EXPECT_EQ(model.slots[0].objects[0].ckaId, facts.keyId);
+    EXPECT_TRUE(model.slots[0].mechanisms.empty());
 }

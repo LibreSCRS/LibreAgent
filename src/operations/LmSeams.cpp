@@ -33,6 +33,7 @@
 #include <cstddef> // std::byte (embeddedAppearanceFontData's span)
 #include <cstdint>
 #include <format>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -475,7 +476,8 @@ KeyProtectionKind toKeyProtectionKind(LibreSCRS::Plugin::KeyProtection protectio
 }
 
 CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd,
-                            std::span<const LibreSCRS::Plugin::KeyData> keys)
+                            std::span<const LibreSCRS::Plugin::KeyData> keys,
+                            const std::vector<std::vector<std::uint8_t>>& repeatedCardIds)
 {
     const LibreSCRS::Plugin::KeyData* const cardKey = keyOf(cd, keys);
     CertSnapshot snap;
@@ -489,9 +491,12 @@ CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd,
     // The card's rule for the key, not the certificate's: it holds even when
     // the DER below does not parse.
     snap.alwaysAuthenticate = cardKey != nullptr && cardKey->alwaysAuthenticate;
-    // The key's ID: the card's own when it names one, never empty otherwise.
-    snap.keyId =
-        cardKey != nullptr && !cardKey->cardId.empty() ? cardKey->cardId : fallbackKeyIdFromCertDer(cd.derBytes);
+    // The key's ID: the card's own when it names one that no other key of the
+    // card carries, never empty otherwise. An iD two keys share would let a
+    // loader pair this certificate with the other key.
+    const bool ownCardId = cardKey != nullptr && !cardKey->cardId.empty() &&
+                           std::ranges::find(repeatedCardIds, cardKey->cardId) == repeatedCardIds.end();
+    snap.keyId = ownCardId ? cardKey->cardId : fallbackKeyIdFromCertDer(cd.derBytes);
     snap.trustStatus = static_cast<std::uint32_t>(CertTrustStatus::Unknown); // chain verdict not yet wired
     // signingCapable is set AFTER parsing (it needs the keyUsage); it defaults
     // false so an unparseable cert is never reported as a usable signing handle.
@@ -742,9 +747,10 @@ CertKeyClass classifyPublicKey(const LibreSCRS::Certificate::PublicKeyInfo& pk)
 // Exposed entry to the agent-side cert parser (the anon-namespace helpers stay
 // internal). LmCertificateReader::read and the LmSeams KAT both call this.
 CertSnapshot certSnapshotFromDer(const LibreSCRS::Plugin::CertificateData& cd,
-                                 std::span<const LibreSCRS::Plugin::KeyData> keys)
+                                 std::span<const LibreSCRS::Plugin::KeyData> keys,
+                                 const std::vector<std::vector<std::uint8_t>>& repeatedCardIds)
 {
-    return toCertSnapshot(cd, keys);
+    return toCertSnapshot(cd, keys, repeatedCardIds);
 }
 
 // --- LmTrustVerifier --------------------------------------------------------
@@ -1418,15 +1424,30 @@ CertReadOutcome LmCertificateReader::read(const CardView& view)
     // operation judge the same.
     CertReadOutcome out;
     out.status = CertReadOutcome::Status::Ok;
+    const auto keys = certificateListingKeysOf(view);
+    // The card's iDs that two keys of different identity carry, each once, in
+    // the order they first appear: no certificate is given one as its keyId.
+    std::vector<std::vector<std::uint8_t>> repeated;
+    for (auto it = keys.begin(); it != keys.end(); ++it) {
+        const auto& cardId = it->record.cardId;
+        if (cardId.empty() || std::ranges::find(repeated, cardId) != repeated.end()) {
+            continue;
+        }
+        const bool sharedWithAnother = std::any_of(std::next(it), keys.end(), [&](const ListingKey& other) {
+            return other.record.cardId == cardId && other.record.id.bytes != it->record.id.bytes;
+        });
+        if (sharedWithAnother) {
+            repeated.push_back(cardId);
+        }
+    }
     out.certs.reserve(view.certificates().size());
     for (const auto& listed : view.certificates()) {
         const std::span<const LibreSCRS::Plugin::KeyData> key =
             listed.key ? std::span<const LibreSCRS::Plugin::KeyData>{&*listed.key, 1}
                        : std::span<const LibreSCRS::Plugin::KeyData>{};
-        out.certs.push_back(certSnapshotFromDer(listed.certificate, key));
+        out.certs.push_back(certSnapshotFromDer(listed.certificate, key, repeated));
         out.derBytes.push_back(listed.certificate.derBytes); // index-aligned with out.certs
     }
-    const auto keys = certificateListingKeysOf(view);
     out.keys = keyRecordsOf(keys);
     return out;
 }

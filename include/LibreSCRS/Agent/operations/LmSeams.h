@@ -178,8 +178,12 @@ private:
 // card's own iD, always-authenticate, key agreement, RSA-PSS — come from the
 // record @p cd names there, and are absent when it names none. The reader
 // hands in the one key the card view offers the certificate with, or none.
+// @p repeatedCardIds are the card's own iDs that two keys of the card carry:
+// a key whose iD is among them gets the iD computed from its public key, so
+// no two keys of a listing share a keyId.
 [[nodiscard]] CertSnapshot certSnapshotFromDer(const LibreSCRS::Plugin::CertificateData& cd,
-                                               std::span<const LibreSCRS::Plugin::KeyData> keys);
+                                               std::span<const LibreSCRS::Plugin::KeyData> keys,
+                                               const std::vector<std::vector<std::uint8_t>>& repeatedCardIds = {});
 
 // The key family and size the agent reports for a certificate, from its
 // SubjectPublicKeyInfo: RSA only for rsaEncryption (an RSASSA-PSS key cannot do

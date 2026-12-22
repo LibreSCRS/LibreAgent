@@ -93,7 +93,9 @@
                         raw sign, decrypt and key agreement itself; a client
                         never decides on it.
     ay  keyId               the key's PKCS#11 CKA_ID: the card's own PKCS#15 iD,
-                        else one the agent computes from the public key. Never empty.
+                        else (when the card gives none, or when two keys of
+                        the card share it) one the agent computes from the
+                        public key. Never empty.
     s   keyType             "RSA", "EC" (NIST P-256/P-384/P-521 only) or "OTHER".
                         A client that does not know a token reads it as "OTHER".
     u   keyBits             RSA modulus bits, or 256/384/521; 0 for "OTHER".

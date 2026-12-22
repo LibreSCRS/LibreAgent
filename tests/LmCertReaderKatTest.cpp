@@ -587,6 +587,20 @@ TEST(LmCertReaderKat, CarriesTheCardsKeyIdWhenItHasOne)
     EXPECT_EQ(certSnapshotFromDer(cd, one(key)).keyId, key.cardId);
 }
 
+// An iD the card gives two of its keys names neither: the certificate carries
+// the one computed from its key.
+TEST(LmCertReaderKat, ARepeatedCardIdFallsBackToTheKeysHash)
+{
+    const auto der = makeSelfSignedV3Der("Repeated Id", "critical,digitalSignature");
+    LibreSCRS::Plugin::CertificateData cd;
+    cd.derBytes = der;
+    LibreSCRS::Plugin::KeyData key = keyOnTheCardFor(cd);
+    key.cardId = {0x01};
+    ASSERT_EQ(certSnapshotFromDer(cd, one(key)).keyId, key.cardId) << "control: an iD no other key carries";
+    EXPECT_EQ(certSnapshotFromDer(cd, one(key), {key.cardId}).keyId,
+              LibreSCRS::Agent::Operations::fallbackKeyIdFromCertDer(der));
+}
+
 // A card that names no iD still gets a non-empty one, computed from the key.
 TEST(LmCertReaderKat, ComputesTheKeyIdWhenTheCardGivesNone)
 {

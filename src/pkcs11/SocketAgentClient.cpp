@@ -397,24 +397,25 @@ AgentSnapshot SocketAgentClient::snapshot()
             cert.certId = e.certId;
             cert.keyId = e.keyId;
             // The key the certificate offers, as the listing's record of it
-            // describes it. cert-info's own canSignPss is not read: the key
-            // record is where that fact lives.
+            // describes it. cert-info's own canSignPss, canDerive and
+            // alwaysAuthenticate are not read: the key record is where those
+            // facts live. The family and size are the certificate's.
             if (e.keyIdentity) {
                 const auto record = std::ranges::find(listing.keys, *e.keyIdentity, &W::KeyInfo::keyIdentity);
                 if (record != listing.keys.end()) {
                     cert.key = NeutralKey{.identity = record->keyIdentity,
                                           .activationPending = record->activationPending,
                                           .activatable = record->activatable,
-                                          .canSignPss = record->canSignPss};
+                                          .canSignPss = record->canSignPss,
+                                          .canDerive = record->canDerive,
+                                          .alwaysAuthenticate = record->alwaysAuthenticate};
                     offeredKeys.insert(record->keyIdentity);
                 }
             }
             cert.keyType = e.keyType;
             cert.keyBits = e.keyBits;
             cert.signingCapable = e.signingCapable;
-            cert.canDerive = e.canDerive;
             cert.keyUsageBits = e.keyUsageBits;
-            cert.alwaysAuthenticate = e.alwaysAuthenticate;
             if (const auto sg = e.fields.find("subject"); sg != e.fields.end()) {
                 if (const auto cn = sg->second.find("cn"); cn != sg->second.end()) {
                     cert.subjectCn = cn->second.value;
@@ -422,6 +423,8 @@ AgentSnapshot SocketAgentClient::snapshot()
             }
             if (auto entry = certEntryFrom(cert, preAuth)) {
                 reader.certs.push_back(std::move(*entry));
+            } else {
+                reader.certsWithoutKey.push_back(certObjectFrom(cert));
             }
         }
         // What a loader shows for the token, and what tells two of them apart.

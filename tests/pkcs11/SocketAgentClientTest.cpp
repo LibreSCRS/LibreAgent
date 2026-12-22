@@ -862,3 +862,59 @@ TEST(SocketAgentClient, TheKeyRecordDecidesSigningAndRsaPss)
 }
 
 } // namespace
+
+// Whether the agent derives with a key and whether the card asks the PIN before
+// every use of it are read from the listing's record of the key, whatever the
+// certificate's entry says.
+TEST(SocketAgentClient, DeriveAndAlwaysAuthenticateComeFromTheKeyRecord)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using LibreSCRS::Agent::KeyType;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "by-record");
+    fake.setKeyFacts("by-record", {0xF7, 0x13}, KeyType::Ec, 384, /*canDerive=*/true);
+    fake.setAlwaysAuthenticate("by-record");
+    fake.setCertKeyFacts("by-record", T::CertKeyFacts{.canDerive = false, .alwaysAuthenticate = false});
+    fake.addCert("c1", "by-cert");
+    fake.setKeyFacts("by-cert", {0xF7, 0x14}, KeyType::Ec, 384, /*canDerive=*/false);
+    fake.setCertKeyFacts("by-cert", T::CertKeyFacts{.canDerive = true, .alwaysAuthenticate = true});
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 2u);
+    for (const auto& e : snap.readers[0].certs) {
+        SCOPED_TRACE(e.certId);
+        const bool record = e.certId == "by-record";
+        EXPECT_EQ(e.canDerive, record);
+        EXPECT_EQ(e.alwaysAuthenticate, record);
+        EXPECT_EQ(e.keyType, KeyType::Ec) << "the family is the certificate's";
+        EXPECT_EQ(e.keyBits, 384u);
+    }
+}
+
+// A certificate the agent could not match to a key is listed as a certificate
+// without a key, under the keyId its cert-info gives.
+TEST(SocketAgentClient, AMismatchedCertificateIsListedWithoutAKey)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "paired");
+    fake.addCert("c1", "mismatched", /*signingCapable=*/true, 0, "Somebody Else");
+    fake.setPairing("mismatched", LibreSCRS::Agent::CertPairing::KeyMismatch);
+    fake.setKeyId("mismatched", std::vector<std::uint8_t>(20, 0x5E));
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    const auto snap = client.snapshot();
+    ASSERT_EQ(snap.readers.size(), 1u);
+    ASSERT_EQ(snap.readers[0].certs.size(), 1u);
+    EXPECT_EQ(snap.readers[0].certs[0].certId, "paired");
+    ASSERT_EQ(snap.readers[0].certsWithoutKey.size(), 1u);
+    const auto& c = snap.readers[0].certsWithoutKey[0];
+    EXPECT_EQ(c.certId, "mismatched");
+    EXPECT_EQ(c.label, "Somebody Else");
+    EXPECT_EQ(c.ckaId, std::vector<std::uint8_t>(20, 0x5E));
+    EXPECT_EQ(snap.readers[0].tokenLabel, "Fake Subject") << "the pair still names the token";
+}

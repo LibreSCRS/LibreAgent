@@ -17,9 +17,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <initializer_list>
+#include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1294,6 +1297,41 @@ TEST(ModuleAbi, ContextSpecificLoginAcceptedForReauth)
         << "repeated per-operation re-auth must keep succeeding";
 }
 
+// A re-authentication for one operation is not a new login: while the agent
+// still holds the lease it is answered from the agent's word, and the lease --
+// with every PIN it has confirmed -- stays as it was.
+TEST(ModuleAbi, ContextSpecificReauthKeepsTheLease)
+{
+    SocketFixture agent;
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+
+    ASSERT_EQ(m.fn->C_Login(session, CKU_USER, nullptr, 0), CKR_OK);
+    const int asked = agent.fake->callCount(Call::PkLoginState);
+    EXPECT_EQ(m.fn->C_Login(session, CKU_CONTEXT_SPECIFIC, nullptr, 0), CKR_OK);
+    EXPECT_EQ(m.fn->C_Login(session, CKU_CONTEXT_SPECIFIC, nullptr, 0), CKR_OK);
+    EXPECT_EQ(agent.fake->callCount(Call::PkLogin), 1) << "only the user's login asked for one";
+    EXPECT_GE(agent.fake->callCount(Call::PkLoginState) - asked, 2) << "each re-authentication asked the agent";
+}
+
+// Once the agent has let the lease go, a re-authentication logs in again, as
+// before: the loader's path is the one it always was.
+TEST(ModuleAbi, ContextSpecificAfterAnExpiredLeaseLogsInAgain)
+{
+    SocketFixture agent;
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+
+    ASSERT_EQ(m.fn->C_Login(session, CKU_USER, nullptr, 0), CKR_OK);
+    agent.fake->expireLogin(kReader0);
+    EXPECT_EQ(m.fn->C_Login(session, CKU_CONTEXT_SPECIFIC, nullptr, 0), CKR_OK);
+    EXPECT_EQ(agent.fake->callCount(Call::PkLogin), 2);
+}
+
 // The agent refuses a signature or a decryption with "not logged in" once the
 // lease is gone (idle, lifetime, card removed). From that answer on the
 // session is PUBLIC again, so a loader that reads the state logs in afresh --
@@ -1415,9 +1453,10 @@ TEST(ModuleAbi, ARwSessionReadsAsRwUser)
     EXPECT_EQ(sessionState(m.fn, ro), CKS_RO_USER_FUNCTIONS);
 }
 
-// A login is on the card it was made with. Once that card leaves the reader the
-// token's sessions are public, whatever card is seated afterwards.
-TEST(ModuleAbi, ANewCardInTheReaderEndsTheLogin)
+// A session is on the token it was opened on. Once that card leaves the reader
+// its sessions are closed (PKCS#11: removing a token closes its sessions),
+// whatever card is seated afterwards, and a session on the next card is public.
+TEST(ModuleAbi, ASessionOfACardTakenOutIsClosed)
 {
     SocketFixture agent;
     LoadedModule m;
@@ -1431,7 +1470,116 @@ TEST(ModuleAbi, ANewCardInTheReaderEndsTheLogin)
     CK_SLOT_ID slots[8];
     CK_ULONG n = 8;
     ASSERT_EQ(m.fn->C_GetSlotList(CK_FALSE, slots, &n), CKR_OK); // the refresh sees the other card
-    EXPECT_EQ(sessionState(m.fn, session), CKS_RO_PUBLIC_SESSION);
+    CK_SESSION_INFO info{};
+    EXPECT_EQ(m.fn->C_GetSessionInfo(session, &info), CKR_SESSION_HANDLE_INVALID);
+    CK_SESSION_HANDLE next = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &next), CKR_OK);
+    EXPECT_EQ(sessionState(m.fn, next), CKS_RO_PUBLIC_SESSION);
+}
+
+namespace {
+
+// Every card object a search with no template finds, by its class and CKA_ID:
+// what each handle stands for.
+std::map<std::pair<CK_OBJECT_CLASS, std::vector<std::uint8_t>>, CK_OBJECT_HANDLE>
+handleOfEachObject(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE session)
+{
+    std::map<std::pair<CK_OBJECT_CLASS, std::vector<std::uint8_t>>, CK_OBJECT_HANDLE> out;
+    for (const CK_OBJECT_HANDLE h : findAll(fn, session, {})) {
+        CK_OBJECT_CLASS cls = CKO_DATA;
+        CK_ATTRIBUTE a{CKA_CLASS, &cls, sizeof(cls)};
+        EXPECT_EQ(fn->C_GetAttributeValue(session, h, &a, 1), CKR_OK);
+        out.emplace(std::pair{cls, attrBytes(fn, session, h, CKA_ID)}, h);
+    }
+    return out;
+}
+
+// A refresh: the module re-reads the agent's readers and cards.
+void refreshSlots(CK_FUNCTION_LIST_PTR fn)
+{
+    CK_SLOT_ID slots[8];
+    CK_ULONG n = 8;
+    ASSERT_EQ(fn->C_GetSlotList(CK_FALSE, slots, &n), CKR_OK);
+}
+
+} // namespace
+
+// A handle of a card that left names nothing on the card seated next, even when
+// that card lists the same objects in the same order: the stale handle gets
+// the answer an unknown one gets, never the next card's object. Holds from the
+// first call that refreshes the slots.
+TEST(ModuleAbi, AHandleFromACardTakenOutIsInvalidOnTheNextCard)
+{
+    SocketFixture agent;
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const CK_SLOT_ID slot = firstPresentSlot(m.fn);
+    CK_SESSION_HANDLE first = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &first), CKR_OK);
+    const CK_OBJECT_HANDLE cert = findOne(m.fn, first, CKO_CERTIFICATE);
+    const CK_OBJECT_HANDLE priv = findOne(m.fn, first, CKO_PRIVATE_KEY);
+    ASSERT_NE(cert, CK_INVALID_HANDLE);
+    ASSERT_NE(priv, CK_INVALID_HANDLE);
+
+    agent.fake->swapCard("/org/librescrs/Agent/card/9");
+    refreshSlots(m.fn);
+    CK_SESSION_HANDLE next = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &next), CKR_OK);
+    CK_RV rv = CKR_OK;
+    (void)attrBytes(m.fn, next, cert, CKA_LABEL, &rv);
+    EXPECT_EQ(rv, CKR_OBJECT_HANDLE_INVALID);
+    CK_MECHANISM mech{CKM_RSA_PKCS, nullptr, 0};
+    EXPECT_EQ(m.fn->C_SignInit(next, &mech, priv), CKR_KEY_HANDLE_INVALID);
+    EXPECT_NE(findOne(m.fn, next, CKO_CERTIFICATE), CK_INVALID_HANDLE) << "the next card's own objects are there";
+}
+
+// The same card listed in another order keeps every object's handle.
+TEST(ModuleAbi, AHandleStaysWhenTheSameCardIsListedInAnotherOrder)
+{
+    SocketFixture agent(true, "None", seatTwoCertificates);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    CK_SESSION_HANDLE session = 0;
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    const auto before = handleOfEachObject(m.fn, session);
+    ASSERT_EQ(before.size(), 6u);
+
+    agent.fake->reverseCertificates();
+    refreshSlots(m.fn);
+    EXPECT_EQ(handleOfEachObject(m.fn, session), before);
+}
+
+// A handle is never given to another object while the module is in the
+// process: not to the objects of the same card seated again (a new token to
+// the agent), and not after C_Finalize and C_Initialize.
+TEST(ModuleAbi, AHandleIsNeverGivenToAnotherObject)
+{
+    SocketFixture agent;
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const auto handlesNow = [&m]() {
+        CK_SESSION_HANDLE session = 0;
+        EXPECT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+        const auto found = findAll(m.fn, session, {});
+        EXPECT_EQ(found.size(), 3u);
+        return std::set<CK_OBJECT_HANDLE>(found.begin(), found.end());
+    };
+    const auto disjoint = [](const std::set<CK_OBJECT_HANDLE>& a, const std::set<CK_OBJECT_HANDLE>& b) {
+        return std::ranges::none_of(b, [&a](CK_OBJECT_HANDLE h) { return a.contains(h); });
+    };
+    const auto first = handlesNow();
+
+    agent.fake->removeCard();
+    refreshSlots(m.fn);
+    agent.fake->insertCard();
+    const auto reseated = handlesNow();
+    EXPECT_TRUE(disjoint(first, reseated)) << "the card seated again";
+
+    ASSERT_EQ(m.fn->C_Finalize(nullptr), CKR_OK);
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const auto reinitialized = handlesNow();
+    EXPECT_TRUE(disjoint(first, reinitialized)) << "after C_Finalize and C_Initialize";
+    EXPECT_TRUE(disjoint(reseated, reinitialized)) << "after C_Finalize and C_Initialize";
 }
 
 // NSS asks C_GetSessionInfo before every use of a private key, and logs in only
@@ -1490,9 +1638,9 @@ TEST(ModuleAbi, APublicSessionNeverAsks)
     EXPECT_EQ(agent.fake->callCount(Call::PkLoginState), 0);
 }
 
-// A PIN prompt on one thread holds the agent's connection for as long as the
-// human takes. A loader asking about its login meanwhile, from another thread,
-// is answered at once from what the module last knew.
+// A signature behind a PIN prompt on one thread holds the agent's connection
+// for as long as the human takes. A loader asking about its login meanwhile,
+// from another thread, is answered at once from what the module last knew.
 TEST(ModuleAbi, SessionInfoDoesNotWaitForAPrompt)
 {
     SocketFixture agent;
@@ -1506,8 +1654,18 @@ TEST(ModuleAbi, SessionInfoDoesNotWaitForAPrompt)
     ASSERT_EQ(m.fn->C_Login(prompting, CKU_USER, nullptr, 0), CKR_OK);
     std::this_thread::sleep_for(std::chrono::milliseconds(1500)); // the next question is due
 
-    agent.fake->delayCall(Call::PkLogin, std::chrono::seconds(3));
-    std::thread prompt([&] { (void)m.fn->C_Login(prompting, CKU_CONTEXT_SPECIFIC, nullptr, 0); });
+    // A signature the agent is slow to answer holds the connection.
+    const CK_OBJECT_HANDLE key = findPrivateKey(m.fn, prompting);
+    ASSERT_NE(key, CK_INVALID_HANDLE);
+    CK_MECHANISM mech{CKM_RSA_PKCS, nullptr, 0};
+    ASSERT_EQ(m.fn->C_SignInit(prompting, &mech, key), CKR_OK);
+    agent.fake->delayCall(Call::PkSignRaw, std::chrono::seconds(3));
+    std::thread prompt([&] {
+        std::vector<CK_BYTE> block(51, 0x30);
+        CK_BYTE sig[512];
+        CK_ULONG len = sizeof(sig);
+        (void)m.fn->C_Sign(prompting, block.data(), block.size(), sig, &len);
+    });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     const auto started = std::chrono::steady_clock::now();
     EXPECT_EQ(sessionState(m.fn, asking), CKS_RO_USER_FUNCTIONS);
@@ -2253,7 +2411,14 @@ TEST(ModuleAbi, DerivedKeysGoWithLogoutLapseCloseAllAndTheCard)
         rig.agent.fake->insertCard();
         n = 8;
         ASSERT_EQ(rig.m.fn->C_GetSlotList(CK_FALSE, slots, &n), CKR_OK);
-        EXPECT_FALSE(alive(rig, key)) << "the card it was derived with left";
+        CK_SESSION_INFO info{};
+        EXPECT_EQ(rig.m.fn->C_GetSessionInfo(rig.session, &info), CKR_SESSION_HANDLE_INVALID)
+            << "the card's sessions went with it";
+        CK_SESSION_HANDLE again = 0;
+        ASSERT_EQ(rig.m.fn->C_OpenSession(firstPresentSlot(rig.m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &again),
+                  CKR_OK);
+        ASSERT_EQ(rig.m.fn->C_Login(again, CKU_USER, nullptr, 0), CKR_OK);
+        EXPECT_EQ(findOne(rig.m.fn, again, CKO_SECRET_KEY), CK_INVALID_HANDLE) << "the card it was derived with left";
     }
 }
 
@@ -2311,8 +2476,9 @@ TEST(ModuleAbi, ADeriveThatOutlivesItsLoginKeepsNoKey)
 }
 
 // The card is changed while the agent derives, and the module re-reads the
-// slots before it takes its lock back: the secret belongs to the card that
-// left, so it is wiped, never kept for the card now in the reader.
+// slots before it takes its lock back: the refresh closes the card's sessions,
+// the call ends with its session, and the secret belongs to the card that left,
+// so it is wiped, never kept for the card now in the reader.
 TEST(ModuleAbi, ADeriveThatOutlivesItsCardKeepsNoKey)
 {
     ::setenv("LIBRESCRS_TEST_REFRESH_AFTER_DERIVE", "1", 1);
@@ -2324,10 +2490,17 @@ TEST(ModuleAbi, ADeriveThatOutlivesItsCardKeepsNoKey)
     });
     ::unsetenv("LIBRESCRS_TEST_REFRESH_AFTER_DERIVE"); // read once, by C_Initialize
     CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
-    EXPECT_EQ(deriveWith(rig.m.fn, rig.session, rig.base, p384Point(), nullptr, 0, &key), CKR_DEVICE_REMOVED);
+    EXPECT_EQ(deriveWith(rig.m.fn, rig.session, rig.base, p384Point(), nullptr, 0, &key), CKR_SESSION_HANDLE_INVALID);
     EXPECT_EQ(key, CK_INVALID_HANDLE);
     EXPECT_EQ(rig.agent.fake->callCount(Call::PkDerive), 1);
-    EXPECT_EQ(findOne(rig.m.fn, rig.session, CKO_SECRET_KEY), CK_INVALID_HANDLE)
+    CK_SESSION_INFO info{};
+    EXPECT_EQ(rig.m.fn->C_GetSessionInfo(rig.session, &info), CKR_SESSION_HANDLE_INVALID)
+        << "the card's sessions went with it";
+    CK_SESSION_HANDLE again = 0;
+    ASSERT_EQ(rig.m.fn->C_OpenSession(firstPresentSlot(rig.m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &again),
+              CKR_OK);
+    ASSERT_EQ(rig.m.fn->C_Login(again, CKU_USER, nullptr, 0), CKR_OK);
+    EXPECT_EQ(findOne(rig.m.fn, again, CKO_SECRET_KEY), CK_INVALID_HANDLE)
         << "no key may outlive the card it was derived with";
 }
 
@@ -2593,4 +2766,213 @@ TEST(ModuleAbi, RsaPssSignsTheDigestUnderTheMechanismOfItsHash)
     CK_ULONG len = sizeof(sig);
     ASSERT_EQ(m.fn->C_Sign(session, block.data(), block.size(), sig, &len), CKR_OK);
     EXPECT_EQ(agent.fake->lastSignMechanism(), "rsa-pkcs");
+}
+
+// --- Certificates without a key, and one CKA_ID per key -----------------------
+
+namespace {
+
+constexpr const char* kSignCert = "cert-sign";
+constexpr const char* kCaCert = "cert-ca-only";
+const std::vector<std::uint8_t> kAuthKeyId{0x01};
+
+// The new Serbian ID card as it lists: the Auth certificate proven to its key
+// under the card's iD, a Sign certificate whose key the agent could not match
+// (so the Sign key is listed without a certificate that offers it) under the
+// SHA-1 the agent made, and an issuing CA that offers no key (served as the
+// double's canned DER).
+void seatAuthSignAndCa(FakeSocketAgent& f)
+{
+    f.setCertDer(kCertId, kTestLeafDer);
+    f.setKeyId(kCertId, kAuthKeyId);
+    f.addCert(kCard0, kSignCert, /*signingCapable=*/true, 0, "Sign Holder");
+    f.setCertDer(kSignCert, kTestCaDer);
+    f.setPairing(kSignCert, LibreSCRS::Agent::CertPairing::KeyMismatch);
+    f.setKeyId(kSignCert, std::vector<std::uint8_t>(20, 0x5E));
+    f.addCert(kCard0, kCaCert, /*signingCapable=*/false, 0, "Issuing CA");
+    f.setOffersNoKey(kCaCert);
+    f.setKeyId(kCaCert, std::vector<std::uint8_t>(20, 0xCA));
+}
+
+CK_SESSION_HANDLE openSession(CK_FUNCTION_LIST_PTR fn)
+{
+    CK_SESSION_HANDLE session = 0;
+    EXPECT_EQ(fn->C_OpenSession(firstPresentSlot(fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    return session;
+}
+
+} // namespace
+
+// A loader such as NSS takes each certificate, reads its CKA_ID and asks for
+// the private key under it. Every certificate the card lists is there, and that
+// search finds no key or the one key the certificate offers -- never another.
+TEST(ModuleAbi, TheCertificateThenItsIdFindsItsOwnKey)
+{
+    SocketFixture agent(true, "None", seatAuthSignAndCa);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const CK_SESSION_HANDLE session = openSession(m.fn);
+    ASSERT_EQ(m.fn->C_Login(session, CKU_USER, nullptr, 0), CKR_OK);
+
+    CK_OBJECT_CLASS certClass = CKO_CERTIFICATE;
+    const auto certs = findAll(m.fn, session, {{CKA_CLASS, &certClass, sizeof(certClass)}});
+    ASSERT_EQ(certs.size(), 3u) << "the Auth, the Sign and the CA certificate";
+    int withKey = 0;
+    for (const CK_OBJECT_HANDLE cert : certs) {
+        auto id = attrBytes(m.fn, session, cert, CKA_ID);
+        const auto der = attrBytes(m.fn, session, cert, CKA_VALUE);
+        SCOPED_TRACE(der.size());
+        CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
+        const auto keys =
+            findAll(m.fn, session, {{CKA_CLASS, &privClass, sizeof(privClass)}, {CKA_ID, id.data(), id.size()}});
+        ASSERT_LE(keys.size(), 1u);
+        if (keys.empty())
+            continue;
+        ++withKey;
+        EXPECT_EQ(der, kTestLeafDer) << "only the Auth certificate offers a key";
+        CK_MECHANISM mech{CKM_RSA_PKCS, nullptr, 0};
+        ASSERT_EQ(m.fn->C_SignInit(session, &mech, keys[0]), CKR_OK);
+        std::vector<CK_BYTE> block(51, 0x30);
+        CK_BYTE sig[512];
+        CK_ULONG len = sizeof(sig);
+        ASSERT_EQ(m.fn->C_Sign(session, block.data(), block.size(), sig, &len), CKR_OK);
+        EXPECT_EQ(agent.fake->lastKey(Call::PkSignRaw), FakeSocketAgent::keyIdentityOf(kCertId));
+    }
+    EXPECT_EQ(withKey, 1);
+}
+
+// A certificate without a key is found by its value, as a loader looks a
+// certificate up, and there is no key under its CKA_ID.
+TEST(ModuleAbi, ACertificateWithoutAKeyIsFoundByItsValue)
+{
+    SocketFixture agent(true, "None", seatAuthSignAndCa);
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const CK_SESSION_HANDLE session = openSession(m.fn);
+
+    CK_OBJECT_CLASS certClass = CKO_CERTIFICATE;
+    auto der = kTestCaDer;
+    const auto found =
+        findAll(m.fn, session, {{CKA_CLASS, &certClass, sizeof(certClass)}, {CKA_VALUE, der.data(), der.size()}});
+    ASSERT_EQ(found.size(), 1u);
+    auto id = attrBytes(m.fn, session, found[0], CKA_ID);
+    EXPECT_EQ(id, std::vector<std::uint8_t>(20, 0x5E));
+    EXPECT_EQ(attrBytes(m.fn, session, found[0], CKA_LABEL),
+              (std::vector<std::uint8_t>{'S', 'i', 'g', 'n', ' ', 'H', 'o', 'l', 'd', 'e', 'r'}));
+    CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
+    EXPECT_TRUE(
+        findAll(m.fn, session, {{CKA_CLASS, &privClass, sizeof(privClass)}, {CKA_ID, id.data(), id.size()}}).empty());
+}
+
+// A certificate under RSA-PSS offers a key the module could only offer for
+// PKCS#1 v1.5, which the certificate does not allow: it is a certificate only,
+// and the token keeps the label its holder gives it. The double reports the
+// key type Other, as the agent does for an RSASSA-PSS key; that the agent does
+// is LmCertReaderKat.ClassifiesRsaEcAndOtherKeys.
+TEST(ModuleAbi, APssCertificateIsACertificateOnly)
+{
+    SocketFixture agent(true, "None", [](FakeSocketAgent& f) {
+        f.setCertKeyFacts(kCertId, CertKeyFacts{.keyType = LibreSCRS::Agent::KeyType::Other});
+    });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const CK_SESSION_HANDLE session = openSession(m.fn);
+    for (const auto& [cls, expected] :
+         {std::pair{CK_OBJECT_CLASS{CKO_CERTIFICATE}, 1u}, std::pair{CK_OBJECT_CLASS{CKO_PUBLIC_KEY}, 0u},
+          std::pair{CK_OBJECT_CLASS{CKO_PRIVATE_KEY}, 0u}}) {
+        CK_OBJECT_CLASS c = cls;
+        EXPECT_EQ(findAll(m.fn, session, {{CKA_CLASS, &c, sizeof(c)}}).size(), expected) << "class " << cls;
+    }
+    CK_TOKEN_INFO ti{};
+    ASSERT_EQ(m.fn->C_GetTokenInfo(firstPresentSlot(m.fn), &ti), CKR_OK);
+    EXPECT_EQ(trimmedField(ti.label, sizeof(ti.label)), "Fake Subject");
+}
+
+// A certificate without a key that carries an exposed key's CKA_ID would be
+// paired with that key by a loader that pairs by CKA_ID: it is not exposed, and
+// the key's own pair stays as it was.
+TEST(ModuleAbi, AMismatchedCertificateWithAnExposedKeysIdIsNotExposed)
+{
+    SocketFixture agent(true, "None", [](FakeSocketAgent& f) {
+        seatAuthSignAndCa(f);
+        f.setKeyId(kSignCert, kAuthKeyId);
+    });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const CK_SESSION_HANDLE session = openSession(m.fn);
+
+    auto der = kTestCaDer;
+    EXPECT_TRUE(findAll(m.fn, session, {{CKA_VALUE, der.data(), der.size()}}).empty());
+    auto id = kAuthKeyId;
+    const auto pair = findAll(m.fn, session, {{CKA_ID, id.data(), id.size()}});
+    ASSERT_EQ(pair.size(), 3u) << "the Auth certificate and its key pair";
+    std::set<CK_OBJECT_CLASS> classes;
+    for (const CK_OBJECT_HANDLE h : pair) {
+        const auto cls = attrBytes(m.fn, session, h, CKA_CLASS);
+        ASSERT_EQ(cls.size(), sizeof(CK_OBJECT_CLASS));
+        CK_OBJECT_CLASS c = 0;
+        std::memcpy(&c, cls.data(), sizeof(c));
+        classes.insert(c);
+        if (c == CKO_CERTIFICATE)
+            EXPECT_EQ(attrBytes(m.fn, session, h, CKA_VALUE), kTestLeafDer);
+    }
+    EXPECT_EQ(classes, (std::set<CK_OBJECT_CLASS>{CKO_CERTIFICATE, CKO_PUBLIC_KEY, CKO_PRIVATE_KEY}));
+}
+
+// --- The key's facts are its record's ----------------------------------------
+
+namespace {
+
+CK_BBOOL boolAttr(CK_FUNCTION_LIST_PTR fn, CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj, CK_ATTRIBUTE_TYPE type)
+{
+    CK_BBOOL v = CK_FALSE;
+    CK_ATTRIBUTE a{type, &v, sizeof(v)};
+    EXPECT_EQ(fn->C_GetAttributeValue(session, obj, &a, 1), CKR_OK);
+    return v;
+}
+
+bool slotOffers(CK_FUNCTION_LIST_PTR fn, CK_MECHANISM_TYPE wanted)
+{
+    CK_MECHANISM_TYPE mechs[16];
+    CK_ULONG n = 16;
+    EXPECT_EQ(fn->C_GetMechanismList(firstPresentSlot(fn), mechs, &n), CKR_OK);
+    return std::find(mechs, mechs + n, wanted) != mechs + n;
+}
+
+} // namespace
+
+// CKA_DERIVE and CKM_ECDH1_DERIVE follow the record of the key, whatever the
+// certificate's entry says.
+TEST(ModuleAbi, DeriveFollowsTheKeyRecord)
+{
+    for (const bool record : {true, false}) {
+        SCOPED_TRACE(record ? "the record derives" : "the record does not derive");
+        SocketFixture agent(true, "None", [record](FakeSocketAgent& f) {
+            seatEcKey(f, kCertId, /*canDerive=*/record);
+            f.setCertKeyFacts(kCertId, CertKeyFacts{.canDerive = !record});
+        });
+        LoadedModule m;
+        ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+        const CK_SESSION_HANDLE session = openSession(m.fn);
+        const CK_OBJECT_HANDLE key = findOne(m.fn, session, CKO_PRIVATE_KEY);
+        ASSERT_NE(key, CK_INVALID_HANDLE);
+        EXPECT_EQ(boolAttr(m.fn, session, key, CKA_DERIVE), record ? CK_TRUE : CK_FALSE);
+        EXPECT_EQ(slotOffers(m.fn, CKM_ECDH1_DERIVE), record);
+    }
+}
+
+// CKA_ALWAYS_AUTHENTICATE follows the record of the key, whatever the
+// certificate's entry says.
+TEST(ModuleAbi, AlwaysAuthenticateFollowsTheKeyRecord)
+{
+    SocketFixture agent(true, "None", [](FakeSocketAgent& f) {
+        f.setAlwaysAuthenticate(kCertId);
+        f.setCertKeyFacts(kCertId, CertKeyFacts{.alwaysAuthenticate = false});
+    });
+    LoadedModule m;
+    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    const CK_SESSION_HANDLE session = openSession(m.fn);
+    const CK_OBJECT_HANDLE key = findOne(m.fn, session, CKO_PRIVATE_KEY);
+    ASSERT_NE(key, CK_INVALID_HANDLE);
+    EXPECT_EQ(boolAttr(m.fn, session, key, CKA_ALWAYS_AUTHENTICATE), CK_TRUE);
 }

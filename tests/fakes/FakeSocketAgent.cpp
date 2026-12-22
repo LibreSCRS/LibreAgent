@@ -39,9 +39,15 @@ LibreSCRS::Agent::KeyIdentityBytes fakeKeyIdentity(const std::string& certId)
     return id;
 }
 
-bool namesKeyOf(const std::vector<std::uint8_t>& key, const std::string& certId)
+// The key @p cert offers: its own identity when it was given one.
+LibreSCRS::Agent::KeyIdentityBytes identityOf(const FakeCert& cert)
 {
-    const auto id = fakeKeyIdentity(certId);
+    return cert.keyIdentity.value_or(fakeKeyIdentity(cert.certId));
+}
+
+bool namesKeyOf(const std::vector<std::uint8_t>& key, const FakeCert& cert)
+{
+    const auto id = identityOf(cert);
     return std::ranges::equal(key, id);
 }
 
@@ -179,8 +185,69 @@ void FakeSocketAgent::setOffersNoKey(const std::string& certId)
     for (auto& r : m_readers) {
         for (auto& c : r.certs) {
             if (c.certId == certId)
-                c.offersKey = false;
+                c.pairing = CertPairing::NoKey;
         }
+    }
+}
+
+void FakeSocketAgent::setPairing(const std::string& certId, CertPairing pairing)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.pairing = pairing;
+        }
+    }
+}
+
+void FakeSocketAgent::setKeyIdentity(const std::string& certId, const KeyIdentityBytes& identity)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.keyIdentity = identity;
+        }
+    }
+}
+
+void FakeSocketAgent::setKeyId(const std::string& certId, std::vector<std::uint8_t> keyId)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.keyId = keyId;
+        }
+    }
+}
+
+void FakeSocketAgent::setCertKeyFacts(const std::string& certId, const CertKeyFacts& facts)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.certInfoFacts = facts;
+        }
+    }
+}
+
+void FakeSocketAgent::reverseCertificates()
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers)
+        std::ranges::reverse(r.certs);
+}
+
+void FakeSocketAgent::listFirst(const std::string& certId)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        const auto it = std::ranges::find(r.certs, certId, &FakeCert::certId);
+        if (it != r.certs.end())
+            std::ranges::rotate(r.certs.begin(), it, std::next(it));
     }
 }
 
@@ -301,7 +368,7 @@ bool FakeSocketAgent::servesKey(const std::vector<std::uint8_t>& key) const
     const std::lock_guard lock{m_mutex};
     for (const auto& r : m_readers) {
         for (const auto& c : r.certs) {
-            if (c.offersKey && namesKeyOf(key, c.certId))
+            if (offersKey(c.pairing) && namesKeyOf(key, c))
                 return true;
         }
     }
@@ -357,11 +424,12 @@ void FakeSocketAgent::insertCard()
     const std::lock_guard lock{m_mutex};
     if (m_removed.empty())
         return;
-    const FakeReader saved = m_removed.back();
+    FakeReader saved = m_removed.back();
     m_removed.pop_back();
+    saved.card += "-" + std::to_string(++m_insertions);
     for (auto& r : m_readers) {
         if (r.handle == saved.handle) {
-            r = saved;
+            r = std::move(saved);
             return;
         }
     }
@@ -526,6 +594,7 @@ W::CertListResult FakeSocketAgent::buildListing(const std::string& card) const
 {
     const std::lock_guard lock{m_mutex};
     W::CertListResult out;
+    std::set<KeyIdentityBytes> listed; // the agent describes each key once
     for (const auto& r : m_readers) {
         if (r.card != card)
             continue;
@@ -535,15 +604,15 @@ W::CertListResult FakeSocketAgent::buildListing(const std::string& card) const
             ci.signingCapable = c.signingCapable;
             ci.keyUsageBits = c.keyUsageBits;
             ci.trustStatus = c.trustStatus;
-            ci.alwaysAuthenticate = c.alwaysAuthenticate;
+            ci.alwaysAuthenticate = c.certInfoFacts.alwaysAuthenticate.value_or(c.alwaysAuthenticate);
             ci.keyId = c.keyId;
-            ci.keyType = c.keyType;
-            ci.keyBits = c.keyBits;
-            ci.canDerive = c.canDerive;
+            ci.keyType = c.certInfoFacts.keyType.value_or(c.keyType);
+            ci.keyBits = c.certInfoFacts.keyBits.value_or(c.keyBits);
+            ci.canDerive = c.certInfoFacts.canDerive.value_or(c.canDerive);
             ci.canSignPss = c.canSignPss;
-            ci.pairing = c.offersKey ? LibreSCRS::Agent::CertPairing::Proven : LibreSCRS::Agent::CertPairing::NoKey;
-            if (c.offersKey)
-                ci.keyIdentity = fakeKeyIdentity(c.certId);
+            ci.pairing = c.pairing;
+            if (offersKey(c.pairing))
+                ci.keyIdentity = identityOf(c);
             // The subject CN is the label the module shows, and it rides the
             // grouped `fields` dict rather than a field of its own -- the same
             // shape the bus surface uses, so the two clients read one place.
@@ -554,10 +623,10 @@ W::CertListResult FakeSocketAgent::buildListing(const std::string& card) const
 
             // The card's key behind the certificate, listed whether or not the
             // certificate offers it, as the agent lists every key it describes.
-            if (!c.keyRecordListed)
+            if (!c.keyRecordListed || !listed.insert(identityOf(c)).second)
                 continue;
             W::KeyInfo ki;
-            ki.keyIdentity = fakeKeyIdentity(c.certId);
+            ki.keyIdentity = identityOf(c);
             ki.label = c.subjectCn;
             ki.keyType = c.keyType;
             ki.keyBits = c.keyBits;
@@ -687,7 +756,7 @@ bool FakeSocketAgent::answer(int fd, const W::RequestEnvelope& env)
             const std::lock_guard lock{m_mutex};
             for (const auto& r : m_readers) {
                 for (const auto& c : r.certs) {
-                    if (!namesKeyOf(pk->key, c.certId) || c.keyType != KeyType::Ec)
+                    if (!namesKeyOf(pk->key, c) || c.keyType != KeyType::Ec)
                         continue;
                     if (c.ecPointSeated)
                         ec = W::PublicKeyReply{W::EcPublicKey{c.crv, c.ecX, c.ecY}};

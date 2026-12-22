@@ -85,6 +85,10 @@ if(LIBREAGENT_BUILD_PKCS11_SOCKET_CLIENT)
     # The secret keys C_DeriveKey makes: template, value, attributes. Pure.
     agent_pkcs11_test(DerivedKeysTest)
 
+    # The handles SessionState gives the card's objects and derived keys:
+    # stable per object, never given twice. Pure.
+    agent_pkcs11_test(SessionStateTest)
+
     # dlopen the built module and exercise the C ABI surface standalone.
     agent_pkcs11_module_test(LoadModuleTest)
 

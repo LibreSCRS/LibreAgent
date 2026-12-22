@@ -428,7 +428,9 @@ CK_OBJECT_HANDLE keep(SessionState& st, CK_SLOT_ID slot, CK_SESSION_HANDLE creat
     key.slot = slot;
     key.creator = creator;
     key.value.assign(4, 0x5A);
-    return st.addDerivedKey(std::move(key));
+    const auto h = st.addDerivedKey(std::move(key));
+    EXPECT_TRUE(h.has_value());
+    return h.value_or(CK_INVALID_HANDLE);
 }
 
 std::vector<CK_OBJECT_HANDLE> secretsSeenBy(const SessionState& st, CK_SESSION_HANDLE session, CK_SLOT_ID slot)
@@ -492,10 +494,11 @@ TEST(DerivedKeyStore, ClosingSessionsTakesTheirKeysOnly)
 
 // A key belongs to the card it was derived with: a refresh that shows the same
 // card keeps it, one that shows another card, no card, or no reader does not.
+// The card's sessions go with it, so each check is made on a new session.
 TEST(DerivedKeyStore, AKeyGoesWithItsCard)
 {
     SessionState st = twoCards();
-    const CK_SESSION_HANDLE a = loggedInSession(st, 0);
+    CK_SESSION_HANDLE a = loggedInSession(st, 0);
     const CK_SESSION_HANDLE b = loggedInSession(st, 1);
     CK_OBJECT_HANDLE onA = keep(st, 0, a);
     const CK_OBJECT_HANDLE onB = keep(st, 1, b);
@@ -504,6 +507,8 @@ TEST(DerivedKeyStore, AKeyGoesWithItsCard)
     EXPECT_NE(st.derivedKey(a, onA), nullptr) << "the same card";
 
     st.setModel(modelOf({presentSlot("a", "card-a2"), presentSlot("b", "card-b")}));
+    EXPECT_EQ(st.session(a), nullptr) << "another card in the reader closes the card's sessions";
+    a = loggedInSession(st, 0);
     EXPECT_EQ(st.derivedKey(a, onA), nullptr) << "another card in the reader";
     EXPECT_NE(st.derivedKey(b, onB), nullptr) << "the other reader's card stayed";
 
@@ -512,11 +517,15 @@ TEST(DerivedKeyStore, AKeyGoesWithItsCard)
     empty.tokenPresent = false;
     st.setModel(modelOf({empty, presentSlot("b", "card-b")}));
     st.setModel(modelOf({presentSlot("a", "card-a2"), presentSlot("b", "card-b")}));
+    EXPECT_EQ(st.session(a), nullptr) << "the card left";
+    a = loggedInSession(st, 0);
     EXPECT_EQ(st.derivedKey(a, onA), nullptr) << "the card left and came back";
 
     onA = keep(st, 0, a);
     st.setModel(modelOf({presentSlot("b", "card-b")}));
     st.setModel(modelOf({presentSlot("a", "card-a2"), presentSlot("b", "card-b")}));
+    EXPECT_EQ(st.session(a), nullptr) << "the reader left";
+    a = loggedInSession(st, 0);
     EXPECT_EQ(st.derivedKey(a, onA), nullptr) << "the reader left";
     EXPECT_NE(st.derivedKey(b, onB), nullptr);
 }

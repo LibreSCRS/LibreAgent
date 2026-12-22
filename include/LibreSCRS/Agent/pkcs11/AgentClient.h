@@ -3,7 +3,7 @@
 //
 // AgentClient — the interface the PKCS#11 module talks to the per-user agent
 // over, with no transport in it. It enumerates readers/cards, drives the
-// per-card certificate read to learn the signing certs + their capabilities,
+// per-card certificate read to learn the certificates + their keys' capabilities,
 // and brokers the low-level primitives (CertDer / PublicKey / Login / Logout /
 // SignRaw / Decrypt / Derive). A certificate is named by its certId; every
 // call about a key names the key by its identity (CertEntry::keyIdentity), the
@@ -118,7 +118,7 @@ public:
     ///        Status::DeviceRemoved.
     [[nodiscard]] virtual bool connected() const noexcept = 0;
 
-    /// @brief Enumerate readers/cards + per-card signing certs into a snapshot.
+    /// @brief Enumerate readers/cards + each card's certificates into a snapshot.
     ///        Presence changes must surface on the next C_GetSlotList, so an
     ///        implementation either watches for them or re-reads here.
     [[nodiscard]] virtual AgentSnapshot snapshot() = 0;

@@ -25,12 +25,20 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 
 using namespace LibreSCRS::Pkcs11Agent;
 
 namespace {
+
+LibreSCRS::Agent::KeyIdentityBytes identityFilledWith(std::uint8_t b)
+{
+    LibreSCRS::Agent::KeyIdentityBytes id{};
+    id.fill(b);
+    return id;
+}
 
 AgentSnapshot oneCardOneCert()
 {
@@ -42,6 +50,7 @@ AgentSnapshot oneCardOneCert()
     c.certId = "abc123";
     c.label = "Sign";
     c.ckaId = {0x01};
+    c.keyIdentity = identityFilledWith(0x01);
     c.signingCapable = true;
     c.canSign = true;    // PKS: CardPlugin::sign works
     c.canDecrypt = true; // PKS: CardPlugin::decipher works (keyUsage permits)
@@ -65,6 +74,7 @@ AgentSnapshot namCard()
     c.certId = "nam999";
     c.label = "Qualified Signature";
     c.ckaId = {0x02};
+    c.keyIdentity = identityFilledWith(0x02);
     c.signingCapable = true;
     c.canSign = true;         // the agent supplies the eSign PIN + drives on-card sign
     c.signsHashOnCard = true; // IAS-ECC hashes the raw message on-card
@@ -227,12 +237,15 @@ TEST(ObjectModel, SignOnlyCardOmitsDecryptMechanism)
 
 TEST(ObjectModel, NonSigningCertProducesNoKeyObjects)
 {
-    // A cert without a usable signing key (signingCapable=false) yields no
-    // PKCS#11 objects (the proxy only surfaces signing certs).
+    // A cert without a usable signing key (signingCapable=false) yields only
+    // its certificate: the proxy only surfaces keys that sign.
     AgentSnapshot s = oneCardOneCert();
     s.readers[0].certs[0].signingCapable = false;
     auto m = ObjectModel::build(s);
-    EXPECT_TRUE(m.slots[0].objects.empty());
+    ASSERT_EQ(m.slots[0].objects.size(), 1u);
+    EXPECT_EQ(m.slots[0].objects[0].cls, CKO_CERTIFICATE);
+    EXPECT_EQ(m.slots[0].objects[0].ckaId, std::vector<std::uint8_t>{0x01});
+    EXPECT_TRUE(m.slots[0].mechanisms.empty());
 }
 
 // A loader shows the user the token label, so it names the holder the card's
@@ -344,6 +357,7 @@ CertEntry lkEntry()
     c.certId = "lk";
     c.label = "LK";
     c.ckaId = {0xF7, 0x13, 0x4B, 0x02, 0x7C, 0xD6, 0x45, 0x57, 0x86, 0x0A, 0xF5, 0x4E, 0xB9, 0xCD, 0x1D, 0x41};
+    c.keyIdentity = identityFilledWith(0x03);
     c.signingCapable = true;
     c.canSign = true;
     c.canDecrypt = false;
@@ -407,13 +421,15 @@ TEST(ObjectModel, AnEcPrivateKeyNeverDecrypts)
     }
 }
 
-TEST(ObjectModel, AnOtherKeyProducesNoObjects)
+TEST(ObjectModel, AnOtherKeyIsACertificateOnly)
 {
     auto other = lkEntry();
     other.keyType = LibreSCRS::Agent::KeyType::Other;
     other.keyBits = 0;
     const auto m = ObjectModel::build(cardWith({other}));
-    EXPECT_TRUE(m.slots[0].objects.empty());
+    ASSERT_EQ(m.slots[0].objects.size(), 1u);
+    EXPECT_EQ(m.slots[0].objects[0].cls, CKO_CERTIFICATE);
+    EXPECT_EQ(m.slots[0].objects[0].ckaId, lkEntry().ckaId);
     EXPECT_TRUE(m.slots[0].mechanisms.empty());
 }
 
@@ -445,10 +461,15 @@ TEST(ObjectModel, AnRsaKeyNeverDerives)
     }
     EXPECT_FALSE(hasMech(m.slots[0].mechanisms, CKM_ECDH1_DERIVE));
 
-    // Nor does it make a non-signing RSA key an object of its own.
+    // Nor does it make a non-signing RSA key a key object.
     rsa.signingCapable = false;
     const auto none = ObjectModel::build(cardWith({rsa}));
-    EXPECT_TRUE(none.slots[0].objects.empty());
+    ASSERT_EQ(none.slots[0].objects.size(), 1u);
+    EXPECT_EQ(none.slots[0].objects[0].cls, CKO_CERTIFICATE);
+    for (const auto& o : none.slots[0].objects) {
+        EXPECT_FALSE(o.derive);
+    }
+    EXPECT_FALSE(hasMech(none.slots[0].mechanisms, CKM_ECDH1_DERIVE));
 }
 
 // CKA_SIGN is the agent's signingCapable AND the transport's canSign: a key
@@ -470,20 +491,24 @@ TEST(ObjectModel, AKeyItsCertificateDoesNotSignWithNeverSigns)
 
 // A key whose size names no curve (EC) or no modulus (RSA) cannot be served:
 // it would have no CKA_EC_PARAMS, and every length question about it would go
-// to the card. It produces no objects, as an Other key does.
-TEST(ObjectModel, AKeyOfNoKnownSizeProducesNoObjects)
+// to the card. Only its certificate is exposed, as for an Other key.
+TEST(ObjectModel, AKeyOfNoKnownSizeIsACertificateOnly)
 {
     for (const std::uint32_t bits : {0U, 255U, 192U}) {
         auto ec = lkEntry();
         ec.keyBits = bits;
         const auto m = ObjectModel::build(cardWith({ec}));
-        EXPECT_TRUE(m.slots[0].objects.empty()) << "EC " << bits;
+        ASSERT_EQ(m.slots[0].objects.size(), 1u) << "EC " << bits;
+        EXPECT_EQ(m.slots[0].objects[0].cls, CKO_CERTIFICATE) << "EC " << bits;
+        EXPECT_EQ(m.slots[0].objects[0].ckaId, ec.ckaId) << "EC " << bits;
         EXPECT_TRUE(m.slots[0].mechanisms.empty()) << "EC " << bits;
     }
     auto rsa = oneCardOneCert().readers[0].certs[0];
     rsa.keyBits = 0;
     const auto m = ObjectModel::build(cardWith({rsa}));
-    EXPECT_TRUE(m.slots[0].objects.empty());
+    ASSERT_EQ(m.slots[0].objects.size(), 1u);
+    EXPECT_EQ(m.slots[0].objects[0].cls, CKO_CERTIFICATE);
+    EXPECT_EQ(m.slots[0].objects[0].ckaId, rsa.ckaId);
     EXPECT_TRUE(m.slots[0].mechanisms.empty());
 }
 
@@ -496,13 +521,6 @@ using LibreSCRS::Agent::Wire::PreReadAuth;
 using LibreSCRS::Pkcs11Agent::certEntryFrom;
 using LibreSCRS::Pkcs11Agent::NeutralCert;
 using LibreSCRS::Pkcs11Agent::NeutralKey;
-
-LibreSCRS::Agent::KeyIdentityBytes identityFilledWith(std::uint8_t b)
-{
-    LibreSCRS::Agent::KeyIdentityBytes id{};
-    id.fill(b);
-    return id;
-}
 
 // The record of a key the certificate offers: usable, no RSA-PSS.
 NeutralKey offeredKey(std::uint8_t b = 0x42)
@@ -557,9 +575,9 @@ TEST(CertEntryFrom, EcKeysDeriveSignAndNeverDecryptOrHashOnCard)
     NeutralCert ec;
     ec.certId = "ec";
     ec.key = offeredKey();
+    ec.key->canDerive = true;
     ec.keyType = KeyType::Ec;
     ec.keyBits = 384;
-    ec.canDerive = true;
     ec.keyUsageBits = 1U << 2;
     const auto deriveOnly = certEntryFrom(ec, PreReadAuth::Can);
     ASSERT_TRUE(deriveOnly);
@@ -571,7 +589,7 @@ TEST(CertEntryFrom, EcKeysDeriveSignAndNeverDecryptOrHashOnCard)
 
     NeutralCert rsaDerive = rsaCert(0);
     rsaDerive.signingCapable = false;
-    rsaDerive.canDerive = true;
+    rsaDerive.key->canDerive = true;
     EXPECT_FALSE(certEntryFrom(rsaDerive, PreReadAuth::None)) << "only an EC key derives";
 }
 
@@ -579,7 +597,7 @@ TEST(CertEntryFrom, TheFactsPassThrough)
 {
     NeutralCert c = rsaCert(0);
     c.keyId = {1, 2, 3};
-    c.alwaysAuthenticate = true;
+    c.key->alwaysAuthenticate = true;
     const auto e = certEntryFrom(c, PreReadAuth::None);
     ASSERT_TRUE(e);
     EXPECT_EQ(e->ckaId, (std::vector<std::uint8_t>{1, 2, 3}));
@@ -621,6 +639,7 @@ TEST(ObjectModel, ASlotOffersRsaPssExactlyWhenAKeySignsIt)
     auto pss = plain;
     pss.certId = "pss";
     pss.ckaId = {0x09};
+    pss.keyIdentity = identityFilledWith(0x09); // another key
     pss.canSignPss = true;
     const auto with = ObjectModel::build(cardWith({plain, pss}));
     EXPECT_TRUE(hasMech(with.slots[0].mechanisms, CKM_RSA_PKCS)) << "RSA-PSS comes with PKCS#1 v1.5, not instead of it";
@@ -704,20 +723,53 @@ TEST(CertEntryFrom, RsaPssNeedsTheAgentsWordAnRsaKeyAndACardThatDoesNotHash)
 
 // A certificate that names no key -- no pairing that offers one, or no record
 // of the key in the listing -- has nothing a raw call could address: it is not
-// modelled as a pair, however it signs or derives. The control: the same
-// certificate with its key is an entry that carries the key's identity, and so
-// does every key object built from it.
-TEST(ObjectModel, CertificateWithoutKeyIdentityIsNotAPair)
+// modelled as a pair, however it signs or derives. It is its certificate only,
+// under the CKA_ID the agent gave it, and that object is what a pair's
+// certificate is. The control: the same certificate with its key is an entry
+// that carries the key's identity, and so does every key object built from it.
+TEST(ObjectModel, ACertificateWithoutAKeyIsACertificateOnly)
 {
     NeutralCert signing = rsaCert(0);
     signing.key.reset();
     EXPECT_FALSE(certEntryFrom(signing, PreReadAuth::None)) << "a signing certificate without a key";
 
+    // A mismatched or key-less certificate carries the SHA-1 the agent made;
+    // one whose offered key has no record carries the card's own iD.
+    NeutralCert mismatched = signing;
+    mismatched.certId = "mismatched";
+    mismatched.keyId = std::vector<std::uint8_t>(20, 0x5E);
+    NeutralCert unrecorded = signing;
+    unrecorded.certId = "unrecorded";
+    unrecorded.keyId = {0x07};
+    unrecorded.subjectCn.clear();
+    ReaderState r = cardWith({}).readers[0];
+    r.certsWithoutKey = {certObjectFrom(mismatched), certObjectFrom(unrecorded)};
+    const auto only = ObjectModel::build(AgentSnapshot{.readers = {r}});
+    ASSERT_EQ(only.slots[0].objects.size(), 2u);
+    EXPECT_TRUE(only.slots[0].mechanisms.empty());
+    const auto pairModel = ObjectModel::build(cardWith({*certEntryFrom(rsaCert(0), PreReadAuth::None)}));
+    const auto pairCert = std::ranges::find(pairModel.slots[0].objects, CKO_CERTIFICATE, &Object::cls);
+    ASSERT_NE(pairCert, pairModel.slots[0].objects.end());
+    for (const auto& [o, from] :
+         {std::pair{only.slots[0].objects[0], mismatched}, std::pair{only.slots[0].objects[1], unrecorded}}) {
+        SCOPED_TRACE(from.certId);
+        EXPECT_EQ(o.cls, CKO_CERTIFICATE);
+        EXPECT_EQ(o.ckaId, from.keyId);
+        EXPECT_EQ(o.certId, from.certId);
+        EXPECT_EQ(o.label, from.subjectCn.empty() ? from.certId : from.subjectCn);
+        // What a pair's certificate carries beyond its names, and nothing more.
+        EXPECT_EQ(o.keyType, pairCert->keyType);
+        EXPECT_EQ(o.keyBits, pairCert->keyBits);
+        EXPECT_EQ(o.keyIdentity, LibreSCRS::Agent::KeyIdentityBytes{}) << "a certificate without a key names none";
+        EXPECT_FALSE(o.sign || o.signPss || o.decrypt || o.derive || o.alwaysAuthenticate);
+        EXPECT_FALSE(pairCert->sign || pairCert->signPss || pairCert->decrypt || pairCert->derive ||
+                     pairCert->alwaysAuthenticate);
+    }
+
     NeutralCert deriving;
     deriving.certId = "ec";
     deriving.keyType = KeyType::Ec;
     deriving.keyBits = 384;
-    deriving.canDerive = true;
     EXPECT_FALSE(certEntryFrom(deriving, PreReadAuth::None)) << "an EC certificate without a key";
 
     const auto paired = certEntryFrom(rsaCert(0), PreReadAuth::None);
@@ -802,4 +854,244 @@ TEST(PssParameterSets, OnlyTheThreeTheAgentRunsNameAMechanism)
     for (const CK_ULONG salt : {CK_ULONG{0}, CK_ULONG{20}, CK_ULONG{48}, CK_ULONG{222}}) {
         EXPECT_EQ(find(CKM_SHA256, CKG_MGF1_SHA256, salt), nullptr) << salt;
     }
+}
+
+// --- One pair per key, one CKA_ID per key ------------------------------------
+
+namespace {
+
+std::size_t countOf(const Slot& slot, CK_OBJECT_CLASS cls)
+{
+    return static_cast<std::size_t>(std::ranges::count(slot.objects, cls, &Object::cls));
+}
+
+// A second RSA certificate of oneCardOneCert()'s key, or of another key.
+CertEntry rsaEntry(std::string certId, std::string label, std::uint8_t key, std::vector<std::uint8_t> ckaId)
+{
+    CertEntry c = oneCardOneCert().readers[0].certs[0];
+    c.certId = std::move(certId);
+    c.label = c.holderName = std::move(label);
+    c.keyIdentity = identityFilledWith(key);
+    c.ckaId = std::move(ckaId);
+    return c;
+}
+
+AgentSnapshot cardWith(std::vector<CertEntry> certs, std::vector<CertObject> without)
+{
+    AgentSnapshot s = cardWith(std::move(certs));
+    s.readers[0].certsWithoutKey = std::move(without);
+    return s;
+}
+
+bool hasCertificate(const Slot& slot, const std::string& certId)
+{
+    return std::ranges::any_of(slot.objects,
+                               [&](const Object& o) { return o.cls == CKO_CERTIFICATE && o.certId == certId; });
+}
+
+} // namespace
+
+// Two certificates of one key are two certificates and one key pair: the key
+// may do what either certificate lets it, and is named after the first.
+TEST(ObjectModel, TwoCertificatesOfOneKeyGiveOneKeyPair)
+{
+    CertEntry first = rsaEntry("first", "First", 0x01, {0x01});
+    first.canSign = false;
+    first.canDecrypt = true;
+    CertEntry second = rsaEntry("second", "Second", 0x01, {0x01});
+    second.canSign = true;
+    second.canDecrypt = false;
+    const auto m = ObjectModel::build(cardWith({first, second}));
+    const Slot& slot = m.slots[0];
+    EXPECT_EQ(countOf(slot, CKO_CERTIFICATE), 2u);
+    EXPECT_EQ(countOf(slot, CKO_PUBLIC_KEY), 1u);
+    ASSERT_EQ(countOf(slot, CKO_PRIVATE_KEY), 1u);
+    EXPECT_TRUE(hasCertificate(slot, "first"));
+    EXPECT_TRUE(hasCertificate(slot, "second"));
+    for (const auto& o : slot.objects) {
+        if (o.cls == CKO_CERTIFICATE)
+            continue;
+        EXPECT_EQ(o.label, "First") << "class " << o.cls;
+        if (o.cls == CKO_PRIVATE_KEY) {
+            EXPECT_TRUE(o.sign) << "the union of what its certificates let it do";
+            EXPECT_TRUE(o.decrypt);
+        }
+    }
+    EXPECT_TRUE(hasMech(slot.mechanisms, CKM_RSA_PKCS));
+}
+
+// A certificate exposed without a key whose CKA_ID is an exposed key's would be
+// paired with that key by a loader that pairs by CKA_ID: it is not exposed.
+TEST(ObjectModel, ACertificateOnlySharingAnExposedKeysIdIsDropped)
+{
+    const CertObject stranger{.certId = "stranger", .label = "Stranger", .ckaId = {0x01}};
+    const CertObject apart{.certId = "apart", .label = "Apart", .ckaId = {0x77}};
+    const auto m = ObjectModel::build(cardWith({rsaEntry("own", "Own", 0x01, {0x01})}, {stranger, apart}));
+    const Slot& slot = m.slots[0];
+    EXPECT_FALSE(hasCertificate(slot, "stranger"));
+    EXPECT_TRUE(hasCertificate(slot, "apart")) << "a CKA_ID no key has stays";
+    EXPECT_TRUE(hasCertificate(slot, "own"));
+    EXPECT_EQ(countOf(slot, CKO_PUBLIC_KEY), 1u);
+    EXPECT_EQ(countOf(slot, CKO_PRIVATE_KEY), 1u);
+}
+
+// Two keys under one CKA_ID cannot be told apart by a loader: neither is
+// exposed, and their certificates are certificates only.
+TEST(ObjectModel, TwoKeysWithOneIdAreNeitherExposed)
+{
+    const auto m =
+        ObjectModel::build(cardWith({rsaEntry("a", "A", 0x01, {0x01}), rsaEntry("b", "B", 0x02, {0x01}), lkEntry()}));
+    const Slot& slot = m.slots[0];
+    EXPECT_TRUE(hasCertificate(slot, "a"));
+    EXPECT_TRUE(hasCertificate(slot, "b"));
+    for (const auto& o : slot.objects) {
+        if (o.cls != CKO_CERTIFICATE)
+            EXPECT_EQ(o.keyIdentity, lkEntry().keyIdentity) << "only the key of its own CKA_ID";
+    }
+    EXPECT_EQ(countOf(slot, CKO_PRIVATE_KEY), 1u);
+    EXPECT_FALSE(hasMech(slot.mechanisms, CKM_RSA_PKCS)) << "no exposed key gives the mechanism";
+}
+
+// Two certificates of one key that name it by two CKA_IDs leave a loader two
+// answers for one key: the key is not exposed.
+TEST(ObjectModel, TwoCertificatesOfOneKeyWithDifferentIdsExposeNoKey)
+{
+    const auto m = ObjectModel::build(cardWith({rsaEntry("a", "A", 0x01, {0x01}), rsaEntry("b", "B", 0x01, {0x02})}));
+    const Slot& slot = m.slots[0];
+    EXPECT_EQ(countOf(slot, CKO_CERTIFICATE), 2u);
+    EXPECT_EQ(countOf(slot, CKO_PUBLIC_KEY), 0u);
+    EXPECT_EQ(countOf(slot, CKO_PRIVATE_KEY), 0u);
+    EXPECT_TRUE(slot.mechanisms.empty());
+}
+
+TEST(ObjectModel, ThePairsThreeObjectsShareTheKeysId)
+{
+    const auto m = ObjectModel::build(cardWith({rsaEntry("own", "Own", 0x01, {0x01, 0x02}), lkEntry()}));
+    const Slot& slot = m.slots[0];
+    ASSERT_EQ(slot.objects.size(), 6u);
+    for (const auto& o : slot.objects) {
+        const auto& expected =
+            o.keyIdentity == lkEntry().keyIdentity ? lkEntry().ckaId : std::vector<std::uint8_t>{0x01, 0x02};
+        EXPECT_EQ(o.ckaId, expected) << "class " << o.cls;
+    }
+}
+
+// The token's label is the pair's holder: a certificate without a key listed
+// ahead of the pair changes nothing, as a transport fills the label.
+TEST(ObjectModel, ACertificateWithoutAKeyBeforeThePairLeavesTheTokenLabel)
+{
+    NeutralCert mismatched = rsaCert(0);
+    mismatched.certId = "mismatched";
+    mismatched.subjectCn = "Somebody Else";
+    mismatched.key.reset();
+    NeutralCert noKey = mismatched;
+    noKey.certId = "ca";
+    noKey.subjectCn = "Issuing CA";
+    const NeutralCert pair = rsaCert(0);
+
+    const auto labelOf = [](const std::vector<NeutralCert>& listing) {
+        std::vector<CertEntry> certs;
+        for (const auto& c : listing) {
+            if (auto e = certEntryFrom(c, PreReadAuth::None))
+                certs.push_back(*e);
+        }
+        return tokenLabelFor(certs, "ACS ACR39U ICC Reader");
+    };
+    EXPECT_EQ(labelOf({mismatched, noKey, pair}), "Jane Doe");
+    EXPECT_EQ(labelOf({mismatched, noKey, pair}), labelOf({pair}));
+}
+
+// A certificate the model cannot serve a key for is its certificate only --
+// unless it shares the CKA_ID of another key that is exposed.
+TEST(ObjectModel, ACertificateTheModelCannotServeSharingAnExposedKeysIdIsDropped)
+{
+    CertEntry other = rsaEntry("other", "Other", 0x02, {0x01});
+    other.keyType = LibreSCRS::Agent::KeyType::Other;
+    other.keyBits = 0;
+    const auto m = ObjectModel::build(cardWith({other, rsaEntry("own", "Own", 0x01, {0x01})}));
+    const Slot& slot = m.slots[0];
+    EXPECT_FALSE(hasCertificate(slot, "other"));
+    EXPECT_TRUE(hasCertificate(slot, "own"));
+    EXPECT_EQ(countOf(slot, CKO_PUBLIC_KEY), 1u);
+    EXPECT_EQ(countOf(slot, CKO_PRIVATE_KEY), 1u);
+    EXPECT_EQ(slot.objects.size(), 3u);
+}
+
+// One key under an RSA-PSS certificate and an ordinary one: the PSS entry is
+// set aside before the two are joined, so the pair is the ordinary one's alone
+// -- its label, its capabilities, its mechanisms -- and the PSS certificate,
+// which shares the pair's CKA_ID, is not exposed.
+TEST(ObjectModel, TheFilterRunsBeforeTheCertificatesOfOneKeyAreJoined)
+{
+    CertEntry pss = rsaEntry("pss", "B", 0x01, {0x01});
+    pss.keyType = LibreSCRS::Agent::KeyType::Other;
+    pss.canSign = true;
+    pss.canDecrypt = true;
+    pss.canSignPss = true;
+    CertEntry rsa = rsaEntry("rsa", "A", 0x01, {0x01});
+    rsa.canSign = true;
+    rsa.canDecrypt = false;
+    const auto m = ObjectModel::build(cardWith({pss, rsa}));
+    const Slot& slot = m.slots[0];
+    EXPECT_FALSE(hasCertificate(slot, "pss"));
+    EXPECT_TRUE(hasCertificate(slot, "rsa"));
+    ASSERT_EQ(slot.objects.size(), 3u);
+    for (const auto& o : slot.objects) {
+        EXPECT_EQ(o.label, "A") << "class " << o.cls;
+        if (o.cls == CKO_PRIVATE_KEY) {
+            EXPECT_EQ(o.keyType, LibreSCRS::Agent::KeyType::Rsa);
+            EXPECT_TRUE(o.sign);
+            EXPECT_FALSE(o.decrypt);
+            EXPECT_FALSE(o.signPss);
+        }
+    }
+    EXPECT_EQ(slot.mechanisms, std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS});
+}
+
+// Whether the agent derives with a key and whether the card asks the PIN before
+// every use are facts of the key, read from its record; the family and size are
+// the certificate's.
+TEST(ObjectModel, DeriveAndAlwaysAuthenticateComeFromTheKeyRecord)
+{
+    NeutralCert ec;
+    ec.certId = "ec";
+    ec.keyId = {0x0E};
+    ec.key = offeredKey();
+    ec.key->canDerive = true;
+    ec.key->alwaysAuthenticate = true;
+    ec.keyType = KeyType::Ec;
+    ec.keyBits = 384;
+    ec.signingCapable = true;
+    const auto e = certEntryFrom(ec, PreReadAuth::None);
+    ASSERT_TRUE(e);
+    const auto m = ObjectModel::build(cardWith({*e}));
+    const Object* priv = privateKeyOf(m.slots[0], "ec");
+    ASSERT_NE(priv, nullptr);
+    EXPECT_TRUE(priv->derive);
+    EXPECT_TRUE(priv->alwaysAuthenticate);
+    EXPECT_EQ(priv->keyType, KeyType::Ec);
+    EXPECT_EQ(priv->keyBits, 384u);
+    EXPECT_TRUE(hasMech(m.slots[0].mechanisms, CKM_ECDH1_DERIVE));
+
+    ec.key->canDerive = false;
+    ec.key->alwaysAuthenticate = false;
+    const auto off = ObjectModel::build(cardWith({*certEntryFrom(ec, PreReadAuth::None)}));
+    const Object* plain = privateKeyOf(off.slots[0], "ec");
+    ASSERT_NE(plain, nullptr);
+    EXPECT_FALSE(plain->derive);
+    EXPECT_FALSE(plain->alwaysAuthenticate);
+    EXPECT_FALSE(hasMech(off.slots[0].mechanisms, CKM_ECDH1_DERIVE));
+}
+
+// Two certificates without a key under one CKA_ID are both exposed: there is no
+// key a loader could pair either of them with.
+TEST(ObjectModel, TwoCertificatesWithoutAKeyUnderOneIdAreBothExposed)
+{
+    const CertObject first{.certId = "first", .label = "First", .ckaId = {0x77}};
+    const CertObject second{.certId = "second", .label = "Second", .ckaId = {0x77}};
+    const auto m = ObjectModel::build(cardWith({rsaEntry("own", "Own", 0x01, {0x01})}, {first, second}));
+    const Slot& slot = m.slots[0];
+    EXPECT_TRUE(hasCertificate(slot, "first"));
+    EXPECT_TRUE(hasCertificate(slot, "second"));
+    EXPECT_EQ(countOf(slot, CKO_CERTIFICATE), 3u);
 }

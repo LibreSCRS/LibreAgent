@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -218,6 +220,64 @@ struct SocketContractTraits
     {
         const W::SyncError e = wireNameFor(r);
         return make([e](T::FakeSocketAgent& fake) { fake.failCall(T::Call::PkDecrypt, e); });
+    }
+
+    using Script = std::function<void(T::FakeSocketAgent&)>;
+
+    static std::unique_ptr<Harness> servingScripted(std::vector<Script> steps)
+    {
+        return make([steps = std::move(steps)](T::FakeSocketAgent& fake) {
+            for (const auto& step : steps)
+                step(fake);
+        });
+    }
+
+    // setKeyFacts() and setAlwaysAuthenticate() write the record and cert-info
+    // alike; scriptCertKeyFacts() then overrides cert-info alone.
+    static Script scriptKeyFacts(LibreSCRS::Agent::KeyType type, bool canDerive, bool alwaysAuthenticate)
+    {
+        return [=](T::FakeSocketAgent& fake) {
+            const bool ec = type == LibreSCRS::Agent::KeyType::Ec;
+            const std::string id = certId();
+            fake.setKeyFacts(id, ec ? ecKeyId() : std::vector<std::uint8_t>(id.begin(), id.end()), type,
+                             ec ? 384U : 2048U, canDerive);
+            fake.setAlwaysAuthenticate(certId(), alwaysAuthenticate);
+        };
+    }
+
+    static Script scriptCertKeyFacts(LibreSCRS::Agent::KeyType type, bool canDerive, bool alwaysAuthenticate)
+    {
+        return [=](T::FakeSocketAgent& fake) {
+            fake.setCertKeyFacts(
+                certId(),
+                T::CertKeyFacts{.keyType = type, .canDerive = canDerive, .alwaysAuthenticate = alwaysAuthenticate});
+        };
+    }
+
+    static Script scriptCertificate(LibreSCRS::Agent::CertPairing pairing,
+                                    std::optional<LibreSCRS::Agent::KeyIdentityBytes> keyIdentity,
+                                    std::vector<std::uint8_t> keyId, std::vector<std::uint8_t> der)
+    {
+        return [=](T::FakeSocketAgent& fake) {
+            std::string id = "cert-";
+            for (const std::uint8_t b : der) {
+                static constexpr char kHex[] = "0123456789abcdef";
+                id += kHex[b >> 4];
+                id += kHex[b & 0x0F];
+            }
+            fake.addCert("c1", id, /*signingCapable=*/true, kKeyEncipherment, "Another Holder");
+            fake.setCertDer(id, der);
+            fake.setPairing(id, pairing);
+            if (keyIdentity && LibreSCRS::Agent::offersKey(pairing))
+                fake.setKeyIdentity(id, *keyIdentity);
+            fake.setKeyId(id, keyId);
+            fake.listFirst(id);
+        };
+    }
+
+    static int publicKeyReads(const Harness& h)
+    {
+        return h.fake->callCount(T::Call::PkPublicKey);
     }
 
     static std::unique_ptr<Harness> unreachable()

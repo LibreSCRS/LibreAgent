@@ -72,6 +72,10 @@ using LibreSCRS::Agent::KeyType;
 // --- File-scoped library state --------------------------------------------
 struct Library
 {
+    // The handle counters continue where the previous library's stopped, so a
+    // handle is never given twice while the module is in the process.
+    explicit Library(HandleCounters counters) : state(counters) {}
+
     // Held by pointer, not by value: which transport this is comes from the
     // host's factory at link time, and the core has no business naming it.
     std::unique_ptr<AgentClient> client = makeAgentClient();
@@ -99,6 +103,9 @@ struct ModuleState
     // without destroying it: the exit handler when its calls do not drain, and
     // the forked child, which starts on a new state.
     std::unique_ptr<Library> lib;
+    // Where the next library's handle counters start: written by
+    // releaseLibrary() from the library it destroys, read by C_Initialize.
+    HandleCounters handleCounters; // guarded by mutex
 };
 
 alignas(ModuleState) unsigned char g_stateStorage[sizeof(ModuleState)];
@@ -242,6 +249,7 @@ constexpr auto kExitLockPoll = std::chrono::milliseconds{10};
 {
     if (!g_rpcDrained.wait_until(lk, deadline, [] { return g_rpcInFlight == 0; }))
         return false;
+    g_state.handleCounters = g_lib->state.counters();
     g_lib.reset();
     return true;
 }
@@ -498,7 +506,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pInitArgs)
     }
     if (!g_processHooksInstalled && !pinModule())
         return CKR_GENERAL_ERROR; // an image that may be unmapped must not own a thread
-    auto lib = std::make_unique<Library>();
+    auto lib = std::make_unique<Library>(g_state.handleCounters);
     if (!g_processHooksInstalled) {
         // After the client exists, on purpose: exit handlers run in reverse, so
         // everything the transport has created by now outlives the module's own
@@ -933,19 +941,26 @@ CK_DECLARE_FUNCTION(CK_RV, C_Login)
     std::string reader;
     std::optional<RpcInFlightGuard> guard;
     AgentClient* client = nullptr;
+    bool reauth = false;
     {
         std::lock_guard lk(g_mutex);
         if (!g_lib)
             return CKR_CRYPTOKI_NOT_INITIALIZED;
-        // CKU_USER: the per-card login. CKU_CONTEXT_SPECIFIC (PKCS#11 v2.40
-        // §4.9, §5.6): what a loader sends between C_SignInit and C_Sign for a
-        // key whose CKA_ALWAYS_AUTHENTICATE is TRUE. Both refresh the agent
-        // lease; the PIN itself is asked for by the agent, which enforces the
-        // card's rule on every operation with such a key. The standard answers
-        // CKR_OPERATION_NOT_INITIALIZED to CKU_CONTEXT_SPECIFIC when no
-        // operation on such a key is active; this module accepts it anyway,
-        // because the agent, not the module, decides when the PIN is due and a
-        // refusal here would gain nothing. CKU_SO is unsupported.
+        // CKU_USER: the per-card login, which asks the agent for a lease.
+        // CKU_CONTEXT_SPECIFIC (PKCS#11 v2.40 §4.9, §5.6): what a loader sends
+        // between C_SignInit and C_Sign for a key whose CKA_ALWAYS_AUTHENTICATE
+        // is TRUE. While the token is logged in it only asks the agent whether
+        // the lease still holds, and answers CKR_OK when it does: a new lease
+        // would drop every PIN the current one has confirmed, so signing with
+        // one key would cost the confirmation of another. The PIN for such a
+        // key is asked for by the agent, which enforces the card's rule on
+        // every operation with it. A lease the agent let go, or one it cannot
+        // say anything about, is asked for again, as CKU_USER does. The
+        // standard answers CKR_OPERATION_NOT_INITIALIZED to
+        // CKU_CONTEXT_SPECIFIC when no operation on such a key is active; this
+        // module accepts it anyway, because the agent, not the module, decides
+        // when the PIN is due and a refusal here would gain nothing. CKU_SO is
+        // unsupported.
         if (userType != CKU_USER && userType != CKU_CONTEXT_SPECIFIC)
             return CKR_USER_TYPE_INVALID;
         Session* s = g_lib->state.session(hSession);
@@ -955,9 +970,10 @@ CK_DECLARE_FUNCTION(CK_RV, C_Login)
             return CKR_OPERATION_ACTIVE;
         // A repeat CKU_USER login is an error; a CKU_CONTEXT_SPECIFIC re-auth is
         // EXPECTED while USER-logged-in (it re-confirms consent for the pending
-        // operation), so it must fall through and refresh the lease.
+        // operation), and is answered from the agent's word on the lease.
         if (userType == CKU_USER && g_lib->state.isLoggedIn(s->slot))
             return CKR_USER_ALREADY_LOGGED_IN; // spec conformance (benign for NSS)
+        reauth = userType == CKU_CONTEXT_SPECIFIC && g_lib->state.isLoggedIn(s->slot);
         const Slot* slot = g_lib->state.slotById(s->slot);
         if (!slot || !slot->tokenPresent)
             return CKR_TOKEN_NOT_PRESENT;
@@ -974,6 +990,16 @@ CK_DECLARE_FUNCTION(CK_RV, C_Login)
         // on every exit path (including a throw before the RPC).
         guard.emplace(s);
         guard->setHandle(hSession);
+    }
+
+    // A re-authentication while the agent still holds the lease keeps it.
+    if (reauth && client->loginActive(reader) == true) {
+        std::lock_guard lk(g_mutex);
+        if (g_lib) {
+            if (const Session* s = g_lib->state.session(hSession))
+                g_lib->state.markLoginChecked(s->slot, std::chrono::steady_clock::now());
+        }
+        return CKR_OK;
     }
 
     // --- lock RELEASED: the agent prompts for the PIN (human-paced) here, so no
@@ -2312,10 +2338,10 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
     // The lock was released for the agent: C_Logout, a lapsed lease,
     // C_CloseAllSessions or a card change may have run meanwhile and destroyed
     // the derived keys of this slot. A key stored now would outlive the login
-    // or the card it was derived with, so the secret is wiped instead. On the
-    // socket transport nothing refreshes the slots during the call, so a card
-    // changed meanwhile is caught by the next refresh, which destroys the key
-    // with the card it was derived with.
+    // or the card it was derived with, so the secret is wiped instead. A card
+    // changed or taken out meanwhile closes the slot's sessions at the refresh
+    // that sees it, and the session lookup above catches that; the serial is
+    // compared as well, as a defence.
     const Slot* now = g_lib->state.slotById(slotId);
     if (now == nullptr || !now->tokenPresent || now->tokenSerial != tokenSerial)
         return CKR_DEVICE_REMOVED;
@@ -2326,7 +2352,10 @@ CK_DECLARE_FUNCTION(CK_RV, C_DeriveKey)
     key.creator = hSession;
     key.attributes = std::move(wanted);
     key.value = std::move(value);
-    *phKey = g_lib->state.addDerivedKey(std::move(key));
+    const std::optional<CK_OBJECT_HANDLE> kept = g_lib->state.addDerivedKey(std::move(key));
+    if (!kept)
+        return CKR_DEVICE_MEMORY; // no handle left to give it; the secret went with the key
+    *phKey = *kept;
     return CKR_OK;
     PKCS11_CATCH
 }

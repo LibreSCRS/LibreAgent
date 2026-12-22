@@ -689,6 +689,21 @@ Three targets ship, each independently usable:
   session the agent refuses as not logged in reads as public again.
   The `Certificates1` D-Bus result gained a trailing boolean.
 
+- **The PKCS#11 module shows every certificate of the card.** A certificate
+  whose key the module cannot serve -- one that offers no key, one the agent
+  could not match to a key, an RSA-PSS key, a key of no known size -- is a
+  `CKO_CERTIFICATE` alone, under the `CKA_ID` the agent gives it, instead of
+  missing. Two certificates of one key give one key pair, which may do what
+  either certificate lets it and is named after the first. The token label is
+  unchanged. An application that signs through NSS now finds the issuing CA
+  certificate on the token, so the signature's CMS carries the chain (the
+  signer's certificate and its CA's) where it carried the signer's alone.
+
+- **The PKCS#11 module reads `CKA_DERIVE` (and `CKM_ECDH1_DERIVE`) and
+  `CKA_ALWAYS_AUTHENTICATE` from the listing's record of the key**, where
+  RSA-PSS already came from, instead of from each certificate's entry. The
+  key's type and size stay the certificate's.
+
 - **An empty answer to a PIN, CAN, MRZ or PIN-change prompt is a dismissed
   prompt.** Nothing reaches the card; key activation used to send an empty
   VERIFY.
@@ -730,8 +745,9 @@ Three targets ship, each independently usable:
   asked for the PIN yet, it still counts against the caller's prompt budget. `CKA_ID` is the card's own key ID instead of a per-card
   counter. Every certificate's key type decides its PKCS#11 attributes and
   mechanisms; the hash-on-card mechanism applies to RSA keys only; a key of
-  another type (`OTHER`) is not published by the PKCS#11 module, while
-  document signing through the agent is unchanged.
+  another type (`OTHER`) is not published as a key by the PKCS#11 module (its
+  certificate is, alone), while document signing through the agent is
+  unchanged.
 
 - **A certificate a card plugin lists under two different keys is refused as
   `KeyAmbiguous`** instead of signed with the first key found. Two plugins
@@ -770,6 +786,31 @@ Three targets ship, each independently usable:
   shared PC/SC client while the card stays powered.
 
 ### Fixed
+
+- **A PKCS#11 object handle stays with its object, and is never given to
+  another.** A handle was the object's place in the card's listing, so the
+  same card listed in another order, or another card in the same reader, gave
+  a handle a caller held to a different object. A handle now names one object
+  for as long as its token stays in the reader, across `C_Finalize` and
+  `C_Initialize` too; a token that names no serial gets new handles on every
+  refresh.
+
+- **Taking a card out closes its PKCS#11 sessions** (`CKR_SESSION_HANDLE_INVALID`
+  from then on), as PKCS#11 has it for a removed token; so does another card
+  seated in its place. Before, a session outlived its card and went on with
+  the next one.
+
+- **No `CKA_ID` names two things a loader would pair.** A loader such as NSS
+  pairs a certificate with a key by `CKA_ID`. Two keys a card gives one iD of
+  its own now get one the agent computes from each public key, and the
+  PKCS#11 module exposes no two keys under one `CKA_ID`, and no certificate
+  without a key under a key's `CKA_ID`.
+
+- **A per-operation PIN confirmation no longer drops the PIN confirmations of
+  the login.** `C_Login(CKU_CONTEXT_SPECIFIC)` asked the agent for a new lease
+  each time, so signing with the signing key cost the confirmation of the
+  user PIN. While the agent still holds the lease it is now kept; the agent
+  still asks the PIN for every use of a key whose card requires it.
 
 - **The PKCS#11 module no longer crashes an application that shuts it down
   while exiting.** An application that closes its crypto library from an exit

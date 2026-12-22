@@ -12,6 +12,7 @@
 #include "util/Sha256Hex.h" // sha256Hex (certId)
 #include <LibreSCRS/Agent/config/ConfigStore.h>
 #include <LibreSCRS/Agent/operations/LmSeams.h>
+#include <LibreSCRS/Agent/operations/RsaPublicKey.h> // fallbackKeyIdFromCertDer
 #include <LibreSCRS/Agent/operations/SigningEngineProvider.h>
 #include "fakes/CardScenarios.h"
 #include "operations/CardView.h"
@@ -361,6 +362,56 @@ TEST(LmCertReaderRouting, UnderSecureMessagingAKeyOnlyAMismatchedCertificateName
         ASSERT_NE(key, outcome.keys.end()) << "the key is listed either way";
         EXPECT_EQ(key->activatable, pairing == LibreSCRS::Plugin::Pairing::Proven) << static_cast<int>(pairing);
     }
+}
+
+namespace {
+
+// The certificate snapshot @p outcome lists for @p der; null when none.
+const CertSnapshot* listedFor(const CertReadOutcome& outcome, const std::vector<std::uint8_t>& der)
+{
+    const auto it = std::ranges::find(outcome.certs, sha256Hex(der), &CertSnapshot::certId);
+    return it == outcome.certs.end() ? nullptr : &*it;
+}
+
+} // namespace
+
+// A certificate the card pairs with its key by the public key carries the iD
+// the card gives that key, which nothing in the certificate names.
+TEST(LmCertReaderRouting, ACertificatePairedByItsPublicKeyCarriesTheFoundKeysId)
+{
+    namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
+    const auto s = Scenarios::operationalPinActiveKey();
+    const auto view =
+        resolveCardView(*s.session, s.candidates(), CardViewPurpose::CertificateListing, LibreSCRS::CancelToken{});
+    const auto outcome = LmCertificateReader{}.read(*view);
+    ASSERT_EQ(outcome.status, CertReadOutcome::Status::Ok);
+    const CertSnapshot* cert = listedFor(outcome, s.certificate);
+    ASSERT_NE(cert, nullptr);
+    ASSERT_EQ(cert->pairing, CertPairing::Proven);
+    EXPECT_EQ(cert->keyId, (std::vector<std::uint8_t>{0x01})) << "the card's own iD of the key";
+    EXPECT_NE(cert->keyId, fallbackKeyIdFromCertDer(s.certificate));
+}
+
+// Two keys of one card that the card gives one iD: each certificate carries the
+// iD the agent computes from its own key instead, so no two keys of the
+// listing share a CKA_ID.
+TEST(LmCertReaderRouting, TwoKeysSharingACardIdGetTheirOwnIds)
+{
+    namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
+    const auto s = Scenarios::twoKeysSharingCardId();
+    const auto view =
+        resolveCardView(*s.session, s.candidates(), CardViewPurpose::CertificateListing, LibreSCRS::CancelToken{});
+    const auto outcome = LmCertificateReader{}.read(*view);
+    ASSERT_EQ(outcome.status, CertReadOutcome::Status::Ok);
+    const CertSnapshot* first = listedFor(outcome, s.certificate);
+    const CertSnapshot* second = listedFor(outcome, s.otherCertificate);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_TRUE(first->keyIdentity.has_value()) << "both certificates offer their keys";
+    ASSERT_TRUE(second->keyIdentity.has_value());
+    EXPECT_EQ(first->keyId, fallbackKeyIdFromCertDer(s.certificate));
+    EXPECT_EQ(second->keyId, fallbackKeyIdFromCertDer(s.otherCertificate));
+    EXPECT_NE(first->keyId, second->keyId);
 }
 
 // The production card-view source: a listing of certificates asks the card's

@@ -6,8 +6,10 @@
 // snapshot), the slotID<->reader mapping, opaque object handles, and per-session
 // find / sign / decrypt cursors. It performs NO D-Bus and NO crypto: Module.cpp
 // owns the AgentClient and feeds snapshots in; SessionState answers the pure
-// handle/cursor questions. Object handles encode (slot, object-index) so a
-// handle resolves without a global object table.
+// handle/cursor questions. An object's handle is looked up by what the object
+// is -- its slot, its token's serial, its class and its certificate id or key
+// identity -- so it stays with the object across refreshes and is never given
+// to another one.
 
 #pragma once
 
@@ -25,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace LibreSCRS::Pkcs11Agent {
@@ -84,13 +87,40 @@ struct Session
 ///        what C_GetAttributeValue answers for it.
 using ObjectAttributeReader = std::function<CK_RV(const Object&, CK_ATTRIBUTE&)>;
 
+/// @brief Where the two handle counters of a SessionState start: the card
+///        objects' and the derived keys'.
+struct HandleCounters
+{
+    std::uint64_t nextObject = 1;
+    std::uint64_t nextDerived = 1;
+};
+
 /// @brief Per-process session/object state behind the C_* ABI.
 class SessionState
 {
 public:
+    /// @brief A state whose handle counters start at @p start.
+    explicit SessionState(HandleCounters start = {}) : m_counters(start) {}
+
+    /// @brief The handle counters as they stand now: where a later state
+    ///        starts so that it gives out none of this one's handles.
+    [[nodiscard]] HandleCounters counters() const noexcept
+    {
+        return m_counters;
+    }
+
     /// @brief Replace the slot model from a fresh agent snapshot. Slot IDs are
     ///        assigned by reader-path order and kept STABLE across refreshes so
     ///        a slot id a caller holds keeps meaning the same reader.
+    ///
+    /// An object the same token showed before keeps its handle; a new one gets
+    /// the next one, and an object no handle is left for is not exposed. A
+    /// token that left or was replaced by another (its serial differs) takes
+    /// its handles and its sessions with it, as PKCS#11 has it for a removed
+    /// token. A token that names no serial cannot be told from the next one:
+    /// every refresh gives its objects new handles and ends its login, and its
+    /// sessions stay. A handle of the old token is therefore invalid from the
+    /// first call that refreshes the model, not before.
     void setModel(ObjectModel model);
 
     [[nodiscard]] const ObjectModel& model() const noexcept
@@ -136,9 +166,8 @@ public:
     void markLoginChecked(CK_SLOT_ID slot, std::chrono::steady_clock::time_point now);
 
     // --- objects -----------------------------------------------------------
-    /// @brief Encode an object handle from (slot, object index).
-    [[nodiscard]] static CK_OBJECT_HANDLE encodeHandle(CK_SLOT_ID slot, std::size_t objIndex);
-    /// @brief Decode -> the Object* on the given session's slot (nullptr if stale).
+    /// @brief The object @p h names on @p slot; nullptr for a handle the
+    ///        current model does not expose there.
     [[nodiscard]] const Object* resolveObject(CK_SLOT_ID slot, CK_OBJECT_HANDLE h) const;
 
     /// @brief Object handles on @p slot that serve every attribute of @p tmpl with exactly its bytes
@@ -152,15 +181,20 @@ public:
                 const ObjectAttributeReader& read) const;
 
     // --- derived keys (C_DeriveKey) -----------------------------------------
-    /// @brief The high bit marks a derived key's handle; the card objects'
-    ///        (slot << 32 | index + 1) handles never reach it.
+    /// @brief The high bit marks a derived key's handle. A card object's
+    ///        handle is 1 ... 2^63 - 1 and never has it; a derived key's is the
+    ///        bit with n in 1 ... 2^63 - 2, so it is never ~0
+    ///        (CK_UNAVAILABLE_INFORMATION). Neither is given twice while the
+    ///        module is in the process.
     static constexpr CK_OBJECT_HANDLE kDerivedHandleBit = CK_OBJECT_HANDLE{1} << 63;
     [[nodiscard]] static bool isDerivedHandle(CK_OBJECT_HANDLE h) noexcept
     {
         return (h & kDerivedHandleBit) != 0;
     }
-    /// @brief Keep @p key; its handle is never reused while the module is loaded.
-    [[nodiscard]] CK_OBJECT_HANDLE addDerivedKey(DerivedKey key);
+    /// @brief Keep @p key, under a handle never given before.
+    /// @return The handle; nullopt when the range is spent, and the key (its
+    ///         secret wiped) is not kept.
+    [[nodiscard]] std::optional<CK_OBJECT_HANDLE> addDerivedKey(DerivedKey key);
     /// @brief The derived key @p h as @p session sees it: the same slot, and
     ///        only while that slot is logged in (it is a private object).
     [[nodiscard]] const DerivedKey* derivedKey(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE h) const;
@@ -182,9 +216,31 @@ private:
     };
     std::map<CK_SLOT_ID, SlotLogin> m_logins;
     std::map<CK_OBJECT_HANDLE, DerivedKey> m_derived;
-    CK_OBJECT_HANDLE m_nextDerived = 1;
+    HandleCounters m_counters;
+
+    // What a card object is, as its handle is looked up: the token it is on,
+    // its class, and its certId (a certificate) or key identity (a key).
+    struct ObjectKey
+    {
+        CK_SLOT_ID slot = 0;
+        std::string tokenSerial;
+        CK_OBJECT_CLASS cls = CKO_DATA;
+        std::string tag;
+        auto operator<=>(const ObjectKey&) const = default;
+    };
+    // Where an exposed handle's object is in the current model.
+    struct ObjectAt
+    {
+        CK_SLOT_ID slot = 0;
+        std::size_t index = 0;
+    };
+    std::map<ObjectKey, CK_OBJECT_HANDLE> m_handles;                   ///< every handle given, by object
+    std::map<CK_OBJECT_HANDLE, ObjectAt> m_objectAt;                   ///< the handles the model exposes
+    std::map<CK_SLOT_ID, std::vector<CK_OBJECT_HANDLE>> m_slotHandles; ///< per slot, in object order
 
     void destroyDerivedKeysOfSession(CK_SESSION_HANDLE creator);
+    void forgetHandlesOf(CK_SLOT_ID slot);
+    void assignHandles();
 };
 
 static_assert(sizeof(CK_OBJECT_HANDLE) == 8, "the derived-key handle bit needs a 64-bit handle");

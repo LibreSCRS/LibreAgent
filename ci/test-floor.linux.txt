@@ -81,10 +81,10 @@ IdentityTest 3
 KeyActivationFlowTest 28
 KeyUsePreparationTest 48
 LeaseManagerTest 20
-LmCertReaderKatTest 23
+LmCertReaderKatTest 24
 LmRawCryptoTest 51
 LmSeamsCompileTest 1
-LmSeamsRoutingTest 12
+LmSeamsRoutingTest 15
 LmSigningRequestBuilderTest 8
 LmTrustVerifierTest 1
 MessagesRoundTripTest 32

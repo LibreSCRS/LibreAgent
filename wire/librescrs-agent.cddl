@@ -580,15 +580,17 @@ card-state   = { handle: handle, reader: handle, caps: capabilities, preAuth: pr
 ; enforces it on every raw sign and decrypt itself, so a client never decides
 ; on it. Required, like every key of this map.
 ; keyId: the key's PKCS#11 CKA_ID, never empty -- the card's own PKCS#15 iD,
-; else the agent's SHA-1 of the RSA modulus / of the EC X coordinate / of the
+; else (when the card gives none, or when two keys of the card share it) the
+; agent's SHA-1 of the RSA modulus / of the EC X coordinate / of the
 ; subjectPublicKey bits, or of the whole certificate when it does not parse
 ; (SHA-256 of the certificate where SHA-1 is unavailable). keyType: "RSA" only
 ; for an rsaEncryption key (an RSASSA-PSS key is "OTHER"), "EC" only for the
 ; NIST prime curves; any other key is "OTHER"; the PKCS#11 module and the
-; macOS token never publish it (signingCapable keeps its meaning for every
-; key). Tolerance (client decode): a key-type token this client does not know
-; decodes as "OTHER", never as an error. keyBits: RSA modulus bits, or 256/384/521; 0 for "OTHER". canDerive:
-; the agent runs ECDH with this key (pk-derive).
+; macOS token never publish it as a key (signingCapable keeps its meaning for
+; every key). Tolerance (client decode): a key-type token this client does not
+; know decodes as "OTHER", never as an error. keyBits: RSA modulus bits, or
+; 256/384/521; 0 for "OTHER". canDerive: the agent runs ECDH with this key
+; (pk-derive).
 ; canSignPss: the agent signs rsa-pss-sha256, rsa-pss-sha384 and rsa-pss-sha512
 ; (pk-sign-mech) with this key -- an RSA key on a card whose plugin pads the
 ; block; false for every other key. Required, like every key of this map: a
