@@ -208,9 +208,10 @@ struct CertificateKey
         return std::any_of(std::begin(kKeyRecordTypes), std::end(kKeyRecordTypes),
                            [&key](const EntryType& entry) { return key == entry.key; });
     };
+    // By value rather than through the iterator: GCC 13 cannot see that a
+    // found iterator is non-null and fails -Wnull-dereference on it.
     for (const EntryType& entry : kKeyRecordTypes) {
-        const auto it = m.constFind(entry.key);
-        if (it != m.constEnd() && it->metaType() != entry.type) {
+        if (m.contains(entry.key) && m.value(entry.key).metaType() != entry.type) {
             return std::nullopt;
         }
     }
