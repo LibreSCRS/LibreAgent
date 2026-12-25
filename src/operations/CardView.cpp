@@ -5,7 +5,6 @@
 #include "util/Sha256Hex.h"
 
 #include <LibreSCRS/Agent/value/PinIdText.h>
-#include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/Logging.h>
 
 #include <algorithm>
@@ -103,8 +102,7 @@ SignOutcome unresolvedKeyOutcome(KeyRefusal refusal)
 namespace {
 
 // The plugins that are asked anything at all. Narrowed first: a plugin that
-// handles neither a key nor a PIN takes no part in a read, the question about
-// a channel included.
+// handles neither a key nor a PIN takes no part in a read.
 [[nodiscard]] CandidateList askedSet(const CandidateList& candidates)
 {
     CandidateList set;
@@ -116,64 +114,7 @@ namespace {
     return set;
 }
 
-// The decision before any list is read: the session carries secure messaging,
-// or a plugin of @p set says the card asks for a channel.
-[[nodiscard]] bool startsUnderSecureMessagingOver(LibreSCRS::SmartCard::CardSession& session, const CandidateList& set)
-{
-    bool underSecureMessaging = session.carriesSecureMessaging();
-    for (const auto& candidate : set) {
-        try {
-            if (candidate->preReadAuth(session) != LibreSCRS::Auth::PreReadAuthMethod::None) {
-                underSecureMessaging = true;
-            }
-        } catch (...) {
-            // A plugin that cannot say is taken to ask for a channel.
-            underSecureMessaging = true;
-        }
-    }
-    return underSecureMessaging;
-}
-
 } // namespace
-
-bool startsUnderSecureMessaging(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates)
-{
-    return startsUnderSecureMessagingOver(session, askedSet(candidates));
-}
-
-std::shared_ptr<const CardPlugin> candidateNamed(const CandidateList& candidates, std::string_view pluginId)
-{
-    if (pluginId.empty()) {
-        return nullptr;
-    }
-    const auto found = std::ranges::find_if(
-        candidates, [pluginId](const auto& candidate) { return candidate && candidate->pluginId() == pluginId; });
-    return found != candidates.end() ? *found : nullptr;
-}
-
-bool walkCardPlugins(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
-                     CardCapabilities primary, const LibreSCRS::CancelToken& token, const PluginVisitor& visit)
-{
-    const CandidateList set = askedSet(candidates);
-    bool underSecureMessaging = startsUnderSecureMessagingOver(session, set);
-    for (const auto& candidate : set) {
-        if (token.isCancelled()) {
-            break;
-        }
-        if (underSecureMessaging && !has(*candidate, primary)) {
-            continue; // nothing this plugin could be asked: not a single call
-        }
-        const PluginVisit visited = visit(candidate, underSecureMessaging);
-        // Asked after every visit, and kept: a channel that failed is gone
-        // from the session by the next call, and the card still expects
-        // secure messaging.
-        underSecureMessaging = underSecureMessaging || session.carriesSecureMessaging();
-        if (visited.done || (underSecureMessaging && visited.primaryHasData)) {
-            break; // the first plugin with data is the only one touched
-        }
-    }
-    return underSecureMessaging;
-}
 
 std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSession& session,
                                                 const CandidateList& candidates, CardViewPurpose purpose,
@@ -181,20 +122,22 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
 {
     const CandidateList set = askedSet(candidates);
 
-    // The order the lists are asked for, and what a read under secure
-    // messaging is limited to: the first of `order` decides whether the plugin
-    // has data, `alsoUnderSecureMessaging` is read of the plugin that has.
+    // The order the lists are asked for: the first decides whether the plugin
+    // has data.
     const bool forPins = purpose == CardViewPurpose::PinManagement;
     const std::array<CardList, 3> order = forPins ? std::array{CardList::Pins, CardList::Certificates, CardList::Keys}
                                                   : std::array{CardList::Certificates, CardList::Keys, CardList::Pins};
     const CardList primary = order.front();
-    const CardList alsoUnderSecureMessaging = CardList::Keys;
     // A listing of certificates takes nothing from the PINs.
     const bool readsPins = purpose != CardViewPurpose::CertificateListing;
 
     std::vector<CardView::PluginView> views;
     std::shared_ptr<const CardPlugin> cardView;
-    const auto readOne = [&](const std::shared_ptr<const CardPlugin>& candidate, bool& underSecureMessaging) {
+    for (const auto& candidate : set) {
+        // The first plugin with data is the card's view, and the last one read.
+        if (cardView || token.isCancelled()) {
+            break;
+        }
         CardView::PluginView view;
         view.plugin = candidate;
         bool primaryHasData = false;
@@ -210,9 +153,6 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
             }
             if (list != primary && !primaryHasData) {
                 break; // an empty plugin is passed over with the one call
-            }
-            if (underSecureMessaging && list != primary && list != alsoUnderSecureMessaging) {
-                continue;
             }
             bool empty = true;
             switch (list) {
@@ -233,9 +173,6 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
                 empty = view.pins.empty();
                 break;
             }
-            // After every call, as the walk asks after every visit: a list
-            // after this one is read under the rules a channel raised here.
-            underSecureMessaging = underSecureMessaging || session.carriesSecureMessaging();
             if (list == primary) {
                 primaryHasData = !empty;
             }
@@ -247,15 +184,12 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
         if (primaryHasData) {
             cardView = candidate;
         }
-        // The first plugin with data is the card's view, and the last one read.
-        return PluginVisit{.primaryHasData = primaryHasData, .done = primaryHasData};
-    };
-    const bool underSecureMessaging = walkCardPlugins(session, candidates, capabilityFor(primary), token, readOne);
+    }
 
     // The one asked for an unblock the card's view has not judged: the next
     // plugin that manages PINs. A listing of certificates asks for no step.
     std::shared_ptr<const CardPlugin> supplementSource;
-    if (!underSecureMessaging && cardView && purpose != CardViewPurpose::CertificateListing) {
+    if (cardView && purpose != CardViewPurpose::CertificateListing) {
         const auto after = std::ranges::find(set, cardView);
         const auto next = std::find_if(after == set.end() ? set.end() : std::next(after), set.end(),
                                        [](const auto& c) { return has(*c, CardCapabilities::PinManagement); });
@@ -268,8 +202,7 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
         return std::ranges::any_of(set, [&](const auto& candidate) { return has(*candidate, capability); });
     };
     auto resolved = std::make_shared<const CardView>(
-        std::move(views), CardView::ReadFacts{.underSecureMessagingRules = underSecureMessaging,
-                                              .readsKeys = any(CardCapabilities::PKI),
+        std::move(views), CardView::ReadFacts{.readsKeys = any(CardCapabilities::PKI),
                                               .managesPins = any(CardCapabilities::PinManagement),
                                               .supplementSource = std::move(supplementSource)});
     // The one line of the resolution, at debug priority: the facade's trace
@@ -278,8 +211,7 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
         const char* what = forPins                                          ? "pin use"
                            : purpose == CardViewPurpose::CertificateListing ? "certificate listing"
                                                                             : "key use";
-        std::string line = std::format("card-view: resolved for {} under {} rules;", what,
-                                       underSecureMessaging ? "secure-messaging" : "plain");
+        std::string line = std::format("card-view: resolved for {};", what);
         for (const auto& read : resolved->readViews()) {
             line += std::format(" {}: certificates={} keys={} pins={};", read.pluginId, read.certificates, read.keys,
                                 read.pins);
@@ -610,33 +542,11 @@ std::optional<KeyData> CardView::describedKey(const KeyId& key) const
     return found->second.record;
 }
 
-std::shared_ptr<const CardView> CardView::supplemented(Supplement supplement,
-                                                       LibreSCRS::SmartCard::CardSession& session) const
-{
-    ReadFacts facts = m_facts;
-    if (session.carriesSecureMessaging()) {
-        // The source raised a channel: nothing it said is used, and nothing
-        // more is read.
-        LibreSCRS::log::trace(
-            LibreSCRS::log::TraceChannel::Sign,
-            std::format("card-view: {} raised a channel; nothing is added", m_facts.supplementSource->pluginId()));
-        facts.underSecureMessagingRules = true;
-        facts.supplementSource.reset();
-        return std::shared_ptr<const CardView>(new CardView(m_given, std::move(facts), {}));
-    }
-    if (LibreSCRS::log::traceEnabled(LibreSCRS::log::TraceChannel::Sign)) {
-        LibreSCRS::log::trace(LibreSCRS::log::TraceChannel::Sign,
-                              std::format("card-view: {} supplements {} PIN(s)", m_facts.supplementSource->pluginId(),
-                                          supplement.pinIds.size()));
-    }
-    return std::shared_ptr<const CardView>(new CardView(m_given, std::move(facts), std::move(supplement)));
-}
-
 std::shared_ptr<const CardView> CardView::supplementFor(const PinId& pin, LibreSCRS::SmartCard::CardSession& session,
                                                         const LibreSCRS::CancelToken& token) const
 {
     const auto& source = m_facts.supplementSource;
-    if (m_facts.underSecureMessagingRules || !source || token.isCancelled() || m_supplement.pinIds.contains(pin)) {
+    if (!source || token.isCancelled() || m_supplement.pinIds.contains(pin)) {
         return nullptr;
     }
     const auto found = m_pinTable.find(pin);
@@ -648,7 +558,11 @@ std::shared_ptr<const CardView> CardView::supplementFor(const PinId& pin, LibreS
         next.pins = guarded(*source, "getPINList", [&] { return source->getPINList(session); });
     }
     next.pinIds.insert(pin);
-    return supplemented(std::move(next), session);
+    if (LibreSCRS::log::traceEnabled(LibreSCRS::log::TraceChannel::Sign)) {
+        LibreSCRS::log::trace(LibreSCRS::log::TraceChannel::Sign, std::format("card-view: {} supplements {} PIN(s)",
+                                                                              source->pluginId(), next.pinIds.size()));
+    }
+    return std::shared_ptr<const CardView>(new CardView(m_given, m_facts, std::move(next)));
 }
 
 namespace {

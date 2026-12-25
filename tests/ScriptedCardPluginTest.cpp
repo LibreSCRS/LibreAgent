@@ -636,56 +636,23 @@ TEST(ScriptedCardPlugin, OnlyTheCandidateThatHandlesNeitherKeysNorPinsAsksForAnA
     EXPECT_EQ(s.card->log.calls(s.plugin(0).pluginId()).size(), 1U);
 }
 
-TEST(ScriptedCardPlugin, UnderSecureMessagingStateIsNotReadAndIsPublishedAsUnknownNotAsActive)
+TEST(ScriptedCardPlugin, StateIsReadOverALiveChannelAsWithoutOne)
 {
     auto s = Scenarios::transportPinKeyPendingActivatable();
+    const auto pinBefore = s.publishedPin(s.pin);
+    const auto keyBefore = s.publishedKey(s.key);
     LibreSCRS::SmartCard::Testing::installStandInChannel(
         *s.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
 
-    const auto pin = s.publishedPin(s.pin);
-    const auto key = s.publishedKey(s.key);
-
-    ASSERT_TRUE(pin.has_value());
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(pin->state, PinState::Unknown);
-    EXPECT_FALSE(pin->retriesLeft.has_value());
-    EXPECT_FALSE(pin->activatable);
-    EXPECT_FALSE(key->activationPending) << "not read is published as false, which does not say active";
-    EXPECT_TRUE(s.card->key(s.key).record.activationPending) << "the card itself has not changed";
+    ASSERT_TRUE(pinBefore.has_value());
+    ASSERT_TRUE(keyBefore.has_value());
+    EXPECT_EQ(pinBefore->state, PinState::Transport);
+    EXPECT_TRUE(keyBefore->activationPending);
+    EXPECT_EQ(s.publishedPin(s.pin), pinBefore);
+    EXPECT_EQ(s.publishedKey(s.key), keyBefore);
 }
 
-TEST(ScriptedCardPlugin, PluginScriptedToReadStateUnderSecureMessagingPublishesIt)
-{
-    auto s = Scenarios::transportPinKeyPendingActivatable();
-    LibreSCRS::SmartCard::Testing::installStandInChannel(
-        *s.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
-    s.plugin().script.readsStateUnderSecureMessaging = true;
-
-    const auto pin = s.publishedPin(s.pin);
-    const auto key = s.publishedKey(s.key);
-
-    ASSERT_TRUE(pin.has_value());
-    ASSERT_TRUE(key.has_value());
-    EXPECT_EQ(pin->state, PinState::Transport);
-    EXPECT_TRUE(pin->activatable);
-    EXPECT_TRUE(key->activationPending);
-}
-
-TEST(ScriptedCardPlugin, PluginThatRaisesAnUnannouncedChannelReadsStateUntilTheChannelIsUp)
-{
-    auto s = Scenarios::firstReadRaisesLiveChannelUnannounced();
-
-    const auto before = s.publishedPin(s.pin);
-    (void)s.plugin().readCertificates(*s.session);
-    const auto under = s.publishedPin(s.pin);
-
-    ASSERT_TRUE(before.has_value());
-    ASSERT_TRUE(under.has_value());
-    EXPECT_EQ(before->state, PinState::Operational) << "nothing told the plugin that the card asks for a channel";
-    EXPECT_EQ(under->state, PinState::Unknown);
-}
-
-TEST(ScriptedCardPlugin, PluginReadsStateAgainOnceAFailedUnannouncedChannelIsDropped)
+TEST(ScriptedCardPlugin, PluginReadsStateOnceAFailedUnannouncedChannelIsDropped)
 {
     auto s = Scenarios::firstReadRaisesFailedChannelUnannounced();
 
@@ -696,17 +663,6 @@ TEST(ScriptedCardPlugin, PluginReadsStateAgainOnceAFailedUnannouncedChannelIsDro
     ASSERT_TRUE(after.has_value());
     EXPECT_FALSE(s.session->carriesSecureMessaging());
     EXPECT_EQ(after->state, PinState::Operational);
-}
-
-TEST(ScriptedCardPlugin, PluginThatAnnouncesAChannelReadsNoStateEvenBeforeTheChannelIsUp)
-{
-    auto s = Scenarios::firstReadRaisesLiveChannelAnnounced();
-    ASSERT_FALSE(s.session->carriesSecureMessaging());
-
-    const auto pin = s.publishedPin(s.pin);
-
-    ASSERT_TRUE(pin.has_value());
-    EXPECT_EQ(pin->state, PinState::Unknown);
 }
 
 // --- answers a state cannot produce -----------------------------------------

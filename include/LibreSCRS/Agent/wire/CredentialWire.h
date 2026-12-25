@@ -58,7 +58,9 @@ struct CredentialRecord
     std::string kind;
     std::string state;
     std::optional<int> retriesLeft, retriesMax, usesLeft, usesMax, unblocksLeft;
-    bool canChange = false, unblockable = false;
+    bool canChange = false;
+    // The holder can unblock the PIN now: it is blocked and the code is usable.
+    bool unblockable = false;
     bool activatable = false;
     std::string recovery;
     // The keys this PIN protects, by identity; always written, maybe empty.

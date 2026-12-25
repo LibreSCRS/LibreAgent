@@ -23,8 +23,8 @@ enum class Mechanism : std::uint8_t {
     EcdsaSign,       ///< CKM_ECDSA: the digest, 32/48/64 bytes.
     RsaPkcs1Decrypt, ///< CKM_RSA_PKCS decrypt.
     EcdhDerive,      ///< CKM_ECDH1_DERIVE, CKD_NULL.
-    /// @brief The RAW message, which the card hashes with SHA-256 before it
-    ///        signs (CKM_SHA256_RSA_PKCS).
+    /// @brief The RAW message, signed over its SHA-256 hash, which the plugin
+    ///        or the card makes (CKM_SHA256_RSA_PKCS).
     Sha256RsaPkcs1Sign,
     /// @brief RSASSA-PSS over a SHA-256 digest the caller computed: the input
     ///        is that digest, exactly 32 bytes; MGF1 with SHA-256 and a salt

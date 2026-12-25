@@ -358,17 +358,12 @@ TEST(RawSignSecondDefence, GoodSignaturePasses)
         Mechanism mechanism;
         SignMechanism checkedAs;
         std::vector<std::uint8_t> input;
-        // The hash-on-card mechanism is taken only from a card that asks for
-        // an access number before it is read (preReadAuth = Can); the
-        // preflight refuses it for any other card before the PIN, so the
-        // case would test the refusal, not the signature.
-        bool hashesOnCard = false;
     };
     const std::vector<Case> cases{
         {"RSA PKCS#1, a block the caller built", TestKeyAlgorithm::Rsa2048, Mechanism::RsaPkcs1Sign,
          SignMechanism::RSA_PKCS, S::sha256DigestInfo(kDigest)},
-        {"RSA PKCS#1, hashed on the card", TestKeyAlgorithm::Rsa2048, Mechanism::Sha256RsaPkcs1Sign,
-         SignMechanism::RSA_SHA256, std::vector<std::uint8_t>(100, 0x42), true},
+        {"RSA PKCS#1, hashed by the plugin or the card", TestKeyAlgorithm::Rsa2048, Mechanism::Sha256RsaPkcs1Sign,
+         SignMechanism::RSA_SHA256, std::vector<std::uint8_t>(100, 0x42)},
         {"RSA-PSS SHA-256", TestKeyAlgorithm::Rsa2048, Mechanism::RsaPssSha256Sign, SignMechanism::RSA_PSS_SHA256,
          std::vector<std::uint8_t>(32, 0x11)},
         {"RSA-PSS SHA-384", TestKeyAlgorithm::Rsa2048, Mechanism::RsaPssSha384Sign, SignMechanism::RSA_PSS_SHA384,
@@ -386,9 +381,6 @@ TEST(RawSignSecondDefence, GoodSignaturePasses)
         SCOPED_TRACE(c.name);
         SigningRun run{c.algorithm == TestKeyAlgorithm::Rsa2048 ? S::operationalPinActiveRsaKey()
                                                                 : S::operationalPinActiveKey()};
-        if (c.hashesOnCard) {
-            run.s.plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-        }
         FakeLogSink sink;
         sink.install();
 

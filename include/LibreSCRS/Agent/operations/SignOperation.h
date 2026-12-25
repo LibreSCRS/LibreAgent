@@ -8,7 +8,6 @@
 #include <LibreSCRS/Agent/operations/SignFlow.h>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 
 namespace LibreSCRS::Agent::Operations {
@@ -45,11 +44,9 @@ public:
         PublishedRefusalGeneration refusalGenerationAtPublish;
         // Whether the requesting client may also manage the card's PINs, and
         // what to call once a step before the PIN reached the card
-        // (SignFlowDeps::mayManageCredentials, ::cardChanged), and the
-        // card's latest listing (SignFlowDeps::listing).
+        // (SignFlowDeps::mayManageCredentials, ::cardChanged).
         std::function<bool()> mayManageCredentials;
         std::function<void()> cardChanged;
-        std::function<std::optional<CredentialSnapshot>()> listing;
     };
 
     SignOperation(std::unique_ptr<OperationChannel> channel, Deps deps, std::shared_ptr<OperationState> state);

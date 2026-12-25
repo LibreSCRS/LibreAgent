@@ -22,10 +22,11 @@
 //      recovered plaintext is byte-equal. This is the headline: PKS decrypt
 //      works end to end through the proxy -> agent -> card.
 //   2. SIGN + verify — C_Sign with raw CKM_RSA_PKCS over a complete SHA-256
-//      DigestInfo (the only advertised mechanism), then EVP_PKEY_verify against
-//      the public key. Must stay green after the hash-RSA combos were withdrawn.
-//   3. C_SignInit(CKM_SHA256_RSA_PKCS) must be CKR_MECHANISM_INVALID — the
-//      withdrawn combo is gone (the module is libcrypto-free; it cannot hash).
+//      DigestInfo, then EVP_PKEY_verify against the public key.
+//   3. The same with CKM_SHA256_RSA_PKCS over the message. Which form a card
+//      takes is not in the mechanism list, so the environment says it:
+//      LIBRESCRS_SMOKE_RSA_FORM=block or =message runs that form alone; unset,
+//      both run.
 //   4. RSA-PSS — where the token advertises CKM_RSA_PKCS_PSS: C_Sign over a
 //      SHA-256, SHA-384 and SHA-512 digest with the parameter set of that hash,
 //      then EVP_PKEY_verify with MGF1 over the same hash and the salt length
@@ -121,8 +122,15 @@ bool firstPresentSlot(CK_FUNCTION_LIST_PTR fn, CK_SLOT_ID* out)
     return true;
 }
 
-// True if the token in @p slot advertises CKM_RSA_PKCS (a PKS DigestInfo token;
-// a hash-on-card NAM advertises CKM_SHA256_RSA_PKCS instead).
+// Whether the card under test takes PKCS#1 v1.5 signatures in @p form ("block"
+// or "message"): what the environment names, or both.
+bool formUnderTest(const std::string& form)
+{
+    const char* only = std::getenv("LIBRESCRS_SMOKE_RSA_FORM");
+    return only == nullptr || form == only;
+}
+
+// True if the token in @p slot advertises CKM_RSA_PKCS: it has an RSA key.
 bool tokenAdvertisesRsaPkcs(CK_FUNCTION_LIST_PTR fn, CK_SLOT_ID slot)
 {
     CK_MECHANISM_TYPE mechs[32];
@@ -257,8 +265,7 @@ TEST(RealCardCryptoVerify, PksDecryptRoundTripByteEqual)
     CK_SLOT_ID slot = 0;
     ASSERT_TRUE(firstPresentSlot(m.fn, &slot)) << "no present token";
     if (!tokenAdvertisesRsaPkcs(m.fn, slot))
-        GTEST_SKIP()
-            << "token advertises no CKM_RSA_PKCS (e.g. a hash-on-card NAM token offers CKM_SHA256_RSA_PKCS instead)";
+        GTEST_SKIP() << "the token has no RSA key";
 
     CK_SESSION_HANDLE session = 0;
     ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
@@ -334,13 +341,13 @@ TEST(RealCardCryptoVerify, PksDecryptRoundTripByteEqual)
     EXPECT_EQ(gotMulti, plaintext) << "multi-part decrypt did not reproduce the plaintext byte-for-byte";
 }
 
-// PKS SIGN + verify: C_Sign raw CKM_RSA_PKCS over a SHA-256 DigestInfo, then
-// EVP_PKEY_verify against the public key. Must stay green after withdrawing the
-// hash-RSA combos.
-TEST(RealCardCryptoVerify, PksSignRsaPkcsVerifies)
+namespace {
+
+// Signs a message in the form @p type takes -- its complete SHA-256 DigestInfo
+// for CKM_RSA_PKCS, the message itself for CKM_SHA256_RSA_PKCS -- and verifies
+// the signature against the key's public half.
+void signsAndVerifies(CK_MECHANISM_TYPE type)
 {
-    SKIP_IF_NO_HW();
-    SKIP_IF_PIN_FAILED();
     LoadedModule m;
     ASSERT_NE(m.fn, nullptr);
     ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
@@ -348,8 +355,7 @@ TEST(RealCardCryptoVerify, PksSignRsaPkcsVerifies)
     CK_SLOT_ID slot = 0;
     ASSERT_TRUE(firstPresentSlot(m.fn, &slot));
     if (!tokenAdvertisesRsaPkcs(m.fn, slot))
-        GTEST_SKIP()
-            << "token advertises no CKM_RSA_PKCS (e.g. a hash-on-card NAM token offers CKM_SHA256_RSA_PKCS instead)";
+        GTEST_SKIP() << "the token has no RSA key";
 
     CK_SESSION_HANDLE session = 0;
     ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
@@ -383,18 +389,20 @@ TEST(RealCardCryptoVerify, PksSignRsaPkcsVerifies)
                                             0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
     digestInfo.insert(digestInfo.end(), digest, digest + digestLen);
 
+    const std::vector<std::uint8_t>& input = type == CKM_RSA_PKCS ? digestInfo : message;
+
     const CK_RV loginRv = m.fn->C_Login(session, CKU_USER, nullptr, 0);
     if (loginRv != CKR_OK) {
         g_pinFailed = true;
         FAIL() << "C_Login failed (rv=" << loginRv << "); latching to protect the card";
     }
 
-    CK_MECHANISM mech{CKM_RSA_PKCS, nullptr, 0};
+    CK_MECHANISM mech{type, nullptr, 0};
     ASSERT_EQ(m.fn->C_SignInit(session, &mech, signKey), CKR_OK);
     CK_BYTE sig[1024];
     CK_ULONG sigLen = sizeof(sig);
     const CK_RV signRv =
-        m.fn->C_Sign(session, digestInfo.data(), static_cast<CK_ULONG>(digestInfo.size()), sig, &sigLen);
+        m.fn->C_Sign(session, const_cast<CK_BYTE*>(input.data()), static_cast<CK_ULONG>(input.size()), sig, &sigLen);
     if (signRv == CKR_PIN_INCORRECT || signRv == CKR_FUNCTION_FAILED) {
         g_pinFailed = true;
         FAIL() << "C_Sign auth failure (rv=" << signRv << "); latching to protect the card";
@@ -414,28 +422,24 @@ TEST(RealCardCryptoVerify, PksSignRsaPkcsVerifies)
     EXPECT_EQ(vr, 1) << "EVP_DigestVerify rejected the card's RSA PKCS#1 signature";
 }
 
-// The withdrawn hash-RSA combo must be rejected: the module is libcrypto-free and
-// cannot hash, so it advertises only raw CKM_RSA_PKCS.
-TEST(RealCardCryptoVerify, SignInitSha256RsaPkcsIsMechanismInvalid)
+} // namespace
+
+TEST(RealCardCryptoVerify, ABlockSignsAndVerifies)
 {
     SKIP_IF_NO_HW();
-    LoadedModule m;
-    ASSERT_NE(m.fn, nullptr);
-    ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+    SKIP_IF_PIN_FAILED();
+    if (!formUnderTest("block"))
+        GTEST_SKIP() << "LIBRESCRS_SMOKE_RSA_FORM names the other form";
+    signsAndVerifies(CKM_RSA_PKCS);
+}
 
-    CK_SLOT_ID slot = 0;
-    ASSERT_TRUE(firstPresentSlot(m.fn, &slot));
-    if (!tokenAdvertisesRsaPkcs(m.fn, slot))
-        GTEST_SKIP()
-            << "token advertises no CKM_RSA_PKCS (e.g. a hash-on-card NAM token offers CKM_SHA256_RSA_PKCS instead)";
-
-    CK_SESSION_HANDLE session = 0;
-    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
-    auto keys = findPrivateKeys(m.fn, session);
-    ASSERT_FALSE(keys.empty());
-
-    CK_MECHANISM mech{CKM_SHA256_RSA_PKCS, nullptr, 0};
-    EXPECT_EQ(m.fn->C_SignInit(session, &mech, keys[0]), CKR_MECHANISM_INVALID);
+TEST(RealCardCryptoVerify, AMessageSignsAndVerifies)
+{
+    SKIP_IF_NO_HW();
+    SKIP_IF_PIN_FAILED();
+    if (!formUnderTest("message"))
+        GTEST_SKIP() << "LIBRESCRS_SMOKE_RSA_FORM names the other form";
+    signsAndVerifies(CKM_SHA256_RSA_PKCS);
 }
 
 namespace {

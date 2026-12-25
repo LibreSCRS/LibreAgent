@@ -105,8 +105,8 @@ public:
                               const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
                               LibreSCRS::CancelToken token) = 0;
     // For a listing of PINs or a change of a PIN the holder named. The card's
-    // view is the first plugin with PINs; without secure messaging its
-    // certificates and keys are read too, under it no certificate is.
+    // view is the first plugin with PINs; its certificates and keys are read
+    // too.
     [[nodiscard]] virtual std::shared_ptr<const CardView>
     readForPinManagement(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                          const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,
@@ -309,8 +309,8 @@ public:
 struct CredentialListing
 {
     std::vector<LibreSCRS::Plugin::PinStatusEntry> entries;
-    // The keys of the same view, each with whether it is on offer and the
-    // plugin that decides for it (listingKeysOf).
+    // The keys of the same view, each with whether it is on offer
+    // (listingKeysOf).
     std::vector<ListingKey> keys;
 };
 

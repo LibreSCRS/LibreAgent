@@ -15,7 +15,6 @@
 #include <memory>
 #include <stdexcept> // std::runtime_error (mapper unrepresentable-data throws)
 #include <utility>
-#include <vector>
 
 namespace LibreSCRS::Agent::Operations {
 
@@ -152,7 +151,6 @@ CredentialListFlow::Result CredentialListFlow::run()
         // offered for no mutation.
         snapshot.records = toCredentialRecords(listing.entries, listing.keys);
         snapshot.keys = toCredentialKeys(listing.keys);
-        recordDecisions(snapshot.records, *view);
     } catch (const std::runtime_error&) {
         // A field carried plugin data the wire record cannot represent: an
         // out-of-range length bound (narrowLengthToInt -> std::overflow_error).
@@ -182,16 +180,6 @@ CredentialListFlow::Result CredentialListFlow::run()
         .msgKey = "op.ok",
         .msgFallback = "Read completed",
     };
-}
-
-void recordDecisions(std::vector<CredentialRecord>& records, const CardView& view)
-{
-    for (auto& record : records) {
-        record.listedUnderSecureMessaging = view.underSecureMessagingRules();
-        if (const auto pin = view.pin(record.pin)) {
-            record.pinPluginId = pin->plugin->pluginId();
-        }
-    }
 }
 
 } // namespace LibreSCRS::Agent::Operations

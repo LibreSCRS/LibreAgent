@@ -5,18 +5,15 @@
 // capability flags) -> PKCS#11 slots/tokens/objects/mechanisms. No D-Bus.
 //
 // The mechanism table is CAPABILITY-ADVERTISED, never card-type-hardcoded:
-//  - a PKS-style token (certs with signingCapable + canDecrypt) advertises
-//    ONLY raw CKM_RSA_PKCS (covering both sign and decrypt) — the combined
-//    CKM_SHAxxx_RSA_PKCS mechanisms are NOT advertised because the
-//    libcrypto-free module cannot compute the digest they require;
-//  - a NAM-style hash-on-card token (canSign + signsHashOnCard, decrypt off)
-//    advertises ONLY the combined CKM_SHA256_RSA_PKCS sign mechanism (the card
-//    computes the digest from the raw message) and its key carries CKA_SIGN but
-//    not CKA_DECRYPT;
+//  - a token with an RSA key that signs advertises both PKCS#1 v1.5 forms:
+//    CKM_RSA_PKCS (the caller's complete block, sign and decrypt) and
+//    CKM_SHA256_RSA_PKCS (the message, sign only), however the card is read;
+//    the module hashes nothing for either;
+//  - a token whose RSA key only decrypts advertises CKM_RSA_PKCS alone;
 //  - a fully capability-gated token (canSign == canDecrypt == false) advertises
 //    NO mechanisms and its key carries neither CKA_SIGN nor CKA_DECRYPT.
-// PSS is never advertised. CKM_ECDSA is advertised for an EC key only, and the
-// hash-on-card choice is an RSA family's alone.
+// CKM_RSA_PKCS_PSS is advertised for a key whose record says so, CKM_ECDSA for
+// an EC key only.
 
 #include <LibreSCRS/Agent/pkcs11/ObjectModel.h>
 #include <LibreSCRS/Agent/pkcs11/pkcs11.h>
@@ -60,11 +57,8 @@ AgentSnapshot oneCardOneCert()
     return AgentSnapshot{.readers = {r}};
 }
 
-// NAM-style hash-on-card SSCD (IAS-ECC): the agent drives on-card SHA-256 RSA
-// signing (canSign + signsHashOnCard) but decrypt is not supported (no on-card
-// MSE-CT/PSO-DECIPHER). The card computes the digest, so the proxy advertises
-// CKM_SHA256_RSA_PKCS (sign-only), not the DigestInfo CKM_RSA_PKCS.
-AgentSnapshot namCard()
+// A card whose one RSA key signs and does not decipher.
+AgentSnapshot signOnlyCard()
 {
     ReaderState r;
     r.readerPath = "/org/librescrs/Agent/reader/1";
@@ -76,9 +70,8 @@ AgentSnapshot namCard()
     c.ckaId = {0x02};
     c.keyIdentity = identityFilledWith(0x02);
     c.signingCapable = true;
-    c.canSign = true;         // the agent supplies the eSign PIN + drives on-card sign
-    c.signsHashOnCard = true; // IAS-ECC hashes the raw message on-card
-    c.canDecrypt = false;     // decrypt is not supported on this card
+    c.canSign = true;
+    c.canDecrypt = false;
     c.keyType = LibreSCRS::Agent::KeyType::Rsa;
     c.keyBits = 3072;
     r.certs.push_back(c);
@@ -90,9 +83,8 @@ AgentSnapshot namCard()
 // no mechanisms, and a key with neither CKA_SIGN nor CKA_DECRYPT.
 AgentSnapshot gatedCard()
 {
-    AgentSnapshot s = namCard();
+    AgentSnapshot s = signOnlyCard();
     s.readers[0].certs[0].canSign = false;
-    s.readers[0].certs[0].signsHashOnCard = false;
     s.readers[0].certs[0].canDecrypt = false;
     return s;
 }
@@ -139,21 +131,21 @@ TEST(ObjectModel, ThreeObjectsPerSigningCert)
     EXPECT_EQ(priv, 1);
 }
 
-TEST(ObjectModel, MechanismsAreRawRsaPkcsOnly_NoHashCombosNoPssNoEcdsa)
+// An RSA key that signs is offered in both PKCS#1 v1.5 forms. The module hashes
+// for neither: the caller's block, or the message the agent hands on as it is.
+TEST(ObjectModel, AnRsaKeyThatSignsOffersTheBlockAndTheMessage)
 {
-    auto m = ObjectModel::build(oneCardOneCert());
-    const auto& mechs = m.slots[0].mechanisms;
-    EXPECT_TRUE(hasMech(mechs, CKM_RSA_PKCS));
-    // The combined hash-RSA mechanisms are NOT advertised: the libcrypto-free
-    // module cannot hash, so it would sign a never-hashed message no verifier
-    // accepts. Callers supply a complete DigestInfo to CKM_RSA_PKCS instead.
-    EXPECT_FALSE(hasMech(mechs, CKM_SHA256_RSA_PKCS));
-    EXPECT_FALSE(hasMech(mechs, CKM_SHA384_RSA_PKCS));
-    EXPECT_FALSE(hasMech(mechs, CKM_SHA512_RSA_PKCS));
-    EXPECT_FALSE(hasMech(mechs, CKM_RSA_PKCS_PSS)); // SR cards do not advertise PSS
-    EXPECT_FALSE(hasMech(mechs, CKM_ECDSA));        // an RSA-only card
-    // Exactly one advertised mechanism.
-    EXPECT_EQ(mechs.size(), 1u);
+    const std::vector<CK_MECHANISM_TYPE> both{CKM_RSA_PKCS, CKM_SHA256_RSA_PKCS};
+    EXPECT_EQ(ObjectModel::build(oneCardOneCert()).slots[0].mechanisms, both);
+    EXPECT_EQ(ObjectModel::build(signOnlyCard()).slots[0].mechanisms, both);
+}
+
+// A slot whose RSA key only decrypts has nothing to sign a message with.
+TEST(ObjectModel, AnRsaKeyThatOnlyDecryptsOffersNoSigningForm)
+{
+    auto snapshot = oneCardOneCert();
+    snapshot.readers[0].certs[0].canSign = false;
+    EXPECT_EQ(ObjectModel::build(snapshot).slots[0].mechanisms, std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS});
 }
 
 TEST(ObjectModel, NoTokenWhenNoCard)
@@ -168,31 +160,16 @@ TEST(ObjectModel, NoTokenWhenNoCard)
     EXPECT_TRUE(m.slots[0].mechanisms.empty());
 }
 
-// ---- NAM: hash-on-card sign-only (decrypt gated) ---------------------------
-
-TEST(ObjectModel, NamHashOnCardTokenAdvertisesSha256RsaPkcsSignOnly)
+TEST(ObjectModel, ASignOnlyKeyObjectSignsButDoesNotDecrypt)
 {
-    auto m = ObjectModel::build(namCard());
-    ASSERT_EQ(m.slots.size(), 1u);
-    EXPECT_TRUE(m.slots[0].tokenPresent);
-    const auto& mechs = m.slots[0].mechanisms;
-    // The card hashes on-card, so the proxy offers the combined
-    // CKM_SHA256_RSA_PKCS (sign-only) and NOT the DigestInfo CKM_RSA_PKCS.
-    EXPECT_EQ(mechs.size(), 1u);
-    EXPECT_TRUE(hasMech(mechs, CKM_SHA256_RSA_PKCS));
-    EXPECT_FALSE(hasMech(mechs, CKM_RSA_PKCS));
-}
-
-TEST(ObjectModel, NamPrivateKeyObjectSignsButDoesNotDecrypt)
-{
-    auto m = ObjectModel::build(namCard());
+    auto m = ObjectModel::build(signOnlyCard());
     ASSERT_EQ(m.slots.size(), 1u);
     bool sawPriv = false;
     for (const auto& o : m.slots[0].objects) {
         if (o.cls == CKO_PRIVATE_KEY) {
             sawPriv = true;
-            EXPECT_TRUE(o.sign) << "NAM key signs on-card";
-            EXPECT_FALSE(o.decrypt) << "NAM key does not decrypt";
+            EXPECT_TRUE(o.sign);
+            EXPECT_FALSE(o.decrypt);
         }
     }
     EXPECT_TRUE(sawPriv);
@@ -298,7 +275,7 @@ TEST(ObjectModel, EachSlotCarriesItsOwnTokenSerial)
 {
     AgentSnapshot s = oneCardOneCert();
     s.readers[0].tokenSerial = "3";
-    ReaderState second = namCard().readers[0];
+    ReaderState second = signOnlyCard().readers[0];
     second.tokenSerial = "5";
     s.readers.push_back(second);
 
@@ -348,9 +325,8 @@ TEST(ObjectModel, PrivateKeyCarriesTheCardsConsentRule)
 
 namespace {
 
-// The new Serbian ID card: one EC P-384 key, the card's own 16-byte iD, a PACE
-// card (the agent reports it as hash-on-card for RSA keys, which must not
-// matter for an EC key).
+// The new Serbian ID card: one EC P-384 key and the card's own 16-byte
+// iD.
 CertEntry lkEntry()
 {
     CertEntry c;
@@ -361,7 +337,6 @@ CertEntry lkEntry()
     c.signingCapable = true;
     c.canSign = true;
     c.canDecrypt = false;
-    c.signsHashOnCard = true;
     c.keyType = LibreSCRS::Agent::KeyType::Ec;
     c.keyBits = 384;
     return c;
@@ -383,7 +358,7 @@ TEST(ObjectModel, AnEcKeyAdvertisesEcdsaNotTheRsaMechanisms)
     const auto m = ObjectModel::build(cardWith({lkEntry()}));
     const auto& mechs = m.slots[0].mechanisms;
     EXPECT_TRUE(hasMech(mechs, CKM_ECDSA));
-    EXPECT_FALSE(hasMech(mechs, CKM_SHA256_RSA_PKCS)) << "hash-on-card is an RSA family choice";
+    EXPECT_FALSE(hasMech(mechs, CKM_SHA256_RSA_PKCS));
     EXPECT_FALSE(hasMech(mechs, CKM_RSA_PKCS));
     EXPECT_FALSE(hasMech(mechs, CKM_ECDH1_DERIVE)) << "a key the agent does not derive with";
 }
@@ -522,11 +497,12 @@ using LibreSCRS::Pkcs11Agent::certEntryFrom;
 using LibreSCRS::Pkcs11Agent::NeutralCert;
 using LibreSCRS::Pkcs11Agent::NeutralKey;
 
-// The record of a key the certificate offers: usable, no RSA-PSS.
+// The record of a key the certificate offers: usable, deciphering, no RSA-PSS.
 NeutralKey offeredKey(std::uint8_t b = 0x42)
 {
     NeutralKey k;
     k.identity = identityFilledWith(b);
+    k.canDecipher = true;
     return k;
 }
 
@@ -550,27 +526,43 @@ TEST(CertEntryFrom, RsaDecryptsOnlyWhenKeyUsagePermitsAndTheCardDeciphers)
     constexpr std::uint32_t kDigitalSignature = 1U << 0;
     constexpr std::uint32_t kKeyEncipherment = 1U << 2;
     constexpr std::uint32_t kDataEncipherment = 1U << 3;
-    EXPECT_TRUE(certEntryFrom(rsaCert(kKeyEncipherment), PreReadAuth::None)->canDecrypt);
-    EXPECT_TRUE(certEntryFrom(rsaCert(kDataEncipherment), PreReadAuth::None)->canDecrypt);
-    EXPECT_FALSE(certEntryFrom(rsaCert(kDigitalSignature), PreReadAuth::None)->canDecrypt);
-    EXPECT_FALSE(certEntryFrom(rsaCert(kKeyEncipherment), PreReadAuth::Can)->canDecrypt);
-    EXPECT_FALSE(certEntryFrom(rsaCert(kKeyEncipherment), PreReadAuth::Mrz)->canDecrypt);
+    for (const auto method : {PreReadAuth::None, PreReadAuth::Can}) {
+        SCOPED_TRACE(static_cast<int>(method));
+        EXPECT_TRUE(certEntryFrom(rsaCert(kKeyEncipherment), method)->canDecrypt);
+        EXPECT_TRUE(certEntryFrom(rsaCert(kDataEncipherment), method)->canDecrypt);
+        EXPECT_FALSE(certEntryFrom(rsaCert(kDigitalSignature), method)->canDecrypt);
+        NeutralCert notDeciphering = rsaCert(kKeyEncipherment);
+        notDeciphering.key->canDecipher = false;
+        EXPECT_FALSE(certEntryFrom(notDeciphering, method)->canDecrypt) << "the key's record decides";
+    }
 }
 
-TEST(CertEntryFrom, TheCardFamilyDecidesSigningAndWhereTheHashIsMade)
+// What a key may do is the same however its card is read; a card that asks for
+// its MRZ is the one kind the agent drives no key of.
+TEST(CertEntryFrom, TheReadingSecretChangesNothingAboutTheKey)
 {
-    const auto none = certEntryFrom(rsaCert(0), PreReadAuth::None);
-    const auto can = certEntryFrom(rsaCert(0), PreReadAuth::Can);
-    const auto mrz = certEntryFrom(rsaCert(0), PreReadAuth::Mrz);
+    constexpr std::uint32_t kKeyEncipherment = 1U << 2;
+    NeutralCert cert = rsaCert(kKeyEncipherment);
+    cert.key->canSignPss = true;
+    const auto none = certEntryFrom(cert, PreReadAuth::None);
+    const auto can = certEntryFrom(cert, PreReadAuth::Can);
+    const auto mrz = certEntryFrom(cert, PreReadAuth::Mrz);
     ASSERT_TRUE(none && can && mrz);
     EXPECT_TRUE(none->canSign);
-    EXPECT_FALSE(none->signsHashOnCard);
-    EXPECT_TRUE(can->canSign);
-    EXPECT_TRUE(can->signsHashOnCard);
+    EXPECT_TRUE(none->canDecrypt);
+    EXPECT_TRUE(none->canSignPss);
+    EXPECT_EQ(can->canSign, none->canSign);
+    EXPECT_EQ(can->canDecrypt, none->canDecrypt);
+    EXPECT_EQ(can->canSignPss, none->canSignPss);
+    EXPECT_EQ(ObjectModel::build(cardWith({*can})).slots[0].mechanisms,
+              ObjectModel::build(cardWith({*none})).slots[0].mechanisms);
     EXPECT_FALSE(mrz->canSign);
+    EXPECT_FALSE(mrz->canDecrypt);
+    EXPECT_FALSE(mrz->canSignPss);
+    EXPECT_TRUE(ObjectModel::build(cardWith({*mrz})).slots[0].mechanisms.empty());
 }
 
-TEST(CertEntryFrom, EcKeysDeriveSignAndNeverDecryptOrHashOnCard)
+TEST(CertEntryFrom, EcKeysDeriveSignAndNeverDecrypt)
 {
     NeutralCert ec;
     ec.certId = "ec";
@@ -584,7 +576,6 @@ TEST(CertEntryFrom, EcKeysDeriveSignAndNeverDecryptOrHashOnCard)
     EXPECT_TRUE(deriveOnly->canDerive);
     EXPECT_FALSE(deriveOnly->canSign);
     EXPECT_FALSE(deriveOnly->canDecrypt);
-    EXPECT_FALSE(deriveOnly->signsHashOnCard);
     EXPECT_EQ(deriveOnly->label, "ec") << "no CN: the certificate id";
 
     NeutralCert rsaDerive = rsaCert(0);
@@ -659,18 +650,10 @@ TEST(ObjectModel, ASlotOffersRsaPssExactlyWhenAKeySignsIt)
     }
 }
 
-// The model decides for itself, whatever a transport reported: a key on a card
-// that hashes the message, a key the agent cannot sign with, and an EC key
-// never sign RSA-PSS.
-TEST(ObjectModel, AKeyThatCannotSignACallersBlockNeverSignsRsaPss)
+// The model decides for itself, whatever a transport reported: a key the agent
+// cannot sign with and an EC key never sign RSA-PSS.
+TEST(ObjectModel, AKeyThatDoesNotSignRsaNeverSignsRsaPss)
 {
-    auto hashing = namCard().readers[0].certs[0];
-    hashing.canSignPss = true; // a transport that did not apply the rule
-    const auto nam = ObjectModel::build(cardWith({hashing}));
-    EXPECT_TRUE(hasMech(nam.slots[0].mechanisms, CKM_SHA256_RSA_PKCS));
-    EXPECT_FALSE(hasMech(nam.slots[0].mechanisms, CKM_RSA_PKCS_PSS)) << "a hash-on-card slot has no RSA-PSS";
-    EXPECT_FALSE(privateKeyOf(nam.slots[0], hashing.certId)->signPss);
-
     auto gated = gatedCard().readers[0].certs[0];
     gated.canSignPss = true;
     const auto g = ObjectModel::build(cardWith({gated}));
@@ -685,21 +668,16 @@ TEST(ObjectModel, AKeyThatCannotSignACallersBlockNeverSignsRsaPss)
 }
 
 // The one policy every transport applies: RSA-PSS is for an RSA key the agent
-// reports the capability for, on a card where the agent signs a caller-built
-// block -- which a card that hashes the message is not.
-TEST(CertEntryFrom, RsaPssNeedsTheAgentsWordAnRsaKeyAndACardThatDoesNotHash)
+// reports the capability for and signs with.
+TEST(CertEntryFrom, RsaPssNeedsTheAgentsWordAndAnRsaKey)
 {
     NeutralCert pss = rsaCert(0);
     pss.key->canSignPss = true;
-    const auto none = certEntryFrom(pss, PreReadAuth::None);
-    ASSERT_TRUE(none);
-    EXPECT_TRUE(none->canSignPss);
-
-    const auto can = certEntryFrom(pss, PreReadAuth::Can);
-    ASSERT_TRUE(can);
-    EXPECT_TRUE(can->canSign) << "control: the key still signs, by hashing on the card";
-    EXPECT_TRUE(can->signsHashOnCard);
-    EXPECT_FALSE(can->canSignPss);
+    for (const auto method : {PreReadAuth::None, PreReadAuth::Can}) {
+        const auto entry = certEntryFrom(pss, method);
+        ASSERT_TRUE(entry);
+        EXPECT_TRUE(entry->canSignPss) << static_cast<int>(method);
+    }
 
     const auto mrz = certEntryFrom(pss, PreReadAuth::Mrz);
     ASSERT_TRUE(mrz);
@@ -1045,7 +1023,7 @@ TEST(ObjectModel, TheFilterRunsBeforeTheCertificatesOfOneKeyAreJoined)
             EXPECT_FALSE(o.signPss);
         }
     }
-    EXPECT_EQ(slot.mechanisms, std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS});
+    EXPECT_EQ(slot.mechanisms, (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_SHA256_RSA_PKCS}));
 }
 
 // Whether the agent derives with a key and whether the card asks the PIN before

@@ -67,8 +67,8 @@ Notable user-visible changes per release. Format follows
   - The steps are the ones `ManagePin` takes, through the same plugin. A
     request takes at most two of them and none twice, and the card is read
     again after each.
-  - Under secure messaging no step is offered and nothing is read again:
-    judging the state adds no call to the card.
+  - It is the same on a contact and on a contactless reader: secure messaging
+    carries the commands and changes neither what is read nor what is offered.
   - A step is taken only when the client may manage the card's PINs
     (`org.librescrs.agent.credentials.manage`, and one unit of its budget of
     credential changes), asked once per request; a client refused it gets the
@@ -89,12 +89,10 @@ Notable user-visible changes per release. Format follows
   operation names the PIN (`pin_kind`, `pin_id`, `pin_label`), the key
   (`key_label`) and the holder (`card_label`, from the card's certificate,
   never the reader), with the PIN's tries left and its length bounds from its
-  record. Under secure messaging, where no PIN is read, it names the PIN as the
-  card's last listing did, with no count of tries; with no listing its kind is
-  `unknown`. Every dialog of a step taken before the operation (`unblock`,
-  `change`, `activate_pin`, `activate_key`) names the key of the operation as
-  well; a PIN step the client asks for names a key only when it says what
-  becomes of one.
+  record, on a contact and on a contactless reader alike. Every dialog of a
+  step taken before the operation (`unblock`, `change`, `activate_pin`,
+  `activate_key`) names the key of the operation as well; a PIN step the
+  client asks for names a key only when it says what becomes of one.
 
 - **`ManagePin` unblocks a PIN and activates a transport PIN.** Besides a
   change, the request now runs the unblock with the code that unblocks the
@@ -103,13 +101,17 @@ Notable user-visible changes per release. Format follows
   transport PIN, alone or together with the key `activateKey` names, the key
   activated with the new PIN in the same dialog. Each step is taken only on a
   state read in the same session and goes to the one plugin that decides for
-  the PIN; its `unsupported` is the answer. Under secure messaging no state is
-  read, so only a change is taken there. The result's `pinStateAfter` is the
-  state read after the step, absent under secure messaging or when that read
-  fails.
+  the PIN; its `unsupported` is the answer. The three steps are taken on a
+  contact and on a contactless reader alike. The result's `pinStateAfter` is
+  the state read after the step, absent when that read fails.
+  - `unblockable` says the holder can unblock the PIN now, which is exactly
+    when `ManagePin` takes the unblock: the PIN is blocked, its unblocking code
+    recovers it in a way the card says, and that code is not blocked and has a
+    use left. It used to say only that a way to unblock the PIN exists, so a
+    client offered the unblock of a PIN that was not blocked.
   - C++: `CredentialManager` gains `unblockPIN`, and every mutation takes the
     deciding `CardPlugin` instead of a candidate list. `CredentialKey` gains
-    `label` and `pin`, the PIN the key is under.
+    `pin`, the PIN the key is under.
   - A change dialog answered `ok` with an empty new PIN is an error, no
     longer a cancel.
   - A secret outside the rule of length of the record it is typed for never
@@ -137,11 +139,15 @@ Notable user-visible changes per release. Format follows
     `PromptKind` gains `Notice` (60 s), and `pinChangeStatusFor` maps a change
     form's reply.
 
-- **The prompt budget of one request is 480 s.** `kMaxSequentialPromptBudget`
-  was 300 s. An explicit PIN change takes its channel secret through the same
-  read as any other request, which serves the MRZ as readily as the CAN, so an
-  MRZ followed by the change is the longest chain of dialogs one request can
-  run.
+- **The prompt budget of one request is 720 s.** `kMaxSequentialPromptBudget`
+  was 300 s. The longest chain of dialogs one request can run is an MRZ, the
+  unblock of the PIN with a new value, the change of a PIN and the PIN of the
+  operation itself. The PKCS#11 module waits 900 s for a request that may
+  prompt (it was 600 s), and a login lease counts its idle time from the end
+  of an operation that succeeded, not from its request, so the time a
+  holder takes at the dialogs does not end the login -- unless the application
+  asks for the state of the login meanwhile, past the idle bound: the login
+  then ends as an idle one does. The longest a login lasts is unchanged.
 
 - **A signature with a qualified key says so in the PIN prompt.** When a
   PKCS#11 or Keychain signature uses a key whose certificate is qualified for
@@ -308,13 +314,11 @@ Notable user-visible changes per release. Format follows
   RSA-PSS with, for an input of any other length and for a modulus too short
   for the hash. Which keys it signs RSA-PSS with is reported per certificate:
   the new required `cert-info` key `canSignPss` on the socket, and `canSignPss`
-  (`can_sign_pss` on D-Bus) of the key's record. An RSA key on a card that
-  hashes the message itself (a card that asks for its CAN) does not
-  sign RSA-PSS.
+  (`can_sign_pss` on D-Bus) of the key's record.
 
-- **The PKCS#11 module offers `CKM_RSA_PKCS_PSS`** on a token one of whose
-  RSA keys the agent signs RSA-PSS with, next to `CKM_RSA_PKCS`. The input is
-  a digest the caller computed, and the parameters must be exactly one of
+- **The PKCS#11 module offers `CKM_RSA_PKCS_PSS`** on a token one of whose RSA
+  keys the agent signs RSA-PSS with, next to the PKCS#1 v1.5 ones. The input
+  is a digest the caller computed, and the parameters must be exactly one of
   `(CKM_SHA256, CKG_MGF1_SHA256, 32)`, `(CKM_SHA384, CKG_MGF1_SHA384, 48)`,
   `(CKM_SHA512, CKG_MGF1_SHA512, 64)`; anything else is
   `CKR_MECHANISM_PARAM_INVALID`, a digest of another length
@@ -323,6 +327,24 @@ Notable user-visible changes per release. Format follows
   `CKR_KEY_SIZE_RANGE` -- each decided without the card. The hash-and-sign
   variants (`CKM_SHA256_RSA_PKCS_PSS` and the like) are not offered: the
   module hashes nothing.
+
+- **What an RSA key does no longer depends on how its card is read.** The
+  PKCS#11 module and the agent took a card that asks for its CAN for one whose
+  RSA key signs only a message and never decrypts. The CAN opens the channel to
+  the card and says nothing of the key.
+  - A token with an RSA key that signs offers `CKM_RSA_PKCS` and
+    `CKM_SHA256_RSA_PKCS`, on both reader interfaces, and the agent runs the one
+    the caller names. Which of the two a card signs is the card's own answer: a
+    card that takes only the message refuses a caller's block after the PIN.
+  - `CKA_DECRYPT` and the `CKF_DECRYPT` flag of `CKM_RSA_PKCS` follow the key's
+    record (`canDecipher`, `can_decipher`) and the certificate's key usage. The
+    agent refuses a decryption with any other key before the PIN
+    (`NotSupported`).
+  - A program that picks `CKM_SHA256_RSA_PKCS` where it used `CKM_RSA_PKCS`
+    hands over the whole message. Over the socket (macOS) one request carries at
+    most 1 MiB: a longer message is `CKR_DATA_LEN_RANGE`, before any PIN and
+    without losing the login. A digest signed with `CKM_RSA_PKCS` has no such
+    limit.
 
 - **One zeroization routine for the agent stack.** `LibreSCRS/Agent/SecureZero.h`
   provides `secureZero` (it replaces the wire library's own) and
@@ -546,11 +568,10 @@ Three targets ship, each independently usable:
   is new: how many times the holder handed out a session.
 
 - **A card served by several plugins is read through the first one that has
-  data.** Outside secure messaging, a listing of certificates, an operation
-  with a key and a listing of PINs read the first plugin, in priority order,
-  whose certificates (or, for PINs, whose PINs) are not empty, and no other.
-  A listing of certificates reads no PIN at all. A card with one plugin is
-  read as before.
+  data.** A listing of certificates, an operation with a key and a listing of
+  PINs read the first plugin, in priority order, whose certificates (or, for
+  PINs, whose PINs) are not empty, and no other. A listing of certificates
+  reads no PIN at all. A card with one plugin is read as before.
   - A plugin after it is read only for an unblock the first one has not
     judged: the PIN is blocked, is no unblocking code, is offered no unblock,
     and how it is recovered is not known. Only that unblock, with its code
@@ -737,17 +758,14 @@ Three targets ship, each independently usable:
 
 - **Raw signature and decryption requests carry a required `mech`**; the agent
   runs exactly that mechanism, and checks it against the key, the input's
-  length and a key agreement's peer point. A mismatch — and an RSA mechanism
-  the key's card does not take: a caller-built PKCS#1 block for the key of a
-  PACE card, which hashes the message itself, or a message to hash for any
-  other RSA key — is refused with `InvalidRequest` before any PIN prompt. A refused
-  request leaves the lease's verified state as it was; on a lease that has not
-  asked for the PIN yet, it still counts against the caller's prompt budget. `CKA_ID` is the card's own key ID instead of a per-card
-  counter. Every certificate's key type decides its PKCS#11 attributes and
-  mechanisms; the hash-on-card mechanism applies to RSA keys only; a key of
-  another type (`OTHER`) is not published as a key by the PKCS#11 module (its
-  certificate is, alone), while document signing through the agent is
-  unchanged.
+  length and a key agreement's peer point. A mismatch is refused with
+  `InvalidRequest` before any PIN prompt. A refused request leaves the lease's
+  verified state as it was; on a lease that has not asked for the PIN yet, it
+  still counts against the caller's prompt budget. `CKA_ID` is the card's own
+  key ID instead of a per-card counter. Every certificate's key type decides
+  its PKCS#11 attributes and mechanisms; a key of another type (`OTHER`) is
+  not published as a key by the PKCS#11 module (its certificate is, alone),
+  while document signing through the agent is unchanged.
 
 - **A certificate a card plugin lists under two different keys is refused as
   `KeyAmbiguous`** instead of signed with the first key found. Two plugins

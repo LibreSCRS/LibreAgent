@@ -36,7 +36,6 @@
 #include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include "fakes/CardScenarios.h"
-#include "fakes/ListedPin.h"
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <expected>
@@ -221,8 +220,6 @@ struct Harness
     std::vector<BatchDocumentInput> documents{threeDocuments()};
     // Set: the card in the reader is this one, not the shared signing card.
     std::optional<CardScenarios::CardScenario> card;
-    // The card's latest listing, as the agent keeps it.
-    std::optional<CredentialSnapshot> listing;
 
     SignParams baseParams()
     {
@@ -257,7 +254,6 @@ struct Harness
                 LibreSCRS::Agent::PublishedRefusalGeneration{cache.refusalGenerationFor("card-A")},
             .mayManageCredentials = mayManage,
             .cardChanged = [this] { ++cardChanges; },
-            .listing = [this] { return listing; },
         }};
     }
 };
@@ -645,27 +641,4 @@ TEST(BatchSignFlow, EachStateNoStepMendsEndsWithAMessageOfItsOwn)
         EXPECT_EQ(r.msgKey, msgKey);
         EXPECT_FALSE(r.msgFallback.empty()) << msgKey;
     }
-}
-
-TEST(BatchSignFlow, PromptUnderSecureMessagingNamesThePinAsTheListingDid)
-{
-    Harness h;
-    h.card = CardScenarios::operationalPinActiveKey();
-    h.card->plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-    h.listing = ListedPin::listing(h.card->pin, h.card->key);
-    h.signer.cardPin = std::string{CardScenarios::kPinValue};
-    h.prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue}, ""};
-
-    const auto r = h.make().run();
-
-    ASSERT_EQ(r.outcome, BatchSignFlow::Outcome::Ok);
-    ASSERT_EQ(h.prompter.pinOptions.size(), 1U) << "one PIN for the whole batch";
-    const auto& o = h.prompter.pinOptions.front();
-    EXPECT_EQ(o.pinKind, "sign");
-    EXPECT_EQ(o.pinId, pinIdText(h.card->pin).value());
-    EXPECT_EQ(o.pinLabel, ListedPin::kLabel);
-    EXPECT_EQ(o.minLength, static_cast<std::uint32_t>(ListedPin::kMinLength));
-    EXPECT_EQ(o.maxLength, static_cast<std::uint32_t>(ListedPin::kMaxLength));
-    EXPECT_EQ(o.retriesLeft, std::nullopt);
-    EXPECT_EQ(o.retriesMax, std::nullopt);
 }

@@ -6,7 +6,6 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
-#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Secure/String.h>
 #include <cstddef>
@@ -149,9 +148,8 @@ struct BatchSignFlowDeps
     // As SignFlowDeps::mayManageCredentials: asked at most once for the whole
     // batch, which takes at most two steps in all.
     std::function<bool()> mayManageCredentials;
-    // As SignFlowDeps::cardChanged and ::listing.
+    // As SignFlowDeps::cardChanged.
     std::function<void()> cardChanged;
-    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 // Sequential per-file Signer.sign() under ONE collected credential. The PIN

@@ -664,6 +664,127 @@ TEST(Pkcs11Broker, AuthFailedCompletionWithUntrippedShutdownTokenStillRevokesLea
     EXPECT_FALSE(h.lease->isActive(Pkcs11::LeaseKey{.caller = CallerToken{":1.42"}, .card = *h.cardKey}, h.clockNow));
 }
 
+// --- the lease of an operation that outlasts the idle bound -------------------
+//
+// The dialogs of one operation may take longer than a lease may lie idle. An
+// operation that ran is a use of the lease up to its end; one that did not
+// extends nothing.
+namespace {
+
+const Pkcs11::LeaseKey kAppLease{.caller = CallerToken{":1.42"}, .card = ObjectId{7}};
+
+} // namespace
+
+TEST(Pkcs11Broker, AnOperationLongerThanTheIdleBoundLeavesTheLeaseLive)
+{
+    Harness h;
+    h.onSignSeam = [&h] { h.clockNow += minutes(12); };
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    h.lease->markPinVerified(kAppLease, "81");
+
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
+
+    EXPECT_TRUE(h.lease->isPinVerified(kAppLease, "81")) << "the PIN verified in the lease stays verified";
+    h.onSignSeam = {};
+    h.clockNow += minutes(9);
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())))
+        << "the idle bound runs from the end of the operation";
+}
+
+TEST(Pkcs11Broker, AnOperationThatDidNotRunExtendsNoLease)
+{
+    using CO = Pkcs11Broker::CryptoOutcome;
+    for (const auto outcome : {CO::CardError, CO::Cancelled, CO::NotSupported, CO::InvalidInput, CO::AuthFailed}) {
+        Harness h;
+        h.signResult = Pkcs11Broker::CryptoResult{outcome, {}};
+        h.onSignSeam = [&h] { h.clockNow += minutes(12); };
+        auto obj = h.make();
+        static_cast<void>(callLogin(obj, kReader, appCaller()));
+
+        EXPECT_EQ(signRawMechanismOutcome(obj, Mechanism::RsaPkcs1Sign, appCaller()), outcome);
+
+        EXPECT_FALSE(h.lease->isActive(kAppLease, h.clockNow)) << static_cast<int>(outcome);
+    }
+}
+
+TEST(Pkcs11Broker, ALongOperationDoesNotOutlastTheLifetimeOfTheLease)
+{
+    Harness h;
+    auto obj = h.make();
+    static_cast<void>(callLogin(obj, kReader, appCaller()));
+    for (int i = 0; i < 53; ++i) { // 7 h 57 min of a lease that lives 8 h
+        h.clockNow += minutes(9);
+        static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()));
+    }
+    h.onSignSeam = [&h] { h.clockNow += minutes(5); };
+
+    EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller())));
+
+    EXPECT_FALSE(h.lease->isActive(kAppLease, h.clockNow));
+}
+
+// The lease went away while the operation ran: its end brings none back.
+TEST(Pkcs11Broker, AnOperationThatOutlivesItsLeaseBringsNoneBack)
+{
+    using End = void (*)(Pkcs11::LeaseManager&);
+    const std::pair<const char*, End> ends[] = {
+        {"logout", [](Pkcs11::LeaseManager& l) { l.revoke(kAppLease); }},
+        {"card removed", [](Pkcs11::LeaseManager& l) { l.revokeCard(kAppLease.card); }},
+        {"client gone", [](Pkcs11::LeaseManager& l) { l.revokeCaller(kAppLease.caller); }},
+    };
+    for (const auto& [name, end] : ends) {
+        Harness h;
+        h.onSignSeam = [&h, end] { end(*h.lease); };
+        auto obj = h.make();
+        static_cast<void>(callLogin(obj, kReader, appCaller()));
+
+        EXPECT_NO_THROW(static_cast<void>(callSignRaw(obj, kReader, kKey, kInput, appCaller()))) << name;
+
+        EXPECT_FALSE(h.lease->isActive(kAppLease, h.clockNow)) << name;
+    }
+}
+
+// The worker may finish after the broker is gone: the completion uses what it
+// holds itself. Run under a sanitizer, a read of the broker here is reported.
+TEST(Pkcs11Broker, ASuccessThatArrivesAfterTheBrokerIsGoneUsesOnlyWhatItHolds)
+{
+    Harness h;
+    std::function<void(Pkcs11Broker::CryptoResult)> finish;
+    std::optional<std::vector<std::uint8_t>> signature;
+    {
+        auto lease = h.lease;
+        auto obj = std::make_unique<Pkcs11Broker>(Pkcs11Broker::Deps{
+            .lease = lease,
+            .authorizer = h.authz,
+            .certDer = {},
+            .publicKey = {},
+            .login = loginSeam([](const std::string&) { return Pkcs11Broker::LoginOutcome::Ok; }),
+            .signRaw = [&finish](const std::string&, const KeyIdentityBytes&, Mechanism, const MechanismParams&,
+                                 std::span<const std::uint8_t>, const std::string&, const Pkcs11Broker::LeasePinState&,
+                                 std::function<void(Pkcs11Broker::CryptoResult)> done) { finish = std::move(done); },
+            .decrypt = {},
+            .derive = {},
+            .resolveCardKey = [](const std::string&) { return std::optional{ObjectId{7}}; },
+            .shutdown = {},
+            .now = [&h] { return h.clockNow; },
+            .allowCredentialChange = {},
+        });
+        static_cast<void>(callLogin(*obj, kReader, appCaller()));
+        obj->signRaw(kReader, kKey, Mechanism::RsaPkcs1Sign, MechParamsEmpty{}, kInput, appCaller(),
+                     Reply<Pkcs11Broker::CryptoOutcome, std::vector<std::uint8_t>>{
+                         [&signature](const std::vector<std::uint8_t>& v) { signature = v; },
+                         [](Pkcs11Broker::CryptoOutcome) {}, Pkcs11Broker::CryptoOutcome::CardError});
+    }
+    ASSERT_TRUE(finish);
+    h.clockNow += minutes(12);
+
+    finish(Pkcs11Broker::CryptoResult{Pkcs11Broker::CryptoOutcome::Ok, {'S'}});
+
+    EXPECT_EQ(signature, std::optional(std::vector<std::uint8_t>{'S'}));
+    EXPECT_TRUE(h.lease->isActive(kAppLease, h.clockNow));
+}
+
 TEST(Pkcs11Broker, DecryptWithinLeaseReturnsPlaintext)
 {
     Harness h;
@@ -819,8 +940,8 @@ TEST(Pkcs11Broker, SignRawAcceptsEcdsaMechanismEndToEnd)
     EXPECT_EQ(sawSign, Mechanism::EcdsaSign) << "the broker forwards CKM_ECDSA to the seam unchanged";
 }
 
-// A card that hashes on-card is asked for exactly that mechanism.
-TEST(Pkcs11Broker, SignRawForwardsTheHashOnCardMechanism)
+// The mechanism that takes the whole message reaches the seam like any other.
+TEST(Pkcs11Broker, SignRawForwardsTheWholeMessageMechanism)
 {
     Harness h;
     auto obj = h.make();

@@ -14,7 +14,6 @@
 #include "operations/KeyUsePreparation.h"
 #include "operations/LmRawCrypto.h" // eraseDepositedPin
 #include "operations/PinMutationSteps.h"
-#include "util/KeyIdentityPrefix.h"
 #include <LibreSCRS/Plugin/PluginTypes.h> // PINResult
 #include <algorithm>
 #include <atomic>
@@ -37,8 +36,7 @@ CredentialOpResult nonSeamResult(CredentialOutcome outcome)
 }
 
 // What the listing says of the key a request names: the key, and the record
-// of the PIN the key is under that lists it (listedRecordOf, the rule every
-// dialog about the key reads the listing by). Both null when the listing does
+// of the PIN the key is under that lists it. Both null when the listing does
 // not know the key, names no PIN for it, or names that PIN twice.
 struct ListedActivation
 {
@@ -55,11 +53,13 @@ ListedActivation findListed(const std::optional<CredentialSnapshot>& snapshot, c
     if (listedKey == snapshot->keys.end() || !listedKey->pin) {
         return {};
     }
-    const CredentialRecord* record = listedRecordOf(snapshot, *listedKey->pin, key);
-    if (record == nullptr) {
+    const auto names = [&](const CredentialRecord& record) {
+        return record.pin == *listedKey->pin && std::ranges::find(record.protects, key.bytes) != record.protects.end();
+    };
+    if (std::ranges::count_if(snapshot->records, names) != 1) {
         return {};
     }
-    return ListedActivation{.key = &*listedKey, .pin = record};
+    return ListedActivation{.key = &*listedKey, .pin = &*std::ranges::find_if(snapshot->records, names)};
 }
 
 } // namespace
@@ -90,7 +90,6 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         if (listed.key == nullptr || !listed.key->activatable) {
             return nonSeamResult(CredentialOutcome::Unsupported);
         }
-        const CredentialRecord& record = *listed.pin;
 
         if (deps.token.isCancelled()) {
             return nonSeamResult(CredentialOutcome::UserCancelled);
@@ -130,22 +129,14 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
             return nonSeamResult(CredentialOutcome::UserCancelled);
         }
 
-        bool underSecureMessaging =
-            record.listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates);
-        // Outside secure messaging the card in the reader is read before the
-        // step. A channel the card raises in that read, announced or not,
-        // puts the step under its rules all the same.
-        std::shared_ptr<const CardView> view;
-        if (!underSecureMessaging) {
-            // What the listing added to that plugin's view for this key's PIN
-            // is added here the same way, so the activation is judged as the
-            // listing offered it.
-            view = withSupplements(deps.cardViews.read(session, opened.candidates, provider, deps.token), *session,
-                                   deps.token, listed.key->id);
-            if (deps.token.isCancelled()) {
-                return nonSeamResult(CredentialOutcome::UserCancelled);
-            }
-            underSecureMessaging = view->underSecureMessagingRules();
+        // The card in the reader is read before the step. What the listing
+        // added to that plugin's view for this key's PIN is added here the
+        // same way, so the activation is judged as the listing offered it.
+        std::shared_ptr<const CardView> view =
+            withSupplements(deps.cardViews.read(session, opened.candidates, provider, deps.token), *session, deps.token,
+                            listed.key->id);
+        if (deps.token.isCancelled()) {
+            return nonSeamResult(CredentialOutcome::UserCancelled);
         }
         PinStepEnv env{
             .session = *session,
@@ -157,7 +148,6 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
             .requester = deps.requester,
             .artifact = deps.artifact,
             .token = deps.token,
-            .underSecureMessaging = underSecureMessaging,
             .readAgain = [&]() -> std::shared_ptr<const CardView> {
                 return deps.cardViews.read(session, opened.candidates, provider, deps.token);
             },
@@ -170,92 +160,54 @@ CredentialOpResult runKeyActivation(KeyActivationFlowDeps deps)
         };
 
         // The activation goes through the ONE plugin that decides for the key,
-        // before the PIN is asked for. Under the rules of secure messaging no
-        // list is read again -- the card gets the activation and nothing else
-        // -- and that plugin is the one that decided the key in the listing.
-        // Otherwise it is the one that decides on the card in the reader now;
-        // a key the card no longer offers -- not listed, read apart by two
-        // plugins, or with no plugin able to run it -- is activated by none.
-        PinStepOutcome step;
-        if (underSecureMessaging) {
-            auto plugin = candidateNamed(opened.candidates, listed.key->pluginId);
-            if (!plugin) {
-                return nonSeamResult(CredentialOutcome::Unsupported);
-            }
-            StepPin pin = stepPinFromListing(record, plugin);
-            StepKey key;
-            key.record.id = deps.key;
-            key.record.label = listed.key->label;
-            key.record.protection = LibreSCRS::Plugin::KeyProtection::Pin;
-            key.record.pin = record.pin;
-            key.record.activatable = listed.key->activatable;
-            // No certificate is read here: the listing that decided the key
-            // is what offers it.
-            key.offered = true;
-            key.plugin = std::move(plugin);
-            key.label = listed.key->label.empty() ? keyIdentityPrefix(deps.key.bytes) : listed.key->label;
-            step = activateKey(env, key, pin);
-        } else {
-            // The state of the key's PIN first: a step it calls for comes
-            // before the activation, and a state no step mends ends it here.
-            KeyUsePreparation preparation{KeyUsePreparationDeps{
-                .steps = env,
-                .resolve = [&key = deps.key](const CardView& v) { return v.resolveByKey(key); },
-                .mayManageCredentials = deps.mayManageCredentials,
-                .chargeRequest = {},
-                .operationActivatesTheKey = true,
-                // The activation names its PIN through the step, not a
-                // dialog of its own: nothing here reads the listing.
-                .listing = {},
-            }};
-            auto prepared = preparation.prepare(view);
-            reachedCard = preparation.reachedCard();
-            switch (prepared.end) {
-            case KeyUseEnd::Ready:
-                break;
-            case KeyUseEnd::PinBlocked:
-                return nonSeamResult(CredentialOutcome::Blocked);
-            case KeyUseEnd::KeyRefused:
-            case KeyUseEnd::KeyNotActive:
-                return nonSeamResult(CredentialOutcome::Unsupported);
-            case KeyUseEnd::RateLimited:
-                // Never reached: no charge is wired here, the host charged
-                // the request before it started.
-                return nonSeamResult(CredentialOutcome::Unsupported);
-            case KeyUseEnd::StepFailed:
-                return prepared.step;
-            case KeyUseEnd::Cancelled:
-                return nonSeamResult(CredentialOutcome::UserCancelled);
-            case KeyUseEnd::EntryExpired:
-                return nonSeamResult(CredentialOutcome::EntryExpired);
-            }
-            if (prepared.keyActivated) {
-                // The step on the PIN activated the key with it.
-                return prepared.step;
-            }
-            view = std::move(prepared.view);
-            env.underSecureMessaging = view->underSecureMessagingRules() || session->carriesSecureMessaging();
-            const auto key = stepKeyFrom(*view, deps.key);
-            if (!key || key->record.protection != LibreSCRS::Plugin::KeyProtection::Pin || !key->record.pin) {
-                return nonSeamResult(CredentialOutcome::Unsupported);
-            }
-            auto pin = stepPinFrom(*view, *key->record.pin);
-            if (!pin) {
-                return nonSeamResult(CredentialOutcome::Unsupported);
-            }
-            if (preparation.stepsTaken() > 0 && session->carriesSecureMessaging()) {
-                // The step raised the card's channel, and the read is from
-                // before it: what it says of the PIN's state and tries no
-                // longer holds, and nothing is read under the channel.
-                pin->record.state = LibreSCRS::Plugin::PinState::Unknown;
-                pin->record.retriesLeft.reset();
-                pin->record.retriesMax.reset();
-                pin->record.usesLeft.reset();
-                pin->record.usesMax.reset();
-                pin->record.unblocksLeft.reset();
-            }
-            step = activateKey(env, *key, *pin);
+        // before the PIN is asked for: the one that decides on the card in the
+        // reader now; a key the card no longer offers -- not listed, described
+        // twice, or with no plugin able to run it -- is activated by none.
+        //
+        // The state of the key's PIN first: a step it calls for comes
+        // before the activation, and a state no step mends ends it here.
+        KeyUsePreparation preparation{KeyUsePreparationDeps{
+            .steps = env,
+            .resolve = [&key = deps.key](const CardView& v) { return v.resolveByKey(key); },
+            .mayManageCredentials = deps.mayManageCredentials,
+            .chargeRequest = {},
+            .operationActivatesTheKey = true,
+        }};
+        auto prepared = preparation.prepare(view);
+        reachedCard = preparation.reachedCard();
+        switch (prepared.end) {
+        case KeyUseEnd::Ready:
+            break;
+        case KeyUseEnd::PinBlocked:
+            return nonSeamResult(CredentialOutcome::Blocked);
+        case KeyUseEnd::KeyRefused:
+        case KeyUseEnd::KeyNotActive:
+            return nonSeamResult(CredentialOutcome::Unsupported);
+        case KeyUseEnd::RateLimited:
+            // Never reached: no charge is wired here, the host charged
+            // the request before it started.
+            return nonSeamResult(CredentialOutcome::Unsupported);
+        case KeyUseEnd::StepFailed:
+            return prepared.step;
+        case KeyUseEnd::Cancelled:
+            return nonSeamResult(CredentialOutcome::UserCancelled);
+        case KeyUseEnd::EntryExpired:
+            return nonSeamResult(CredentialOutcome::EntryExpired);
         }
+        if (prepared.keyActivated) {
+            // The step on the PIN activated the key with it.
+            return prepared.step;
+        }
+        view = std::move(prepared.view);
+        const auto key = stepKeyFrom(*view, deps.key);
+        if (!key || key->record.protection != LibreSCRS::Plugin::KeyProtection::Pin || !key->record.pin) {
+            return nonSeamResult(CredentialOutcome::Unsupported);
+        }
+        const auto pin = stepPinFrom(*view, *key->record.pin);
+        if (!pin) {
+            return nonSeamResult(CredentialOutcome::Unsupported);
+        }
+        const PinStepOutcome step = activateKey(env, *key, *pin);
         reachedCard = reachedCard || step.reachedCard;
         return step.result;
     }();

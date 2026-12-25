@@ -5,7 +5,7 @@
 // scripted card: which state of the PIN and of the key offers a step, which
 // ends the operation with a notice, and what bounds a request -- two steps at
 // most, no step twice, one leave to manage the card's PINs, one unit of the
-// budget of dialogs, nothing at all under the rules of secure messaging.
+// budget of dialogs.
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/backend/PrompterWire.h>
@@ -17,7 +17,6 @@
 #include "operations/KeyUsePreparation.h"
 
 #include "fakes/CardScenarios.h"
-#include "fakes/ListedPin.h"
 #include "fakes/ScriptedCardPlugin.h"
 
 #include <LibreSCRS/CancelToken.h>
@@ -200,9 +199,6 @@ struct Rig
     int forgotten = 0;
     // The read the preparation is handed first; unset: the card as read now.
     std::shared_ptr<const CardView> firstRead;
-    // The card's latest listing; unset: not wired.
-    std::optional<CredentialSnapshot> listing;
-    int listingAsked = 0;
     std::optional<KeyUsePreparation> preparation;
 
     [[nodiscard]] std::shared_ptr<const CardView> read() const
@@ -224,7 +220,6 @@ struct Rig
                 .requester = "test-client",
                 .artifact = "signature",
                 .token = source.token(),
-                .underSecureMessaging = false,
                 .readAgain =
                     [this] {
                         ++readsAfterASteps;
@@ -246,11 +241,6 @@ struct Rig
             }}
                                     : std::function<bool()>{},
             .operationActivatesTheKey = activatesTheKey,
-            .listing = listing ? std::function<std::optional<CredentialSnapshot>()>{[this] {
-                ++listingAsked;
-                return listing;
-            }}
-                               : std::function<std::optional<CredentialSnapshot>()>{},
         };
         preparation.emplace(std::move(deps));
         return preparation->prepare(firstRead ? firstRead : read());
@@ -805,206 +795,22 @@ TEST(KeyUsePreparation, EachStateNoStepMendsHasAMessageOfItsOwn)
     EXPECT_STREQ(inactive.key, "op.key_not_active");
 }
 
-namespace {
-
-// The card's lists as the plugin gives them, with the read's decision that the
-// rules of secure messaging hold: a session that carries none.
-std::shared_ptr<const CardView> readUnderTheRules(const Scenarios::CardScenario& card)
+// A channel on the session is no reason to hold a step back, and the count of
+// tries the read gave is shown.
+TEST(KeyUsePreparation, AStepIsOfferedOverALiveChannel)
 {
-    CardView::PluginView view;
-    const auto& plugin = card.plugins.front();
-    view.plugin = plugin;
-    view.certificates = plugin->readCertificates(*card.session);
-    view.keys = plugin->readKeys(*card.session);
-    view.pins = plugin->getPINList(*card.session);
-    return std::make_shared<const CardView>(std::vector{std::move(view)},
-                                            CardView::ReadFacts{.underSecureMessagingRules = true});
-}
-
-} // namespace
-
-class UnderSecureMessaging : public ::testing::TestWithParam<bool>
-{};
-
-TEST_P(UnderSecureMessaging, PreparationIsNeverOfferedUnderSecureMessaging)
-{
-    const bool channelOnTheSession = GetParam();
-    for (auto make : {&Scenarios::blockedPinHolderRecoveryResetOnly, &Scenarios::pinNeedsChangeChangeable,
-                      &Scenarios::transportPinActivatableKeyActive, &Scenarios::operationalPinKeyPendingActivatable}) {
-        Rig rig{make()};
-        // The plugin reads the state even so: the decision of the read, not
-        // an empty list, is what keeps the step back.
-        rig.card.plugin().script.readsStateUnderSecureMessaging = true;
-        if (channelOnTheSession) {
-            LibreSCRS::SmartCard::Testing::installStandInChannel(
-                *rig.card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
-            rig.firstRead = rig.read();
-            ASSERT_TRUE(rig.firstRead->underSecureMessagingRules());
-        } else {
-            rig.firstRead = readUnderTheRules(rig.card);
-            ASSERT_FALSE(rig.card.session->carriesSecureMessaging());
-        }
-
-        (void)rig.prepare();
-
-        EXPECT_FALSE(rig.prompter.askedForASecret());
-        EXPECT_TRUE(mutationsOf(rig.card).empty());
-        EXPECT_EQ(rig.readsAfterASteps, 0);
-        EXPECT_EQ(rig.manageAsked, 0) << "no step is in question at all";
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(KeyUsePreparation, UnderSecureMessaging, ::testing::Bool(),
-                         [](const auto& info) { return info.param ? "ChannelOnTheSession" : "DecisionOfTheRead"; });
-
-namespace {
-
-// A read under the rules of secure messaging as the plugins make it: the key
-// and its certificate, and no PIN listed.
-std::shared_ptr<const CardView> readUnderTheRulesListingNoPin(const Scenarios::CardScenario& card)
-{
-    CardView::PluginView view;
-    const auto& plugin = card.plugins.front();
-    view.plugin = plugin;
-    view.certificates = plugin->readCertificates(*card.session);
-    view.keys = plugin->readKeys(*card.session);
-    return std::make_shared<const CardView>(std::vector{std::move(view)},
-                                            CardView::ReadFacts{.underSecureMessagingRules = true});
-}
-
-// A listing of @p card's PIN, made in another session.
-CredentialSnapshot listedSignPin(const Scenarios::CardScenario& card)
-{
-    return ListedPin::listing(card.pin, card.key);
-}
-
-} // namespace
-
-TEST(KeyUsePreparation, PromptUnderSecureMessagingNamesThePinAsTheListingDid)
-{
-    Rig rig{Scenarios::operationalPinActiveKey()};
-    rig.firstRead = readUnderTheRulesListingNoPin(rig.card);
-    rig.listing = listedSignPin(rig.card);
+    Rig rig{Scenarios::blockedPinHolderRecoveryResetOnly()};
+    LibreSCRS::SmartCard::Testing::installStandInChannel(
+        *rig.card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+    rig.prompter.pins.push_back(oneSecret(Scenarios::kPukValue));
 
     const auto verdict = rig.prepare();
 
-    ASSERT_EQ(verdict.end, KeyUseEnd::Ready);
-    EXPECT_EQ(verdict.prompt.pinKind, "sign");
-    EXPECT_EQ(verdict.prompt.pinId, pinIdText(rig.card.pin).value());
-    EXPECT_EQ(verdict.prompt.pinLabel, ListedPin::kLabel);
-    EXPECT_EQ(verdict.prompt.minLength, 5U);
-    EXPECT_EQ(verdict.prompt.maxLength, 9U);
-    EXPECT_EQ(verdict.prompt.retriesLeft, std::nullopt) << "a count of tries from another session is never shown";
-    EXPECT_EQ(verdict.prompt.retriesMax, std::nullopt);
-}
-
-TEST(KeyUsePreparation, PromptUnderSecureMessagingWithoutAListingNamesAPinOfUnknownKind)
-{
-    Rig rig{Scenarios::operationalPinActiveKey()};
-    rig.firstRead = readUnderTheRulesListingNoPin(rig.card);
-
-    const auto verdict = rig.prepare();
-
-    ASSERT_EQ(verdict.end, KeyUseEnd::Ready);
-    EXPECT_EQ(verdict.prompt.pinKind, "unknown");
-    EXPECT_EQ(verdict.prompt.pinId, pinIdText(rig.card.pin).value());
-    EXPECT_TRUE(verdict.prompt.pinLabel.empty());
-    EXPECT_EQ(verdict.prompt.minLength, 0U);
-
-    // A listing that does not name the PIN names nothing either.
-    Rig other{Scenarios::operationalPinActiveKey()};
-    other.firstRead = readUnderTheRulesListingNoPin(other.card);
-    other.listing = CredentialSnapshot{};
-    EXPECT_EQ(other.prepare().prompt.pinKind, "unknown");
-}
-
-// A listed PIN of the same name that protects another key is another card's,
-// or another plugin's: it lends the dialog neither its kind nor its label.
-TEST(KeyUsePreparation, PromptUnderSecureMessagingTakesNothingFromARecordOfAnotherKey)
-{
-    Rig rig{Scenarios::operationalPinActiveKey()};
-    rig.firstRead = readUnderTheRulesListingNoPin(rig.card);
-    LibreSCRS::Plugin::KeyId elsewhere;
-    elsewhere.bytes.fill(0x5A);
-    ASSERT_NE(elsewhere, rig.card.key);
-    rig.listing = ListedPin::listing(rig.card.pin, elsewhere);
-
-    const auto verdict = rig.prepare();
-
-    ASSERT_EQ(verdict.end, KeyUseEnd::Ready);
-    EXPECT_EQ(verdict.prompt.pinKind, "unknown");
-    EXPECT_EQ(verdict.prompt.pinId, pinIdText(rig.card.pin).value()) << "the key's own record names its PIN";
-    EXPECT_TRUE(verdict.prompt.pinLabel.empty());
-    EXPECT_EQ(verdict.prompt.minLength, 0U);
-    EXPECT_EQ(verdict.prompt.maxLength, 0U);
-}
-
-// Two listed records of the key's PIN that both protect the key leave it open
-// which one is the card's: the dialog takes neither, and says only what the
-// key itself does, as with no listing at all.
-TEST(KeyUsePreparation, PromptUnderSecureMessagingTakesNothingFromTwoRecordsOfTheKeysPin)
-{
-    Rig bare{Scenarios::operationalPinActiveKey()};
-    bare.firstRead = readUnderTheRulesListingNoPin(bare.card);
-    const auto keyOnly = bare.prepare();
-    ASSERT_EQ(keyOnly.end, KeyUseEnd::Ready);
-
-    Rig rig{Scenarios::operationalPinActiveKey()};
-    rig.firstRead = readUnderTheRulesListingNoPin(rig.card);
-    rig.listing = listedSignPin(rig.card);
-    CredentialRecord twin = rig.listing->records.front();
-    twin.kind = "user";
-    twin.label = "The same PIN, listed again";
-    twin.minLength = 4;
-    twin.maxLength = 4;
-    rig.listing->records.push_back(std::move(twin));
-
-    const auto verdict = rig.prepare();
-
-    ASSERT_EQ(verdict.end, KeyUseEnd::Ready);
-    EXPECT_GE(rig.listingAsked, 1) << "the listing was consulted";
-    const auto& prompt = verdict.prompt;
-    EXPECT_EQ(prompt.pinKind, "unknown");
-    EXPECT_EQ(prompt.pinId, pinIdText(rig.card.pin).value()) << "the key's own record names its PIN";
-    EXPECT_TRUE(prompt.pinLabel.empty());
-    EXPECT_EQ(prompt.minLength, 0U);
-    EXPECT_EQ(prompt.maxLength, 0U);
-    EXPECT_EQ(prompt.retriesLeft, std::nullopt);
-    EXPECT_EQ(prompt.retriesMax, std::nullopt);
-    EXPECT_EQ(prompt.keyLabel, keyOnly.prompt.keyLabel);
-    EXPECT_EQ(prompt.cardLabel, keyOnly.prompt.cardLabel);
-    EXPECT_EQ(prompt.pinId, keyOnly.prompt.pinId);
-}
-
-TEST(KeyUsePreparation, PromptOutsideSecureMessagingIsTheReadsNotTheListings)
-{
-    Rig rig{Scenarios::operationalPinActiveKey()};
-    rig.listing = listedSignPin(rig.card);
-
-    const auto verdict = rig.prepare();
-
-    ASSERT_EQ(verdict.end, KeyUseEnd::Ready);
+    EXPECT_EQ(verdict.end, KeyUseEnd::Ready);
+    EXPECT_EQ(mutationsOf(rig.card), std::vector{CardEntry::UnblockPin});
+    EXPECT_EQ(rig.readsAfterASteps, 1);
     EXPECT_EQ(verdict.prompt.pinLabel, "Signature PIN");
     EXPECT_EQ(verdict.prompt.retriesLeft, std::optional<std::uint32_t>{3});
-    EXPECT_EQ(rig.listingAsked, 0);
-}
-
-TEST(KeyUsePreparation, PromptCarriesNoCountOfTriesUnderSecureMessaging)
-{
-    Rig rig{Scenarios::operationalPinActiveKey()};
-    rig.card.plugin().script.readsStateUnderSecureMessaging = true;
-    rig.firstRead = readUnderTheRules(rig.card);
-
-    const auto verdict = rig.prepare();
-
-    ASSERT_EQ(verdict.end, KeyUseEnd::Ready);
-    EXPECT_EQ(verdict.prompt.retriesLeft, std::nullopt);
-    EXPECT_EQ(verdict.prompt.retriesMax, std::nullopt);
-
-    Rig plain{Scenarios::operationalPinActiveKey()};
-    const auto outside = plain.prepare();
-    ASSERT_EQ(outside.end, KeyUseEnd::Ready);
-    EXPECT_EQ(outside.prompt.retriesLeft, std::optional<std::uint32_t>{3});
 }
 
 TEST(KeyUsePreparation, CardIsReadAgainAfterEachPreparationStep)

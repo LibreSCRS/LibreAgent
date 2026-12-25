@@ -7,13 +7,12 @@
 //     means the agent prompter is the only PIN sink; the Pkcs11_1 wire has NO pin
 //     arg, so no PIN byte can cross — asserted structurally + by inspecting the
 //     bytes the fake agent received);
-//   - PSS / ECDSA / hash-RSA-combo mechanisms are rejected with
-//     CKR_MECHANISM_INVALID (the module is libcrypto-free: it cannot hash, so it
-//     never honours CKM_SHAxxx_RSA_PKCS — only raw CKM_RSA_PKCS);
+//   - mechanisms the token does not advertise (RSA-PSS without the
+//     capability, ECDSA for an RSA key, the SHA-384 and SHA-512 RSA
+//     combinations) are rejected with CKR_MECHANISM_INVALID;
 //   - private keys report CKA_EXTRACTABLE = CK_FALSE (and CKA_SENSITIVE = TRUE);
-//   - a NAM (Can) hash-on-card token advertises CKM_SHA256_RSA_PKCS sign
-//     (CKA_SIGN) but no decrypt (CKA_DECRYPT off, no decrypt mechanism), so
-//     C_DecryptInit is rejected.
+//   - a key whose record says the card does not decipher with it carries no
+//     CKA_DECRYPT, and C_DecryptInit is rejected.
 
 #include "SocketFixture.h"
 
@@ -137,12 +136,10 @@ TEST(Security, SignInitRejectsPss)
     EXPECT_EQ(m.fn->C_SignInit(session, &sha256pss, key), CKR_MECHANISM_INVALID);
 }
 
-TEST(Security, SignInitRejectsWithdrawnHashRsaCombos)
+TEST(Security, SignInitRejectsHashRsaCombosTheAgentDoesNotRun)
 {
-    // The libcrypto-free module cannot compute a digest, so the combined
-    // CKM_SHAxxx_RSA_PKCS mechanisms are NOT advertised and C_SignInit rejects
-    // them with CKR_MECHANISM_INVALID — only raw CKM_RSA_PKCS (caller-supplied
-    // DigestInfo) is honoured.
+    // The module computes no digest: it offers the two PKCS#1 v1.5 forms the
+    // agent runs, the caller's block and the SHA-256 message, and no other.
     SocketFixture agent;
     LoadedModule m;
     ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
@@ -152,7 +149,7 @@ TEST(Security, SignInitRejectsWithdrawnHashRsaCombos)
     CK_OBJECT_HANDLE key = findPrivateKey(m.fn, session);
     ASSERT_NE(key, CK_INVALID_HANDLE);
 
-    for (CK_MECHANISM_TYPE combo : {CKM_SHA256_RSA_PKCS, CKM_SHA384_RSA_PKCS, CKM_SHA512_RSA_PKCS}) {
+    for (CK_MECHANISM_TYPE combo : {CKM_SHA384_RSA_PKCS, CKM_SHA512_RSA_PKCS}) {
         CK_MECHANISM mech{combo, nullptr, 0};
         EXPECT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_MECHANISM_INVALID) << "combo=" << combo;
     }
@@ -196,25 +193,12 @@ TEST(Security, PrivateKeyIsNotExtractableAndIsSensitive)
     EXPECT_EQ(sensitive, CK_TRUE) << "private key must be sensitive";
 }
 
-TEST(Security, NamTokenGatesDecryptButAllowsHashOnCardSign)
+TEST(Security, AKeyThatDoesNotDecipherIsRefusedBeforeTheAgentIsAsked)
 {
-    // Can (NAM / IAS-ECC SSCD) card: sign IS allowed, but ONLY on-card
-    // (CKM_SHA256_RSA_PKCS, sign-only — the card hashes the raw message). The
-    // key carries CKA_SIGN but NOT CKA_DECRYPT (decrypt stays gated — the pkcs15
-    // plugin has no decipher primitive). The DigestInfo CKM_RSA_PKCS mechanism
-    // is not advertised (the card rejects a caller-built DigestInfo), so both
-    // C_DecryptInit and a CKM_RSA_PKCS C_SignInit fail CKR_MECHANISM_INVALID.
-    SocketFixture agent(true, "Can");
+    SocketFixture agent(true, "Can", [](FakeSocketAgent& f) { f.setDeciphers(kCertId, false); });
     LoadedModule m;
     ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
     CK_SLOT_ID slot = firstPresentSlot(m.fn);
-
-    CK_MECHANISM_TYPE mechs[8];
-    CK_ULONG n = 8;
-    ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &n), CKR_OK);
-    ASSERT_EQ(n, 1u) << "hash-on-card token advertises exactly CKM_SHA256_RSA_PKCS";
-    EXPECT_EQ(mechs[0], CKM_SHA256_RSA_PKCS);
-
     CK_SESSION_HANDLE session = 0;
     ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
     CK_OBJECT_HANDLE key = findPrivateKey(m.fn, session);
@@ -224,15 +208,12 @@ TEST(Security, NamTokenGatesDecryptButAllowsHashOnCardSign)
     CK_BBOOL canDecrypt = CK_TRUE;
     CK_ATTRIBUTE attrs[] = {{CKA_SIGN, &canSign, sizeof(canSign)}, {CKA_DECRYPT, &canDecrypt, sizeof(canDecrypt)}};
     ASSERT_EQ(m.fn->C_GetAttributeValue(session, key, attrs, 2), CKR_OK);
-    EXPECT_EQ(canSign, CK_TRUE) << "NAM signs on-card";
-    EXPECT_EQ(canDecrypt, CK_FALSE) << "NAM decrypt stays gated";
+    EXPECT_EQ(canSign, CK_TRUE);
+    EXPECT_EQ(canDecrypt, CK_FALSE);
 
-    // Decrypt is gated; the DigestInfo sign mechanism is not advertised. A failed
-    // C_SignInit leaves no active op, so assert the rejections, then acceptance.
     CK_MECHANISM dmech{CKM_RSA_PKCS, nullptr, 0};
-    EXPECT_EQ(m.fn->C_DecryptInit(session, &dmech, key), CKR_MECHANISM_INVALID);
-    CK_MECHANISM rawSign{CKM_RSA_PKCS, nullptr, 0};
-    EXPECT_EQ(m.fn->C_SignInit(session, &rawSign, key), CKR_MECHANISM_INVALID);
+    EXPECT_EQ(m.fn->C_DecryptInit(session, &dmech, key), CKR_KEY_FUNCTION_NOT_PERMITTED);
+    // A failed init leaves no operation behind.
     CK_MECHANISM shaSign{CKM_SHA256_RSA_PKCS, nullptr, 0};
     EXPECT_EQ(m.fn->C_SignInit(session, &shaSign, key), CKR_OK);
 }

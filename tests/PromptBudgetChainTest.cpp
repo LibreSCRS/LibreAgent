@@ -12,13 +12,11 @@
 // quietly outliving whatever transport carries its prompts.
 //
 // The chains one request can run:
-//   - without secure messaging, two preparation steps and then the PIN (or a
-//     notice in its place): change + change + PIN;
-//   - under secure messaging, an operation: the channel secret, CAN or MRZ,
-//     and then the PIN or a notice -- no preparation step is offered there;
-//   - under secure messaging, an explicit change: the channel secret and the
-//     change. Nothing on that path refuses an MRZ, so MRZ + change is the
-//     longest chain and sets the budget.
+//   - an operation: two preparation steps and then the PIN (or a notice in
+//     its place), after the channel secret, CAN or MRZ, on a card that asks
+//     for one: MRZ + change + change + PIN is the longest chain and sets the
+//     budget;
+//   - an explicit step: the channel secret, if any, and the step.
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/backend/PrompterWire.h>
@@ -567,7 +565,6 @@ std::vector<PromptKind> runExplicitChangeSeam(RecordingPrompter& prompter, Libre
     record.kind = "user";
     record.state = "operational";
     record.canChange = true;
-    record.pinPluginId = "one-changeable-pin";
     CredentialSnapshot snapshot;
     snapshot.records.push_back(std::move(record));
     snapshot.version = 1;
@@ -704,9 +701,9 @@ TEST(PromptBudgetChain, TheThreeSeamsRaiseExactlyTheseDialogs)
     EXPECT_LE(chainCost(prompter.chain), 3 * kMaxSequentialPromptBudget) << "three requests, three budgets";
 }
 
-// Without secure messaging a request runs at most two preparation steps and
-// then asks for the PIN -- or, when it cannot go on, shows a notice in its
-// place. Both endings occur, driven through the signature's own seam, and fit.
+// A request runs at most two preparation steps and then asks for the PIN -- or,
+// when it cannot go on, shows a notice in its place. Both endings occur, driven
+// through the signature's own seam, and fit.
 TEST(PromptBudgetChain, TwoPreparationStepsThenPinFitTheBudget)
 {
     RecordingPrompter prompter;
@@ -730,27 +727,19 @@ TEST(PromptBudgetChain, TwoPreparationStepsThenPinFitTheBudget)
     EXPECT_LE(chainCost(thenNotice), kMaxSequentialPromptBudget);
 }
 
-// Under secure messaging no step is offered: the MRZ, then the PIN or a notice
-// in its place. MRZ + two steps + PIN (720 s) would not fit, and cannot occur.
-TEST(PromptBudgetChain, MrzThenTwoPreparationStepsThenPinCannotOccur)
+// The longest chain a request can raise: the channel's MRZ, two steps and the
+// PIN. The budget is exactly that long, and no third step is ever offered.
+TEST(PromptBudgetChain, MrzThenTwoPreparationStepsThenPinIsTheWholeBudget)
 {
     RecordingPrompter prompter;
     scriptUnblockThenChange(prompter);
     auto card = unblockThenChange();
-    // A plugin that would read the state even under the channel: no step
-    // comes of it.
-    card.plugin().script.readsStateUnderSecureMessaging = true;
     ChannelOnFirstReadCardViews cardViews;
     const auto chain = runPreparedSignSeam(prompter, card, cardViews);
 
-    ASSERT_FALSE(chain.empty());
-    EXPECT_EQ(chain.front(), PromptKind::Mrz);
-    EXPECT_EQ(chain, (std::vector<PromptKind>{PromptKind::Mrz, PromptKind::Pin}))
-        << "the MRZ, then the PIN as usual: no state is judged and no step offered under secure messaging";
-    EXPECT_LE(chainCost(chain), kMaxSequentialPromptBudget);
-    EXPECT_GT(deadlineFor(PromptKind::Mrz) + 2 * deadlineFor(PromptKind::ChangePin) + deadlineFor(PromptKind::Pin),
-              kMaxSequentialPromptBudget)
-        << "the chain that cannot occur would not fit";
+    EXPECT_EQ(chain, (std::vector<PromptKind>{PromptKind::Mrz, PromptKind::ChangePin, PromptKind::ChangePin,
+                                              PromptKind::Pin}));
+    EXPECT_EQ(chainCost(chain), kMaxSequentialPromptBudget);
 }
 
 // Under secure messaging the channel secret may be the MRZ; the signature that
@@ -779,7 +768,7 @@ TEST(PromptBudgetChain, CanThenExplicitChangeFitsTheBudget)
 
 // The explicit change serves its channel secret through the read provider,
 // and that provider serves an MRZ as readily as a CAN: nothing on the path
-// refuses it. So MRZ + change can occur, and it is the longest chain of all.
+// refuses it. So MRZ + change can occur, and it has to fit.
 TEST(PromptBudgetChain, ExplicitChangeAfterMrzIsWithinTheBudgetOrCannotOccur)
 {
     RecordingPrompter prompter;
@@ -789,17 +778,16 @@ TEST(PromptBudgetChain, ExplicitChangeAfterMrzIsWithinTheBudgetOrCannotOccur)
         << "the chain occurs; were it refused, this case would assert that instead";
     EXPECT_EQ(chainCost(chain), std::chrono::milliseconds{480'000});
     EXPECT_LE(chainCost(chain), kMaxSequentialPromptBudget);
-    EXPECT_EQ(kMaxSequentialPromptBudget, chainCost(chain)) << "the longest chain that can occur sets the budget";
 }
 
-// The bound is not vacuous: a third preparation step does not fit, which is
-// why a request that would need one ends with the notice instead. A card that
-// needs three -- blocked, in transport underneath, its key activation failing
-// once -- gets two and the notice.
+// The bound is not vacuous: a third preparation step after the channel's
+// secret does not fit, which is why a request that would need one ends with the
+// notice instead. A card that needs three -- blocked, in transport underneath,
+// its key activation failing once -- gets two and the notice.
 TEST(PromptBudgetChain, ThreePreparationStepsDoNotFit)
 {
-    const std::vector<PromptKind> three{PromptKind::ChangePin, PromptKind::ChangePin, PromptKind::ChangePin,
-                                        PromptKind::Pin};
+    const std::vector<PromptKind> three{PromptKind::Mrz, PromptKind::ChangePin, PromptKind::ChangePin,
+                                        PromptKind::ChangePin, PromptKind::Pin};
     EXPECT_GT(chainCost(three), kMaxSequentialPromptBudget);
 
     RecordingPrompter prompter;

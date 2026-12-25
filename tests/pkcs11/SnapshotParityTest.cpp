@@ -50,6 +50,7 @@ struct CardFacts
     /// certId's bytes unless told otherwise; the same bytes here.
     std::vector<std::uint8_t> keyId{'c', 'e', 'r', 't', 'i', 'd', '-', '1'};
     bool signingCapable = true;
+    bool canDecipher = true;         ///< the key record's
     bool canDerive = false;          ///< the key record's
     bool alwaysAuthenticate = false; ///< the key record's
     bool canSignPss = false;         ///< the agent's word, before any transport's rule
@@ -64,9 +65,7 @@ struct CardFacts
 /// in the other repository and links a bus this tree does not have.
 P::AgentSnapshot busSnapshot(const CardFacts& facts)
 {
-    const bool canDriveSigning = (facts.preAuth == W::PreReadAuth::None || facts.preAuth == W::PreReadAuth::Can);
-    const bool canDriveDecrypt = (facts.preAuth == W::PreReadAuth::None);
-    const bool hashesOnCard = (facts.preAuth == W::PreReadAuth::Can);
+    const bool canDrive = (facts.preAuth == W::PreReadAuth::None || facts.preAuth == W::PreReadAuth::Can);
     const bool keyUsagePermitsDecrypt = (facts.keyUsageBits & ((1U << 2) | (1U << 3))) != 0;
     const bool isRsa = facts.keyType == LibreSCRS::Agent::KeyType::Rsa;
 
@@ -95,10 +94,9 @@ P::AgentSnapshot busSnapshot(const CardFacts& facts)
         ce.label = "certid-1";
         ce.ckaId = facts.keyId;
         ce.keyBits = facts.keyBits;
-        ce.canSign = ce.signingCapable && canDriveSigning;
-        ce.canDecrypt = isRsa && canDriveDecrypt && keyUsagePermitsDecrypt;
-        ce.signsHashOnCard = isRsa && hashesOnCard;
-        ce.canSignPss = isRsa && facts.canSignPss && ce.canSign && !ce.signsHashOnCard;
+        ce.canSign = ce.signingCapable && canDrive;
+        ce.canDecrypt = isRsa && canDrive && facts.canDecipher && keyUsagePermitsDecrypt;
+        ce.canSignPss = isRsa && facts.canSignPss && ce.canSign;
         reader.certs.push_back(std::move(ce));
     }
 
@@ -115,6 +113,7 @@ P::AgentSnapshot socketSnapshot(const CardFacts& facts)
     fake.addCert("c1", "certid-1", facts.signingCapable, facts.keyUsageBits);
     fake.setKeyFacts("certid-1", facts.keyId, facts.keyType, facts.keyBits, facts.canDerive);
     fake.setSignsRsaPss("certid-1", facts.canSignPss);
+    fake.setDeciphers("certid-1", facts.canDecipher);
     fake.setAlwaysAuthenticate("certid-1", facts.alwaysAuthenticate);
     fake.setCertKeyFacts("certid-1", T::CertKeyFacts{.canDerive = facts.certInfoCanDerive,
                                                      .alwaysAuthenticate = facts.certInfoAlwaysAuthenticate});
@@ -172,35 +171,32 @@ TEST(SnapshotParity, ACardTheAgentCannotDriveAdvertisesNoMechanismOnEitherPath)
     EXPECT_TRUE(model.slots[0].mechanisms.empty());
 }
 
-TEST(SnapshotParity, HashOnCardAdvertisesSha256RsaPkcsOnEitherPath)
+// The same key behind a CAN is the same key: both transports offer it exactly
+// as they offer it on a card that asks for nothing.
+TEST(SnapshotParity, AKeyBehindTheCanIsOfferedLikeAnyOtherOnEitherPath)
 {
-    const CardFacts facts{W::PreReadAuth::Can, kKeyEncipherment};
-    const auto sock = socketSnapshot(facts);
-    expectSameModel(busSnapshot(facts), sock);
-    const auto model = P::ObjectModel::build(sock);
+    CardFacts plain{W::PreReadAuth::None, kKeyEncipherment};
+    plain.canSignPss = true;
+    CardFacts behindTheCan = plain;
+    behindTheCan.preAuth = W::PreReadAuth::Can;
+    const auto socket = socketSnapshot(behindTheCan);
+    expectSameModel(busSnapshot(behindTheCan), socket);
+    expectSameModel(socketSnapshot(plain), socket);
+    const auto model = P::ObjectModel::build(socket);
     ASSERT_EQ(model.slots.size(), 1U);
-    EXPECT_NE(std::find(model.slots[0].mechanisms.begin(), model.slots[0].mechanisms.end(),
-                        static_cast<CK_MECHANISM_TYPE>(CKM_SHA256_RSA_PKCS)),
-              model.slots[0].mechanisms.end());
+    EXPECT_EQ(model.slots[0].mechanisms,
+              (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_SHA256_RSA_PKCS, CKM_RSA_PKCS_PSS}));
 }
 
-TEST(SnapshotParity, DecryptStaysGatedToPreAuthNoneOnEitherPath)
+TEST(SnapshotParity, DecryptionNeedsTheKeyUsageAndTheKeyRecordOnEitherPath)
 {
-    // Two halves of one gate: the credential family AND the key-usage bit.
-    // Either alone would let a token offer decryption it cannot perform.
-    const CardFacts noBit{W::PreReadAuth::None, 0};
-    expectSameModel(busSnapshot(noBit), socketSnapshot(noBit));
-    {
-        const auto model = P::ObjectModel::build(socketSnapshot(noBit));
-        ASSERT_EQ(model.slots.size(), 1U);
-        for (const auto& o : model.slots[0].objects)
-            EXPECT_FALSE(o.decrypt);
-    }
-
-    const CardFacts hashOnCard{W::PreReadAuth::Can, kKeyEncipherment};
-    expectSameModel(busSnapshot(hashOnCard), socketSnapshot(hashOnCard));
-    {
-        const auto model = P::ObjectModel::build(socketSnapshot(hashOnCard));
+    // Either alone would let a token offer a decryption it cannot perform.
+    CardFacts notDeciphering{W::PreReadAuth::None, kKeyEncipherment};
+    notDeciphering.canDecipher = false;
+    for (const CardFacts& facts : {CardFacts{W::PreReadAuth::None, 0}, notDeciphering}) {
+        const auto socket = socketSnapshot(facts);
+        expectSameModel(busSnapshot(facts), socket);
+        const auto model = P::ObjectModel::build(socket);
         ASSERT_EQ(model.slots.size(), 1U);
         for (const auto& o : model.slots[0].objects)
             EXPECT_FALSE(o.decrypt);
@@ -220,8 +216,7 @@ TEST(SnapshotParity, AnEcKeyProducesTheSameModelOnEitherPath)
     ASSERT_EQ(model.slots.size(), 1U);
     const auto& mechs = model.slots[0].mechanisms;
     EXPECT_NE(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_ECDSA)), mechs.end());
-    EXPECT_EQ(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_SHA256_RSA_PKCS)), mechs.end())
-        << "hash-on-card is an RSA family choice";
+    EXPECT_EQ(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_SHA256_RSA_PKCS)), mechs.end());
     for (const auto& o : model.slots[0].objects)
         EXPECT_FALSE(o.decrypt) << "an EC key never decrypts";
 }
@@ -244,28 +239,6 @@ TEST(SnapshotParity, ADeriveOnlyKeyProducesTheSameModelOnEitherPath)
     const auto& mechs = model.slots[0].mechanisms;
     EXPECT_NE(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_ECDH1_DERIVE)), mechs.end());
     EXPECT_EQ(std::find(mechs.begin(), mechs.end(), static_cast<CK_MECHANISM_TYPE>(CKM_ECDSA)), mechs.end());
-}
-
-// A key the agent signs RSA-PSS with offers the mechanism on both transports,
-// and a card that hashes the message offers it on neither, whatever the agent
-// said about the key.
-TEST(SnapshotParity, AnRsaPssKeyOffersTheSameMechanismsOnBothTransports)
-{
-    CardFacts facts{W::PreReadAuth::None, kKeyEncipherment};
-    facts.canSignPss = true;
-    const auto socket = socketSnapshot(facts);
-    expectSameModel(busSnapshot(facts), socket);
-    const auto model = P::ObjectModel::build(socket);
-    ASSERT_EQ(model.slots.size(), 1u);
-    EXPECT_EQ(model.slots[0].mechanisms, (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_RSA_PKCS_PSS}));
-
-    CardFacts hashing{W::PreReadAuth::Can, kKeyEncipherment};
-    hashing.canSignPss = true;
-    const auto hashingSocket = socketSnapshot(hashing);
-    expectSameModel(busSnapshot(hashing), hashingSocket);
-    const auto hashingModel = P::ObjectModel::build(hashingSocket);
-    ASSERT_EQ(hashingModel.slots.size(), 1u);
-    EXPECT_EQ(hashingModel.slots[0].mechanisms, (std::vector<CK_MECHANISM_TYPE>{CKM_SHA256_RSA_PKCS}));
 }
 
 // Whether the agent derives with a key and whether the card asks the PIN before

@@ -280,7 +280,6 @@ SignFlow::Result SignFlow::run()
                 .requester = requester,
                 .artifact = std::string{Artifact::kSignature},
                 .token = m_deps.token,
-                .underSecureMessaging = false,
                 .readAgain = [&] { return m_deps.cardViews.read(session, candidates, provider, m_deps.token); },
                 .forgetDeposit =
                     [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(candidates, *session, pin); },
@@ -291,7 +290,6 @@ SignFlow::Result SignFlow::run()
             .mayManageCredentials = m_deps.mayManageCredentials,
             .chargeRequest = {},
             .operationActivatesTheKey = false,
-            .listing = m_deps.listing,
         }};
         auto verdict = preparation.prepare(view);
         if (preparation.reachedCard() && m_deps.cardChanged) {

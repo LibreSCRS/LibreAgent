@@ -5,11 +5,11 @@
 #include "util/KeyIdentityPrefix.h"
 #include <LibreSCRS/Agent/OperationPhase.h>
 #include <LibreSCRS/Agent/backend/PrompterWire.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 
-#include <algorithm>
 #include <utility>
 
 namespace LibreSCRS::Agent::Operations {
@@ -19,7 +19,6 @@ namespace {
 using LibreSCRS::Plugin::KeyProtection;
 using LibreSCRS::Plugin::PinRecovery;
 using LibreSCRS::Plugin::PinState;
-using LibreSCRS::Plugin::UnblockStyle;
 using LibreSCRS::PrompterWire::NoticeKind;
 
 // What one read says of the operation's key and its PIN.
@@ -55,25 +54,13 @@ Facts factsOf(const CardView& view, ResolvedKey key)
     return f;
 }
 
-// Whether the code that unblocks the key's PIN is found, is not blocked and
-// still has a use.
-bool pukUsable(const Facts& f)
+// Whether the holder can unblock the key's PIN here.
+bool canUnblock(const Facts& f)
 {
-    return f.puk && f.puk->record.state != PinState::Blocked &&
-           !(f.puk->record.usesLeft && *f.puk->record.usesLeft <= 0);
+    return unblockOffered(f.pin->record, f.puk ? &f.puk->record : nullptr);
 }
 
-// Whether the holder can unblock the key's PIN here: with a usable code, in a
-// way the card says.
-bool unblockable(const Facts& f)
-{
-    const auto& pin = f.pin->record;
-    return pin.recovery == PinRecovery::HolderViaPuk && pin.unblockable && pin.unblockedBy &&
-           pin.unblockStyle != UnblockStyle::Unknown && pukUsable(f);
-}
-
-KeyUsePrompt promptOf(const Facts& f, bool underSecureMessaging,
-                      const std::function<std::optional<CredentialSnapshot>()>& listing)
+KeyUsePrompt promptOf(const Facts& f)
 {
     KeyUsePrompt p;
     p.keyLabel = f.stepKey.label;
@@ -85,49 +72,18 @@ KeyUsePrompt promptOf(const Facts& f, bool underSecureMessaging,
         p.pinLabel = pin.label;
         p.minLength = promptBound(pin.minLength);
         p.maxLength = promptBound(pin.maxLength);
-        // A count of tries is shown only as the card was read now; under the
-        // rules of secure messaging nothing was.
-        if (!underSecureMessaging) {
-            p.retriesLeft = promptCount(pin.retriesLeft);
-            p.retriesMax = promptCount(pin.retriesMax);
-        }
+        p.retriesLeft = promptCount(pin.retriesLeft);
+        p.retriesMax = promptCount(pin.retriesMax);
         if (p.cardLabel.empty()) {
             p.cardLabel = f.pin->holderName;
         }
     } else if (f.key.record.pin) {
         p.pinId = pinIdText(*f.key.record.pin).value_or(std::string{});
-        // Under the rules of secure messaging the read lists no PIN: the
-        // dialog names it as the card's listing did. A count of tries there
-        // is from another session and is never shown.
-        const auto snapshot = underSecureMessaging && listing ? listing() : std::nullopt;
-        if (const CredentialRecord* record = listedRecordOf(snapshot, *f.key.record.pin, f.key.record.id)) {
-            const StepPin listed = stepPinFromListing(*record, nullptr);
-            p.pinKind = detail::credentialKindToken(listed.record.kind);
-            p.pinLabel = listed.record.label;
-            p.minLength = promptBound(listed.record.minLength);
-            p.maxLength = promptBound(listed.record.maxLength);
-        }
     }
     return p;
 }
 
 } // namespace
-
-const CredentialRecord* listedRecordOf(const std::optional<CredentialSnapshot>& listing,
-                                       const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::KeyId& key)
-{
-    if (!listing) {
-        return nullptr;
-    }
-    const auto names = [&](const CredentialRecord& record) {
-        return record.pin == pin && std::ranges::find(record.protects, key.bytes) != record.protects.end();
-    };
-    const auto found = std::ranges::find_if(listing->records, names);
-    if (found == listing->records.end() || std::ranges::count_if(listing->records, names) > 1) {
-        return nullptr;
-    }
-    return &*found;
-}
 
 KeyUseMessage keyUseMessage(NoticeKind kind)
 {
@@ -175,13 +131,8 @@ bool KeyUsePreparation::charge()
     return *m_charged;
 }
 
-bool KeyUsePreparation::mayTake(Row row, const CardView& view)
+bool KeyUsePreparation::mayTake(Row row)
 {
-    // The rules of secure messaging come from the read, not from the session:
-    // they hold for a card that asks for a channel that never came up.
-    if (view.underSecureMessagingRules()) {
-        return false;
-    }
     const unsigned bit = 1U << static_cast<unsigned>(row);
     if (m_steps >= 2 || (m_fired & bit) != 0) {
         return false;
@@ -200,8 +151,8 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
         verdict.view = view;
         return std::move(verdict);
     };
-    const auto ready = [&](Facts f, bool underSecureMessaging) -> KeyUseVerdict {
-        verdict.prompt = promptOf(f, underSecureMessaging, m_deps.listing);
+    const auto ready = [&](Facts f) -> KeyUseVerdict {
+        verdict.prompt = promptOf(f);
         verdict.key = std::move(f.key);
         return ended(KeyUseEnd::Ready);
     };
@@ -240,9 +191,10 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
             kind = NoticeKind::PinBlocked;
             end = KeyUseEnd::PinBlocked;
             // The PUK is named as the way out only while it can still be one.
-            opts.recovery = f.pin->record.recovery == PinRecovery::HolderViaPuk && !pukUsable(f)
-                                ? detail::recoveryToken(PinRecovery::Unknown)
-                                : detail::recoveryToken(f.pin->record.recovery);
+            opts.recovery =
+                f.pin->record.recovery == PinRecovery::HolderViaPuk && !(f.puk && unblockingCodeUsable(f.puk->record))
+                    ? detail::recoveryToken(PinRecovery::Unknown)
+                    : detail::recoveryToken(f.pin->record.recovery);
             // A blocked code has its own word on what to do.
             if (f.puk && f.puk->record.state == PinState::Blocked && f.puk->record.blockedGuidance) {
                 guide(f.puk->record.blockedGuidance);
@@ -282,16 +234,13 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
             verdict.refusal = key.error();
             return ended(KeyUseEnd::KeyRefused);
         }
-        const bool underSecureMessaging = view->underSecureMessagingRules();
         // An unblock the view has not judged for the key's PIN is asked of the
         // plugin after it, by the rule the listing and every step the client
         // asks for go by; the request is then judged on what that adds.
-        if (!underSecureMessaging) {
-            auto supplemented = withSupplements(view, m_deps.steps.session, m_deps.steps.token, key->record.id);
-            if (supplemented != view) {
-                view = std::move(supplemented);
-                continue;
-            }
+        if (auto supplemented = withSupplements(view, m_deps.steps.session, m_deps.steps.token, key->record.id);
+            supplemented != view) {
+            view = std::move(supplemented);
+            continue;
         }
         Facts f = factsOf(*view, std::move(*key));
 
@@ -300,7 +249,7 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
         const auto& k = f.key.record;
         const PinState state = f.pin ? f.pin->record.state : PinState::Unknown;
         if (state == PinState::Blocked) {
-            row = unblockable(f) ? Row::Unblock : Row::Blocked;
+            row = canUnblock(f) ? Row::Unblock : Row::Blocked;
         } else if (state == PinState::NeedsChange) {
             row = f.pin->record.canChange ? Row::Change : Row::NeedsChange;
         } else if (state == PinState::Transport) {
@@ -311,7 +260,7 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
 
         switch (row) {
         case Row::Use:
-            return ready(std::move(f), underSecureMessaging);
+            return ready(std::move(f));
         case Row::Blocked:
         case Row::NeedsChange:
         case Row::Transport:
@@ -319,7 +268,7 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
             return notice(row, f);
         case Row::ActivateKey:
             if (m_deps.operationActivatesTheKey) {
-                return ready(std::move(f), underSecureMessaging);
+                return ready(std::move(f));
             }
             break;
         case Row::Unblock:
@@ -334,7 +283,7 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
         if (!charge()) {
             return ended(KeyUseEnd::RateLimited);
         }
-        if (!mayTake(row, *view)) {
+        if (!mayTake(row)) {
             return notice(row, f);
         }
 
@@ -343,7 +292,6 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
         // on next.
         std::shared_ptr<const CardView> reread;
         PinStepEnv env = m_deps.steps;
-        env.underSecureMessaging = false;
         // Every dialog of the step names the key the operation is for.
         env.keyLabel = f.stepKey.label;
         env.readAgain = [&]() -> std::shared_ptr<const CardView> {
@@ -394,16 +342,6 @@ KeyUseVerdict KeyUsePreparation::prepare(std::shared_ptr<const CardView> view)
         if (outcome == CredentialOutcome::Ok && (row == Row::ActivateKey || (row == Row::Activate && withKey))) {
             verdict.keyActivated = true;
             verdict.step = step.result;
-        }
-        if (m_deps.steps.session.carriesSecureMessaging()) {
-            // The card raised its channel in the step: nothing is read under
-            // it. The key is the one the step was taken for; its PIN is asked
-            // for with nothing the card has not been read for.
-            if (outcome != CredentialOutcome::Ok) {
-                verdict.step = step.result;
-                return ended(KeyUseEnd::StepFailed);
-            }
-            return ready(std::move(f), /*underSecureMessaging=*/true);
         }
         if (!reread && m_deps.steps.readAgain) {
             reread = m_deps.steps.readAgain();

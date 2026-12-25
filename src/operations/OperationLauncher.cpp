@@ -65,11 +65,6 @@ std::function<bool()> OperationLauncher::mutationUnitFor(const OperationTarget& 
     return [&core = m_core, caller = target.caller] { return core.rateLimiter().allow(caller); };
 }
 
-std::function<std::optional<CredentialSnapshot>()> OperationLauncher::listingFor(const std::string& cardKey) const
-{
-    return [&core = m_core, cardKey] { return core.credentialSnapshotCache().get(cardKey); };
-}
-
 std::function<void()> OperationLauncher::cardChangedFor(const std::string& cardKey) const
 {
     return [&core = m_core, cardKey] {
@@ -300,7 +295,6 @@ SignOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, const 
             PublishedRefusalGeneration{m_core.credentialCache().refusalGenerationFor(target.card.cardKey)},
         .mayManageCredentials = manageGateFor(target),
         .cardChanged = cardChangedFor(target.card.cardKey),
-        .listing = listingFor(target.card.cardKey),
     };
 }
 
@@ -324,7 +318,6 @@ SignBatchOperation::Deps OperationLauncher::depsFor(CardSessionHolder* holder, c
             PublishedRefusalGeneration{m_core.credentialCache().refusalGenerationFor(target.card.cardKey)},
         .mayManageCredentials = manageGateFor(target),
         .cardChanged = cardChangedFor(target.card.cardKey),
-        .listing = listingFor(target.card.cardKey),
     };
 }
 

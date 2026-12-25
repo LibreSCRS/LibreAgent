@@ -73,14 +73,11 @@ struct RawCryptoResult
 //                   that did not resolve: not listed, offered with no key, or
 //                   read differently by two plugins -- PKCS#11 has no
 //                   "ambiguous key" answer);
-//   NotSupported -- a decryption the certificate's keyUsage forbids, or a
-//                   mechanism this agent does not run;
+//   NotSupported -- a decryption the certificate's keyUsage forbids or the
+//                   key's record says the card does not do, or a mechanism
+//                   this agent does not run;
 //   InvalidInput -- a mechanism of the other family for the key (ECDSA on RSA,
-//                   RSA on EC, a decryption with an EC key), a caller-built
-//                   RSA-PKCS block for a key on a card that asks for an access
-//                   number before a read (asked of the plugin that runs the
-//                   operation), which hashes the message itself, a message to
-//                   hash on the card for any other RSA key, an input of the
+//                   RSA on EC, a decryption with an EC key), an input of the
 //                   wrong length
 //                   (ECDSA: 32/48/64; RSA-PKCS sign: 1..k-11;
 //                   SHA256-RSA-PKCS: not empty; RSA-PKCS decrypt: exactly k;
@@ -91,11 +88,12 @@ struct RawCryptoResult
 //                   (derive) a peer point that is not 1 + 2*ceil(bits/8) bytes,
 //                   not uncompressed or not on the key's curve, or a key the
 //                   plugin does not derive with.
+// An RSA key is given both PKCS#1 v1.5 forms, the block and the message:
+// whether its card signs the one named is the card's answer, after the PIN.
 // No PIN is asked for or presented, the key is not used and the card is not
 // read.
 [[nodiscard]] RawCryptoStatus preflight(const ResolvedKey& key, Mechanism mechanism,
-                                        std::span<const std::uint8_t> input,
-                                        LibreSCRS::SmartCard::CardSession& session);
+                                        std::span<const std::uint8_t> input);
 
 // Raw on-card operations with a key preflight() passed. The caller never supplies the
 // PIN: @p pin is the eSign secret RawCryptoFlow collected from the agent prompter
@@ -117,11 +115,11 @@ struct RawCryptoResult
 // null @p pin returns ConsentRequired without using the key, and a deposited
 // PIN is erased (only the PIN; the CAN stays) when the operation ends, on
 // every way out. For an ordinary key the deposited PIN stays in the plugin's
-// session-keyed storage after a successful operation (the hash-on-card family
-// signs only with it) and is erased by any failure — also a refusal of a PIN
-// kept from an earlier operation — by a successful PIN change
-// (eraseDepositedPin) and when the holder ends the session's use
-// (clearCredentials: card removal, idle close, demote into the power hold).
+// session-keyed storage after a successful operation (a plugin may sign only
+// with it) and is erased by any failure — also a refusal of a PIN kept from an
+// earlier operation — by a successful PIN change (eraseDepositedPin) and when
+// the holder ends the session's use (clearCredentials: card removal, idle
+// close, demote into the power hold).
 // The lease decides who may use it: a null @p pin on an ordinary key means
 // "already verified this lease; sign directly". An empty @p pin is refused as
 // AuthFailed before the key is used: handed to the plugin it would erase the
@@ -130,11 +128,12 @@ struct RawCryptoResult
 
 // Raw on-card SIGN with the key @p key that passed preflight(), running exactly
 // @p mechanism: RsaPkcs1Sign -> SignMechanism::RSA_PKCS (the caller's complete
-// block), Sha256RsaPkcs1Sign -> RSA_SHA256 (the raw message, hashed on the
-// card), EcdsaSign -> ECDSA_SHA256/384/512 by the digest's length (answered as
-// r||s), RsaPssSha256/384/512Sign -> RSA_PSS_SHA256/384/512 (the digest of that
-// hash; the plugin pads the block). A plugin that lacks the mechanism answers
-// NotSupported; nothing else is tried. Consent and PIN lifetime as described above.
+// block), Sha256RsaPkcs1Sign -> RSA_SHA256 (the message, hashed by the plugin
+// or the card), EcdsaSign -> ECDSA_SHA256/384/512 by the digest's length
+// (answered as r||s), RsaPssSha256/384/512Sign -> RSA_PSS_SHA256/384/512 (the
+// digest of that hash; the plugin pads the block). A plugin that lacks the
+// mechanism answers NotSupported; nothing else is tried. Consent and PIN
+// lifetime as described above.
 //
 // A signature leaves only after the agent checked it itself: the key record's
 // public key must have the identity the request named (@p named, as the

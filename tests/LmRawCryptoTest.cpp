@@ -207,6 +207,7 @@ struct KeyedCert : LibreSCRS::Plugin::CertificateData
     bool alwaysAuthenticate = false;
     bool canSignPss = false;
     bool canDerive = false;
+    bool canDecipher = true;
     // Empty: a key the card runs without a PIN.
     std::optional<LibreSCRS::Plugin::PinId> pin = kKeyPin;
     // false, with no `pin`: the card does not say how the key is protected.
@@ -285,7 +286,7 @@ public:
     bool m_signsPss = true;
     // The length of the secret an ECDH answers with (a P-384 key's is 48).
     std::size_t m_ecdhSecretLength = 48;
-    // Can: a PACE card whose RSA key hashes the message itself.
+    // What the card asks for before it is read.
     LibreSCRS::Auth::PreReadAuthMethod m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::None;
     SignResultOutcome m_signOutcome = SignResultOutcome::Ok;
     DecipherResultOutcome m_decipherOutcome = DecipherResultOutcome::Ok;
@@ -316,7 +317,7 @@ protected:
                                                   : LibreSCRS::Plugin::KeyProtection::Unknown;
         key.pin = m_cert.pin;
         key.canSign = true;
-        key.canDecipher = true;
+        key.canDecipher = m_cert.canDecipher;
         key.canDerive = m_cert.canDerive;
         key.canSignPss = m_cert.canSignPss;
         key.alwaysAuthenticate = m_cert.alwaysAuthenticate;
@@ -438,7 +439,7 @@ Checked preflightOn(const CandidateList& candidates, const std::string& certId, 
     if (!key) {
         return {.status = RawCryptoStatus::KeyNotFound, .key = std::nullopt};
     }
-    const RawCryptoStatus status = preflight(*key, mechanism, input, session);
+    const RawCryptoStatus status = preflight(*key, mechanism, input);
     if (status != RawCryptoStatus::Ok) {
         return {.status = status, .key = std::nullopt};
     }
@@ -1014,9 +1015,6 @@ TEST(LmRawCrypto, PreflightRefusesAnInputOfTheWrongLength)
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
     const CandidateList ecCand{std::make_shared<RecordingStubPlugin>("pkcs15", ec)};
     const CandidateList rsaCand{std::make_shared<RecordingStubPlugin>("opensc", rsa)};
-    auto hashing = std::make_shared<RecordingStubPlugin>("pkcs15", rsa);
-    hashing->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-    const CandidateList paceCand{hashing};
     const auto ecId = sha256Hex(ec.derBytes);
     const auto rsaId = sha256Hex(rsa.derBytes);
     const auto status = [&](const CandidateList& c, const std::string& id, Mechanism m, std::size_t len) {
@@ -1028,8 +1026,8 @@ TEST(LmRawCrypto, PreflightRefusesAnInputOfTheWrongLength)
     EXPECT_EQ(status(rsaCand, rsaId, Mechanism::RsaPkcs1Sign, 0), RawCryptoStatus::InvalidInput);
     EXPECT_EQ(status(rsaCand, rsaId, Mechanism::RsaPkcs1Sign, 246), RawCryptoStatus::InvalidInput); // > k - 11
     EXPECT_EQ(status(rsaCand, rsaId, Mechanism::RsaPkcs1Sign, 245), RawCryptoStatus::Ok);
-    EXPECT_EQ(status(paceCand, rsaId, Mechanism::Sha256RsaPkcs1Sign, 0), RawCryptoStatus::InvalidInput);
-    EXPECT_EQ(status(paceCand, rsaId, Mechanism::Sha256RsaPkcs1Sign, 4096), RawCryptoStatus::Ok);
+    EXPECT_EQ(status(rsaCand, rsaId, Mechanism::Sha256RsaPkcs1Sign, 0), RawCryptoStatus::InvalidInput);
+    EXPECT_EQ(status(rsaCand, rsaId, Mechanism::Sha256RsaPkcs1Sign, 4096), RawCryptoStatus::Ok);
     EXPECT_EQ(status(rsaCand, rsaId, Mechanism::RsaPkcs1Decrypt, 255), RawCryptoStatus::InvalidInput);
     EXPECT_EQ(status(rsaCand, rsaId, Mechanism::RsaPkcs1Decrypt, 256), RawCryptoStatus::Ok);
 }
@@ -1250,42 +1248,37 @@ TEST(LmRawCrypto, SignRawCallsExactlyTheRequestedPluginMechanism)
     EXPECT_EQ(digestInfoCard->m_signCalls, 1) << "no fallback to another mechanism";
 }
 
-// A PACE card's RSA key hashes the message on the card, so a caller-built
-// PKCS#1 block cannot be signed with it, and any other card's RSA key takes
-// only such a block, never a message to hash: each is refused before any PIN
-// prompt, for every client alike, rather than after the PIN in the plugin.
-// The mechanism each key does take, and ECDSA with an EC key on a PACE card,
-// still pass.
-TEST(LmRawCrypto, PreflightGivesAnRsaKeyOnlyTheMechanismItsCardTakes)
+// What a key may run is the key's, never how the card is read: an RSA key takes
+// the caller's block and the message, on a card that asks for its CAN and on one
+// that asks for nothing. Whether the card does the one it is given is its answer.
+TEST(LmRawCrypto, PreflightJudgesAnRsaKeyAlikeHoweverTheCardIsRead)
 {
-    namespace T = LibreSCRS::Agent::Test;
-    auto rsa = rsaCert(0x9A, /*alwaysAuthenticate=*/false);
-    auto pace = std::make_shared<RecordingStubPlugin>("pkcs15", rsa);
-    pace->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-    auto plain = std::make_shared<RecordingStubPlugin>("opensc", rsa);
-    KeyedCert ec;
-    ec.derBytes = T::selfSignedCert(T::ecKey("P-384").get(), "LK", "critical,digitalSignature");
-    pairWithKey(ec, std::uint16_t{0x47});
-    auto paceEc = std::make_shared<RecordingStubPlugin>("pkcs15", ec);
-    paceEc->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
+    using LibreSCRS::Auth::PreReadAuthMethod;
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("FakeReader");
-    const auto rsaId = sha256Hex(rsa.derBytes);
     const std::vector<std::uint8_t> digestInfo(51, 0x30);
+    const std::vector<std::uint8_t> ciphertext(256, 0x42);
+    for (const auto method : {PreReadAuthMethod::None, PreReadAuthMethod::Can}) {
+        SCOPED_TRACE(static_cast<int>(method));
+        auto rsa = rsaCert(0x9A, /*alwaysAuthenticate=*/false);
+        const auto id = sha256Hex(rsa.derBytes);
+        auto card = std::make_shared<RecordingStubPlugin>("pkcs15", rsa);
+        card->m_preReadAuth = method;
+        EXPECT_EQ(preflightOn({card}, id, Mechanism::RsaPkcs1Sign, digestInfo, *session).status, RawCryptoStatus::Ok);
+        EXPECT_EQ(preflightOn({card}, id, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
+                  RawCryptoStatus::Ok);
+        EXPECT_EQ(preflightOn({card}, id, Mechanism::RsaPkcs1Decrypt, ciphertext, *session).status,
+                  RawCryptoStatus::Ok);
 
-    EXPECT_EQ(preflightOn({pace}, rsaId, Mechanism::RsaPkcs1Sign, digestInfo, *session).status,
-              RawCryptoStatus::InvalidInput);
-    EXPECT_EQ(preflightOn({pace}, rsaId, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
-              RawCryptoStatus::Ok);
-    EXPECT_EQ(preflightOn({plain}, rsaId, Mechanism::RsaPkcs1Sign, digestInfo, *session).status, RawCryptoStatus::Ok);
-    EXPECT_EQ(preflightOn({plain}, rsaId, Mechanism::Sha256RsaPkcs1Sign, digestInfo, *session).status,
-              RawCryptoStatus::InvalidInput)
-        << "a card that does not hash is never handed a message to hash";
-    EXPECT_EQ(preflightOn({paceEc}, sha256Hex(ec.derBytes), Mechanism::EcdsaSign, std::vector<std::uint8_t>(48, 0x01),
-                          *session)
-                  .status,
-              RawCryptoStatus::Ok);
-    EXPECT_EQ(pace->m_signCalls + plain->m_signCalls + paceEc->m_signCalls, 0);
-    EXPECT_TRUE(pace->m_deposits.empty());
+        rsa.canDecipher = false;
+        auto signOnly = std::make_shared<RecordingStubPlugin>("pkcs15", rsa);
+        signOnly->m_preReadAuth = method;
+        EXPECT_EQ(preflightOn({signOnly}, id, Mechanism::RsaPkcs1Decrypt, ciphertext, *session).status,
+                  RawCryptoStatus::NotSupported)
+            << "refused before any PIN";
+        EXPECT_EQ(card->m_signCalls + card->m_decipherCalls + signOnly->m_decipherCalls, 0);
+        EXPECT_TRUE(card->m_deposits.empty());
+        EXPECT_TRUE(signOnly->m_deposits.empty());
+    }
 }
 
 // --- RSA-PSS: the digest in, the mechanism of its hash out -------------------
@@ -1356,7 +1349,6 @@ TEST(LmRawCrypto, PreflightRefusesRsaPssForAKeyThatDoesNotSignIt)
 
     const auto plain = rsaPssCert(2048, /*canSignPss=*/false);
     auto plainStub = std::make_shared<RecordingStubPlugin>("opensc", plain);
-    // A PACE card's plugin never reports the capability for its RSA key.
     auto paceStub = std::make_shared<RecordingStubPlugin>("pkcs15", plain);
     paceStub->m_preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
     KeyedCert ec;

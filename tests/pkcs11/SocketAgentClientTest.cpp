@@ -5,6 +5,7 @@
 
 #include "fakes/FakeSocketAgent.h"
 
+#include <LibreSCRS/Agent/wire/Framing.h>
 #include <LibreSCRS/Agent/pkcs11/SocketAgentClient.h>
 
 #include <gtest/gtest.h>
@@ -34,7 +35,7 @@ namespace W = LibreSCRS::Agent::Wire;
 constexpr std::uint32_t kKeyEncipherment = 1U << 2;
 
 /// Short budgets, so a suite can drive the two-budget rule in seconds rather
-/// than in the ten minutes the shipped interactive budget allows. The claim
+/// than in the fifteen minutes the shipped interactive budget allows. The claim
 /// being tested is that there are TWO of them and that they reach different
 /// calls; the shipped VALUES are pinned separately, below.
 constexpr P::SocketTimeouts kFastBudgets{/*publicDataSecs=*/2, /*interactiveSecs=*/8};
@@ -50,7 +51,7 @@ TEST(SocketAgentClient, PinsTheTwoShippedBudgets)
     // Named, because a single budget is the failure this design exists to
     // avoid, and a later edit that collapses them would otherwise only show up
     // as a timeout on somebody's card.
-    EXPECT_EQ(P::kInteractiveTimeoutSecs, 600);
+    EXPECT_EQ(P::kInteractiveTimeoutSecs, 900);
     EXPECT_EQ(P::kPublicDataTimeoutSecs, 60);
     EXPECT_GT(P::kInteractiveTimeoutSecs, P::kPublicDataTimeoutSecs);
 }
@@ -74,7 +75,6 @@ TEST(SocketAgentClient, MapsGetStateOntoOneSlotPerReader)
     EXPECT_EQ(snap.readers[0].certs[0].certId, "certid-1");
     EXPECT_TRUE(snap.readers[0].certs[0].canSign);
     EXPECT_TRUE(snap.readers[0].certs[0].canDecrypt);
-    EXPECT_FALSE(snap.readers[0].certs[0].signsHashOnCard);
 
     EXPECT_EQ(snap.readers[1].readerPath, "r2");
     EXPECT_FALSE(snap.readers[1].hasCard);
@@ -544,7 +544,6 @@ TEST(SocketAgentClient, CarriesTheKeyFactsOfEachCertificate)
     EXPECT_EQ(e.keyBits, 384u);
     EXPECT_TRUE(e.canDerive);
     EXPECT_FALSE(e.canDecrypt) << "keyEncipherment on an EC key is not an RSA decryption";
-    EXPECT_FALSE(e.signsHashOnCard) << "the hash-on-card family is an RSA choice";
 }
 
 // A raw signature names its mechanism on the wire, as the module asked.
@@ -577,6 +576,32 @@ TEST(SocketAgentClient, ARawSignatureCarriesTheMechanismToken)
     EXPECT_EQ(client.signRaw("r1", keyOf("lk"), LibreSCRS::Agent::Mechanism::RsaPkcs1Decrypt, digest).status,
               P::Status::NotSupported);
     EXPECT_EQ(fake.callCount(T::Call::PkSignRaw), signsBefore);
+}
+
+// Input that fits no frame is refused as input: nothing was sent, so the
+// connection -- and the login the agent keeps for it -- stays.
+TEST(SocketAgentClient, InputTooLongForAFrameIsRefusedAndKeepsTheConnection)
+{
+    namespace T = LibreSCRS::Agent::Test;
+    using LibreSCRS::Agent::Mechanism;
+    T::FakeSocketAgent fake;
+    fake.addReader("r1", /*hasCard=*/true, "c1");
+    fake.addCert("c1", "lk");
+    fake.start();
+    P::SocketAgentClient client{fake.path(), kFastBudgets};
+    static_cast<void>(client.snapshot());
+    const int connections = fake.connectionsOpened();
+    const std::vector<std::uint8_t> tooLong(LibreSCRS::Agent::Wire::kMaxFrameBytes, 0x42);
+    const std::vector<std::uint8_t> message(100, 0x42);
+
+    EXPECT_EQ(client.signRaw("r1", keyOf("lk"), Mechanism::Sha256RsaPkcs1Sign, tooLong).status,
+              P::Status::InvalidInput);
+    EXPECT_EQ(client.decrypt("r1", keyOf("lk"), tooLong).status, P::Status::InvalidInput);
+    EXPECT_EQ(client.derive("r1", keyOf("lk"), tooLong).status, P::Status::InvalidInput);
+    EXPECT_EQ(fake.callCount(T::Call::PkSignRaw), 0);
+
+    EXPECT_EQ(client.signRaw("r1", keyOf("lk"), Mechanism::Sha256RsaPkcs1Sign, message).status, P::Status::Ok);
+    EXPECT_EQ(fake.connectionsOpened(), connections) << "on the same connection";
 }
 
 // The raw operations name a key by its identity. A key no certificate of the

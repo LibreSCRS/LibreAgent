@@ -3,7 +3,6 @@
 #pragma once
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h> // CredentialManager, OperationPhaseSink
-#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/KeyData.h>
@@ -44,11 +43,7 @@ struct PinStepEnv
     std::string requester;
     std::string artifact;
     LibreSCRS::CancelToken token;
-    // The card runs under the rules of secure messaging: the step reads no
-    // state of the card after its call, and says none.
-    bool underSecureMessaging = false;
-    // Reads the card again, for the state the step left the PIN in. Asked
-    // only outside secure messaging, once a call may have changed the card.
+    // Reads the card again, once a call may have changed it.
     std::function<std::shared_ptr<const CardView>()> readAgain;
     // Makes every plugin of the card forget a value deposited for the PIN.
     std::function<void(const LibreSCRS::Plugin::PinId&)> forgetDeposit;
@@ -60,9 +55,7 @@ struct PinStepEnv
 // A PIN as a step needs it.
 struct StepPin
 {
-    // As the plugin that decides for it publishes it. Built from a listing
-    // under secure messaging: the state is then not read (Unknown) and no
-    // count of tries is carried.
+    // As the plugin that decides for it publishes it.
     LibreSCRS::Plugin::PinStatusEntry record;
     // The plugin every change of the PIN goes through; null: none.
     std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin;
@@ -106,12 +99,6 @@ struct PinStepOutcome
 // The PIN @p pin from @p view, with the plugin that decides for it; none when
 // the view does not resolve it.
 [[nodiscard]] std::optional<StepPin> stepPinFrom(const CardView& view, const LibreSCRS::Plugin::PinId& pin);
-
-// The PIN of the listed @p record, for a card the agent reads no state of:
-// its kind, label and length bounds as the listing showed them, its state
-// unknown, no count of tries, and @p plugin the one that decided the record.
-[[nodiscard]] StepPin stepPinFromListing(const CredentialRecord& record,
-                                         std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin);
 
 // The key @p key from @p view; none when no plugin of the view describes it.
 [[nodiscard]] std::optional<StepKey> stepKeyFrom(const CardView& view, const LibreSCRS::Plugin::KeyId& key);

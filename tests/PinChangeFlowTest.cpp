@@ -22,7 +22,6 @@
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/PinChangeFlow.h>
 #include "operations/CardView.h"
-#include "operations/CredentialListFlow.h" // recordDecisions
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h>  // seed the read cache for residency assertions
 #include <LibreSCRS/Agent/value/SyncErrorTaxonomy.h> // the wire error an entry refusal goes out as
@@ -279,7 +278,7 @@ void bindToCard(Harness& h, const Scenarios::CardScenario& card)
     const auto pins = card.plugin().getPINList(*card.session);
     std::vector<ListingKey> keys;
     for (auto& key : card.plugin().readKeys(*card.session)) {
-        keys.push_back(ListingKey{.record = std::move(key), .offered = true, .pluginId = {}});
+        keys.push_back(ListingKey{.record = std::move(key), .offered = true});
     }
     h.snapshot = CredentialSnapshot{};
     h.snapshot.records = toCredentialRecords(pins, keys);
@@ -970,11 +969,10 @@ TEST(RunPinManageChange, ARefusedChangeLeavesTheDepositedPinAlone)
     EXPECT_EQ(card.card->log.count(CardEntry::DepositPin), 0u);
 }
 
-// --- runPinManage under the rules of secure messaging ------------------------
+// --- runPinManage with a channel up ------------------------------------------
 //
-// Once a channel is up, the card gets the change the holder asked for and
-// nothing else: no list is read again, and the change goes to the plugin that
-// decided the PIN when the PINs were listed.
+// Secure messaging wraps the commands and changes nothing else: the card is
+// read before the change and after it, as it is without a channel.
 
 namespace {
 
@@ -996,7 +994,7 @@ const std::vector<Scenarios::NamedScenario> kSecureMessagingModes{
 };
 
 // The snapshot the list flow makes of @p card: its read for the management
-// of PINs, its listing, and what that read decided for each record.
+// of PINs and its listing.
 CredentialSnapshot listedSnapshot(const Scenarios::CardScenario& card)
 {
     const auto view =
@@ -1004,7 +1002,6 @@ CredentialSnapshot listedSnapshot(const Scenarios::CardScenario& card)
     const auto listing = LmCredentialManager{}.list(*view);
     CredentialSnapshot snapshot;
     snapshot.records = toCredentialRecords(listing.entries, listing.keys);
-    recordDecisions(snapshot.records, *view);
     snapshot.version = 1;
     return snapshot;
 }
@@ -1014,7 +1011,7 @@ class PinChangeUnderSecureMessaging : public ::testing::TestWithParam<Scenarios:
 
 } // namespace
 
-TEST_P(PinChangeUnderSecureMessaging, TheChangeIsTheOnlyCommandAndGoesToThePluginThatListedThePin)
+TEST_P(PinChangeUnderSecureMessaging, TheCardIsReadThenChangedThenRead)
 {
     Scenarios::CardScenario card = GetParam().make();
     Harness h;
@@ -1032,20 +1029,14 @@ TEST_P(PinChangeUnderSecureMessaging, TheChangeIsTheOnlyCommandAndGoesToThePlugi
     const auto result = runPinManage(d, changeReqFor(card));
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
-    EXPECT_TRUE(h.cardViews.reads.empty()) << "no read of the card's lists";
-    for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}) {
-        EXPECT_EQ(card.card->log.count(entry), 0U) << describe(card.card->log.calls());
-    }
-    EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 1U);
     // The whole of what the deciding plugin is asked: a new call -- a PIN
-    // verified first, a state read, a second step -- fails here.
-    std::vector<CardEntry> deciding;
-    for (const CardCall& call : card.card->log.calls("scripted-first")) {
-        deciding.push_back(call.entry);
-    }
-    // The change, then the erase of the old PIN's deposit, which reaches no card.
-    EXPECT_EQ(deciding, (std::vector{CardEntry::ChangePin, CardEntry::DepositPin})) << describe(card.card->log.calls());
-    EXPECT_EQ(card.card->log.calls("scripted-first").back().valueLengths, std::vector<std::size_t>{0});
+    // verified first, a second step -- fails here. The erase of the old PIN's
+    // deposit reaches no card.
+    EXPECT_EQ(
+        card.card->log.entries("scripted-first"),
+        (std::vector{CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::ChangePin,
+                     CardEntry::DepositPin, CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}))
+        << describe(card.card->log.calls());
     for (const CardCall& call : card.card->log.calls("scripted-second")) {
         // The one thing the second plugin is told: forget a deposit of the
         // old PIN -- which reaches no card.
@@ -1059,67 +1050,3 @@ INSTANTIATE_TEST_SUITE_P(EveryWay, PinChangeUnderSecureMessaging, ::testing::Val
                          [](const ::testing::TestParamInfo<Scenarios::NamedScenario>& info) {
                              return std::string{info.param.name};
                          });
-
-// Under the rules of secure messaging a record whose PIN no plugin decided in
-// the listing is changed by none: Unsupported, before any prompt, and the
-// card gets nothing.
-TEST(RunPinManageChange, UnderSecureMessagingARecordNoPluginDecidedIsUnsupportedWithoutPrompting)
-{
-    Scenarios::CardScenario card = Scenarios::secureMessagingAlreadyEstablished();
-    Harness h;
-    h.snapshot = listedSnapshot(card);
-    for (auto& record : h.snapshot.records) {
-        record.pinPluginId.clear();
-    }
-    h.candidates = card.candidates();
-    h.session = card.session;
-    LmCredentialManager realSeam;
-    h.seamOverride = &realSeam;
-    card.card->log.clear();
-
-    auto d = h.deps();
-    const auto result = runPinManage(d, changeReqFor(card));
-
-    EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
-    EXPECT_TRUE(h.prompter.calls.empty());
-    EXPECT_TRUE(card.card->log.calls().empty()) << describe(card.card->log.calls());
-}
-
-// A channel that comes up after a plain listing puts the change under the
-// rules of secure messaging all the same: the session carries it, or a
-// plugin now says the card asks for one. No list is read, and the change
-// goes to the plugin the listing recorded.
-TEST(RunPinManageChange, SecureMessagingThatCameUpAfterThePlainListingReadsNoList)
-{
-    for (const bool standIn : {true, false}) {
-        Scenarios::CardScenario card = Scenarios::Detail::twoPluginCard();
-        Harness h;
-        h.snapshot = listedSnapshot(card);
-        ASSERT_FALSE(h.snapshot.records.empty());
-        ASSERT_FALSE(h.snapshot.records.front().listedUnderSecureMessaging) << "the listing ran in plain";
-        if (standIn) {
-            LibreSCRS::SmartCard::Testing::installStandInChannel(
-                *card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
-        } else {
-            card.plugin(0).script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-        }
-        h.candidates = card.candidates();
-        h.session = card.session;
-        h.prompter.pinChangeResult =
-            PinChangePromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), secret(Scenarios::kNewPinValue), ""};
-        LmCredentialManager realSeam;
-        h.seamOverride = &realSeam;
-        card.card->log.clear();
-
-        auto d = h.deps();
-        const auto result = runPinManage(d, changeReqFor(card));
-
-        EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << "standIn=" << standIn;
-        EXPECT_TRUE(h.cardViews.reads.empty()) << "standIn=" << standIn;
-        for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}) {
-            EXPECT_EQ(card.card->log.count(entry), 0U) << "standIn=" << standIn << describe(card.card->log.calls());
-        }
-        EXPECT_EQ(card.card->log.count(CardEntry::ChangePin), 1U) << "standIn=" << standIn;
-        EXPECT_EQ(card.card->log.count("scripted-first", CardEntry::ChangePin), 1U) << "standIn=" << standIn;
-    }
-}

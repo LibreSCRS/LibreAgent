@@ -80,10 +80,4 @@ private:
     CredentialListFlowDeps m_deps;
 };
 
-// Writes into each record what @p view decided for it: the plugin that
-// decides for its PIN and whether the view was read under the rules of secure
-// messaging. A PIN the view refuses gets no plugin. What the view decided for
-// a key rides the snapshot's keys (toCredentialKeys).
-void recordDecisions(std::vector<CredentialRecord>& records, const CardView& view);
-
 } // namespace LibreSCRS::Agent::Operations

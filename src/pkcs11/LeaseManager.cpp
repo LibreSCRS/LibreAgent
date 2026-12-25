@@ -55,6 +55,19 @@ bool LeaseManager::touch(const LeaseKey& key, std::chrono::steady_clock::time_po
     return true;
 }
 
+void LeaseManager::renew(const LeaseKey& key, std::chrono::steady_clock::time_point now)
+{
+    std::lock_guard lock(m_mutex);
+    const auto it = m_leases.find(key);
+    if (it == m_leases.end()) {
+        return;
+    }
+    if (m_config.maxLifetime.count() > 0 && now - it->second.origin >= m_config.maxLifetime) {
+        return;
+    }
+    it->second.lastUse = now;
+}
+
 bool LeaseManager::isPinVerified(const LeaseKey& key, const std::string& pinId)
 {
     std::lock_guard lock(m_mutex);

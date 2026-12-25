@@ -50,6 +50,13 @@ public:
     // CKR_USER_NOT_LOGGED_IN). Called by SignRaw/Decrypt before the card op.
     [[nodiscard]] bool touch(const LeaseKey& key, std::chrono::steady_clock::time_point now);
 
+    // An operation begun under the lease has just succeeded: the idle clock runs
+    // from now, however long the operation took. Unlike touch, it does not ask
+    // whether the idle bound passed meanwhile -- the operation was the use.
+    // A lease that is gone stays gone, one past its maximum lifetime is not
+    // extended, and what was verified in the lease is left as it is.
+    void renew(const LeaseKey& key, std::chrono::steady_clock::time_point now);
+
     // PIN-as-consent verified state, scoped to the lease (NOT the PIN itself —
     // only which PINs, each by the pinId it goes by on the wire). The
     // raw-crypto flow prompts for a key's PIN on the first op of a lease with

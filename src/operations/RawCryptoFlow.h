@@ -6,7 +6,6 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
 #include "operations/LmRawCrypto.h"                       // RawCryptoResult
 #include <LibreSCRS/Agent/operations/Seams.h>
-#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Auth/CredentialProvider.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Secure/String.h>
@@ -60,14 +59,14 @@ class CardSessionHolder;
 //                  ConsentRequired without using the key (only the card's
 //                  certificates are read, to find it).
 // The flow itself never caches the PIN, only which PINs the lease has
-// verified (see RawCryptoFlowDeps); the plugin holds the deposit: for an ordinary key it
-// stays after a successful op to serve the lease's null-PIN ops (the
-// hash-on-card pkcs15/IAS-ECC family signs only with it) and is wiped when the
-// holder ends the session's use (clearCredentials: on card removal, on idle
-// close, and when the idle session is demoted into the power hold); after a
-// failed op, and after every op with a key the card marks, the op erases it
-// itself. The PIN bytes the flow passes are owned by its Secure::String for the
-// duration of the call and cleansed when it drops.
+// verified (see RawCryptoFlowDeps); the plugin holds the deposit: for an
+// ordinary key it stays after a successful op to serve the lease's null-PIN ops
+// (a plugin may sign only with it) and is wiped when the holder ends the
+// session's use (clearCredentials: on card removal, on idle close, and when the
+// idle session is demoted into the power hold); after a failed op, and after
+// every op with a key the card marks, the op erases it itself. The PIN bytes
+// the flow passes are owned by its Secure::String for the duration of the call
+// and cleansed when it drops.
 using RawCryptoOp = std::function<RawCryptoResult(
     const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> bytes,
     const LibreSCRS::Secure::String* pin, LibreSCRS::SmartCard::CardSession& session, LibreSCRS::CancelToken token)>;
@@ -76,8 +75,7 @@ using RawCryptoOp = std::function<RawCryptoResult(
 // request the key cannot take. The key is the one the flow resolved from its
 // read of the card, and the one handed to the RawCryptoOp.
 using RawCryptoPreflightOp =
-    std::function<RawCryptoStatus(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input,
-                                  LibreSCRS::SmartCard::CardSession& session)>;
+    std::function<RawCryptoStatus(const ResolvedKey& key, Mechanism mechanism, std::span<const std::uint8_t> input)>;
 
 // References-only dependency bundle, mirroring SignFlowDeps minus the AdES
 // signer/params (the raw path has no SigningEngineProvider, no document
@@ -174,9 +172,6 @@ struct RawCryptoFlowDeps
     // Called once a step before the PIN reached the card: what the agent
     // keeps of the card's lists is stale. Unwired: nothing is kept.
     std::function<void()> cardChanged;
-    // The card's latest listing, for the PIN dialog under the rules of secure
-    // messaging (KeyUsePreparationDeps::listing). Unwired: none.
-    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 // Agent-thread flow the Pkcs11_1.SignRaw / Decrypt methods call. Mirrors

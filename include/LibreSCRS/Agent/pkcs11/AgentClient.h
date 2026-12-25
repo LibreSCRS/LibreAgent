@@ -46,7 +46,7 @@ namespace LibreSCRS::Pkcs11Agent {
 /// behind them, so the wait covers the agent's own budget for that chain
 /// (kMaxSequentialPromptBudget) with room for the card; asserted below so a
 /// longer chain in the agent cannot outrun the module that waits for it.
-inline constexpr int kInteractiveTimeoutSecs = 600;
+inline constexpr int kInteractiveTimeoutSecs = 900;
 /// @brief What the agent is given for public data nobody has to be asked about.
 inline constexpr int kPublicDataTimeoutSecs = 60;
 /// @brief What it is given to say whether a login still holds: a loader asks
@@ -69,8 +69,8 @@ enum class Status : std::uint8_t {
     Communication,   ///< -> CKR_DEVICE_ERROR
     DeviceRemoved,   ///< connection lost / no agent     -> CKR_DEVICE_REMOVED
     GeneralError,    ///< anything else                  -> CKR_GENERAL_ERROR
-    InvalidInput,    ///< the agent refused the input before any PIN prompt (a wrong length, a
-                     ///< point off the key's curve) -> per call: CKR_DATA_LEN_RANGE (sign),
+    InvalidInput,    ///< the input was refused before any PIN prompt (a wrong length, longer than
+                     ///< the transport carries, a point off the key's curve) -> per call: CKR_DATA_LEN_RANGE (sign),
                      ///< CKR_ENCRYPTED_DATA_LEN_RANGE (decrypt), CKR_MECHANISM_PARAM_INVALID (derive)
 };
 
@@ -149,9 +149,9 @@ public:
     [[nodiscard]] virtual std::optional<bool> loginActive(const std::string& reader) = 0;
 
     /// @brief Raw signature with exactly @p mechanism: RsaPkcs1Sign (a complete
-    ///        PKCS#1 v1.5 block), Sha256RsaPkcs1Sign (the raw message, hashed on
-    ///        the card), EcdsaSign (the digest; answered r||s) or one of the
-    ///        three RsaPss*Sign (the digest of that mechanism's hash).
+    ///        PKCS#1 v1.5 block), Sha256RsaPkcs1Sign (the raw message, hashed by
+    ///        the agent or the card), EcdsaSign (the digest; answered r||s) or
+    ///        one of the three RsaPss*Sign (the digest of that mechanism's hash).
     [[nodiscard]] virtual BytesResult signRaw(const std::string& reader, const LibreSCRS::Agent::KeyIdentityBytes& key,
                                               LibreSCRS::Agent::Mechanism mechanism,
                                               std::span<const std::uint8_t> input) = 0;

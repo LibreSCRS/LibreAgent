@@ -28,7 +28,6 @@
 #include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include "operations/CardView.h"
-#include "operations/CredentialListFlow.h" // recordDecisions
 #include "operations/KeyActivationFlow.h"
 #include "operations/RawCryptoFlow.h"
 #include "operations/SerializingPrompter.h"
@@ -338,7 +337,6 @@ CredentialSnapshot listingOf(const Scenarios::CardScenario& card)
     CredentialSnapshot snapshot;
     snapshot.records = toCredentialRecords(listing.entries, listing.keys);
     snapshot.keys = toCredentialKeys(listing.keys);
-    recordDecisions(snapshot.records, *view);
     snapshot.version = 1;
     return snapshot;
 }
@@ -392,7 +390,6 @@ struct Site
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
             .mayManageCredentials = [] { return true; },
             .cardChanged = [] {},
-            .listing = [] { return std::optional<CredentialSnapshot>{}; },
         }};
         return flow.run().outcome == SignFlow::Outcome::Ok;
     }
@@ -418,7 +415,6 @@ struct Site
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
             .mayManageCredentials = [] { return true; },
             .cardChanged = [] {},
-            .listing = [] { return std::optional<CredentialSnapshot>{}; },
         }};
         return flow.run().outcome == BatchSignFlow::Outcome::Ok;
     }
@@ -440,8 +436,8 @@ struct Site
             .cardKey = "card-A",
             .requester = "test-client",
             .key = card.key,
-            .preflight = [](const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
-                            LibreSCRS::SmartCard::CardSession&) { return RawCryptoStatus::Ok; },
+            .preflight = [](const ResolvedKey&, Mechanism,
+                            std::span<const std::uint8_t>) { return RawCryptoStatus::Ok; },
             .signOp = op,
             .decryptOp = op,
             .deriveOp = op,
@@ -455,7 +451,6 @@ struct Site
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
             .mayManageCredentials = [] { return true; },
             .cardChanged = [] {},
-            .listing = [] { return std::optional<CredentialSnapshot>{}; },
         }};
         const std::vector<std::uint8_t> input(32, 0x5A);
         switch (mechanism) {
@@ -561,8 +556,7 @@ struct Row
     bool explicitStep = false;
 };
 
-// The card asks for a channel before it is read: the rules of secure
-// messaging hold, and the read lists no PIN.
+// The card asks for a channel before it is read.
 void underSecureMessaging(Scenarios::CardScenario& s)
 {
     s.plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
@@ -713,12 +707,10 @@ std::ostream& operator<<(std::ostream& out, const Dialog& dialog)
 } // namespace
 
 // Each of the five places, through every row of the purposes the dialogs
-// carry: every PIN dialog names what it is for and the PIN typed into it --
-// under secure messaging with no listing a PIN of unknown kind, still named --
-// and every dialog of an operation with a key, or of a step that names one,
-// names the key. A dialog without a fitting
-// purpose would not even reach the prompter; the expected dialogs say that it
-// did.
+// carry: every PIN dialog names what it is for and the PIN typed into it, and
+// every dialog of an operation with a key, or of a step that names one, names
+// the key. A dialog without a fitting purpose would not even reach the
+// prompter; the expected dialogs say that it did.
 TEST(PromptPurposeGate, EveryPromptSiteSendsPurposeKindAndKey)
 {
     for (const auto& row : everyPlace()) {

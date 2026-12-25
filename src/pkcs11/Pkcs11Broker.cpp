@@ -293,12 +293,16 @@ void Pkcs11Broker::runCrypto(const char* opName, std::initializer_list<Mechanism
     // touches (by-value caller / key / cardKey + the Reply) except the broker
     // `this` its AuthFailed arm derefs — guarded by the token re-check below.
     seam(reader, *identity, mechanism, params, bytes, caller.label, pinState,
-         [this, shutdown = m_deps.shutdown, reply, key, opName, label = caller.label, card = *cardKey,
-          idPrefix = keyIdentityPrefix(*identity)](CryptoResult result) {
+         [this, lease = m_deps.lease, now = m_deps.now, shutdown = m_deps.shutdown, reply, key, opName,
+          label = caller.label, card = *cardKey, idPrefix = keyIdentityPrefix(*identity)](CryptoResult result) {
              // A plaintext or a derived secret: this copy is wiped on every way
              // out, once the reply has taken its own.
              const LibreSCRS::Agent::SecureZeroOnExit wipe{result.bytes};
              if (result.outcome == CryptoOutcome::Ok) {
+                 // The dialogs of one operation may outlast the idle bound of
+                 // its lease. Through the captured lease and clock, as in
+                 // continueLogin: the broker may be gone by now.
+                 lease->renew(key, now ? now() : std::chrono::steady_clock::now());
                  // Audit EVERY op (caller identity + op + key identity prefix), never the
                  // bytes. Decrypt is a local oracle, so the same line
                  // covers both — the app id (label) is the per-call attribution.

@@ -176,15 +176,16 @@ pk-decrypt        = ( t: "Pkcs11.Decrypt",   reader: handle, key: key-identity, 
 ; keys it does not know, so a mechanism added later would otherwise run on an
 ; older agent as whatever it ran before. rsa-pkcs: the caller's complete
 ; PKCS#1 v1.5 block (a DigestInfo for a signature, the ciphertext for a
-; decryption); sha256-rsa-pkcs: the raw message, which the card hashes; ecdsa:
-; the digest (32, 48 or 64 bytes), answered with r||s, each half ceil(bits/8)
-; bytes. An unknown token is answered InvalidRequest. The agent checks the
-; mechanism against the key, and the input's length, before any PIN prompt; a
-; refusal is InvalidRequest and asks for no PIN. rsa-pkcs and sha256-rsa-pkcs
-; are each refused (InvalidRequest, before any prompt) for an RSA key whose
-; card does not take that form: rsa-pkcs for the RSA key of a card that hashes
-; it, sha256-rsa-pkcs for any other RSA key. (On a cold lease the prompt
-; budget is charged when the request arrives, before the card is touched.)
+; decryption); sha256-rsa-pkcs: the raw message, hashed by the agent or the
+; card; ecdsa: the digest (32, 48 or 64 bytes), answered with r||s, each half
+; ceil(bits/8) bytes. An unknown token is answered InvalidRequest. The agent
+; checks the mechanism against the key, and the input's length, before any PIN
+; prompt; a refusal is InvalidRequest and asks for no PIN. Every RSA key takes
+; both rsa-pkcs and sha256-rsa-pkcs here; whether its card signs the form named
+; is the card's answer, NotSupported or a card failure after the PIN. A
+; decryption with a key whose key-info canDecipher is false is NotSupported,
+; before any prompt. (On a cold lease the prompt budget is charged when the
+; request arrives, before the card is touched.)
 ; rsa-pss-sha256, rsa-pss-sha384, rsa-pss-sha512: RSASSA-PSS over a digest the
 ; caller computed with that hash -- the input is the digest itself, exactly 32,
 ; 48 or 64 bytes -- with MGF1 over the same hash and a salt as long as the
@@ -774,9 +775,12 @@ cred-outcome = "unspecified" / "ok" / "userCancelled" / "missingFields" /
                "keyActivationFailed" / "cardRemoved" / "entryExpired"
 ; id: the pinId, derived from the PIN's identity on the card. protects: the
 ; keys of `keys` this PIN guards, by identity. activatable: the agent can
-; activate the PIN and at least one key it protects is on offer. unblockedBy:
-; the pinId of the PIN that unblocks this one, present if and only if
-; unblockable. A key's own activation state is on its key-info.
+; activate the PIN and at least one key it protects is on offer. unblockable:
+; the holder can unblock the PIN now -- it is blocked, and the PIN that
+; unblocks it is listed and still usable; that a way exists at all is what
+; recovery says. unblockedBy: the pinId of the PIN that unblocks this one,
+; present if and only if unblockable. A key's own activation state is on its
+; key-info.
 cred-record = { id: tstr, label: tstr, kind: cred-kind, state: cred-state,
                 ? retriesLeft: uint, ? retriesMax: uint, ? usesLeft: uint,
                 ? usesMax: uint, ? unblocksLeft: uint,

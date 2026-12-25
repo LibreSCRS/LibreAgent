@@ -20,7 +20,6 @@
 #include "operations/RawCryptoFlow.h"
 #include "operations/CardView.h"
 #include "fakes/FakeCredentialManager.h"
-#include "fakes/ListedPin.h"
 #include "fakes/ScriptedCardPlugin.h" // BareCardPlugin
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
@@ -92,9 +91,10 @@ inline std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> mkSigning(std::strin
 }
 
 inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::SmartCard::OpenError> failWith,
-                                                     CandidateList candidates = {}, std::function<void()> onOpen = {})
+                                                     CandidateList candidates = {}, std::function<void()> onOpen = {},
+                                                     bool secureMessaging = false)
 {
-    auto factory = [failWith = std::move(failWith), onOpen = std::move(onOpen)](const std::string& r)
+    auto factory = [failWith = std::move(failWith), onOpen = std::move(onOpen), secureMessaging](const std::string& r)
         -> std::expected<std::shared_ptr<LibreSCRS::SmartCard::CardSession>, LibreSCRS::SmartCard::OpenError> {
         if (onOpen) {
             onOpen();
@@ -102,7 +102,12 @@ inline std::unique_ptr<CardSessionHolder> makeHolder(std::optional<LibreSCRS::Sm
         if (failWith) {
             return std::unexpected{*failWith};
         }
-        return LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
+        auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession(r);
+        if (secureMessaging) {
+            LibreSCRS::SmartCard::Testing::installStandInChannel(
+                *session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+        }
+        return session;
     };
     auto resolver = [candidates = std::move(candidates)](std::span<const std::uint8_t>,
                                                          LibreSCRS::SmartCard::CardSession&) { return candidates; };
@@ -203,10 +208,6 @@ public:
     // The state the primary key and its PIN are read in, by read number; none:
     // a PIN listed with nothing but its identity.
     std::function<void(int, LibreSCRS::Plugin::PinStatusEntry&, LibreSCRS::Plugin::KeyData&)> shape;
-    // The read decides that the rules of secure messaging hold.
-    bool underRules = false;
-    // The plugin lists no PIN, as one under those rules does.
-    bool listsNoPin = false;
 
     std::shared_ptr<const CardView> read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
                                          const CandidateList&, LibreSCRS::Auth::CredentialProvider,
@@ -240,9 +241,7 @@ public:
                 if (shape && keyByte == kCardKeyByte) {
                     shape(reads, listed, key);
                 }
-                if (!listsNoPin) {
-                    view.pins.push_back(std::move(listed));
-                }
+                view.pins.push_back(std::move(listed));
             }
             view.certificates.push_back(std::move(cd));
             view.keys.push_back(std::move(key));
@@ -253,8 +252,7 @@ public:
         for (const auto& other : otherKeys) {
             add(other.certificateDer, other.pin, other.keyByte, other.keyByte);
         }
-        return std::make_shared<const CardView>(std::vector{std::move(view)},
-                                                CardView::ReadFacts{.underSecureMessagingRules = underRules});
+        return std::make_shared<const CardView>(std::vector{std::move(view)}, CardView::ReadFacts{});
     }
     std::shared_ptr<const CardView> readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
                                                               const CandidateList&, LibreSCRS::Auth::CredentialProvider,
@@ -337,8 +335,9 @@ struct Harness
     int budgetCalls = 0;      // budget asked without a charge
     // Set: the gate is this limiter (as the broker's), not promptAllowed.
     RateLimiter* limiter = nullptr;
-    bool wireGate = true; // false: the host hands the flow no prompt gate at all
-    int sessionOpens = 0; // card-session opens the holder's factory served
+    bool wireGate = true;         // false: the host hands the flow no prompt gate at all
+    bool secureMessaging = false; // a session opens with a live channel
+    int sessionOpens = 0;         // card-session opens the holder's factory served
     // The injected preflight: refuses a request the key cannot take, the
     // way LmRawCrypto::preflight does, before any prompt.
     RawCryptoStatus preflightStatus = RawCryptoStatus::Ok;
@@ -358,8 +357,6 @@ struct Harness
     FakeCredentialManager credentialManager;
     std::function<bool()> mayManage = [] { return true; };
     int cardChanges = 0;
-    // The card's latest listing, as the agent keeps it.
-    std::optional<CredentialSnapshot> listing;
     std::string lastOp;    // which terminal the flow called: "sign", "decrypt" or "derive"
     std::string unwiredOp; // "sign", "decrypt" or "derive": the host hands the flow no such op
     // Production LM calls the provider the flow installed from INSIDE the
@@ -371,8 +368,7 @@ struct Harness
 
     RawCryptoPreflightOp preflightOp()
     {
-        return [this](const ResolvedKey&, Mechanism m, std::span<const std::uint8_t>,
-                      LibreSCRS::SmartCard::CardSession&) -> RawCryptoStatus {
+        return [this](const ResolvedKey&, Mechanism m, std::span<const std::uint8_t>) -> RawCryptoStatus {
             ++preflightCalls;
             preflightMechanism = m;
             if (onPreflight) {
@@ -445,7 +441,7 @@ struct Harness
 
     RawCryptoFlowDeps deps()
     {
-        holder = makeHolder(failWith, candidates, [this] { ++sessionOpens; });
+        holder = makeHolder(failWith, candidates, [this] { ++sessionOpens; }, secureMessaging);
         return RawCryptoFlowDeps{
             .holder = *holder,
             .cardViews = cardViews,
@@ -499,7 +495,6 @@ struct Harness
                 LibreSCRS::Agent::PublishedRefusalGeneration{cache.refusalGenerationFor("card-A")},
             .mayManageCredentials = mayManage,
             .cardChanged = [this] { ++cardChanges; },
-            .listing = [this] { return listing; },
         };
     }
 };
@@ -1389,8 +1384,7 @@ TEST(RawCryptoFlow, TheAgentBindsEachOperationToItsOwnSlot)
     using OpFn = RawCryptoResult (*)(const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
                                      const LibreSCRS::Secure::String*, LibreSCRS::SmartCard::CardSession&,
                                      LibreSCRS::CancelToken);
-    using PreflightFn = RawCryptoStatus (*)(const ResolvedKey&, Mechanism, std::span<const std::uint8_t>,
-                                            LibreSCRS::SmartCard::CardSession&);
+    using PreflightFn = RawCryptoStatus (*)(const ResolvedKey&, Mechanism, std::span<const std::uint8_t>);
     Harness h;
     RawCryptoFlowDeps deps = h.deps();
     bindLmRawCrypto(deps);
@@ -1760,41 +1754,6 @@ TEST(RawCryptoFlow, LeaseOnlyDecidesWhetherThePromptOpens)
     EXPECT_EQ(cold.opCalls, 1);
 }
 
-TEST(RawCryptoFlow, PreparationIsNeverOfferedUnderTheRulesOfTheRead)
-{
-    Harness h;
-    h.cardViews.underRules = true;
-    h.cardViews.shape = [](int, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData& key) {
-        signPin(pin, PinState::Operational);
-        key.activationPending = true; // a step that is never offered under the rules
-        key.activatable = true;
-    };
-
-    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
-
-    EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::NotSupported);
-    EXPECT_FALSE(activatedTheKey(h.credentialManager));
-    EXPECT_EQ(h.prompter.pinCalls, 0);
-    EXPECT_EQ(h.cardViews.reads, 1) << "nothing is read again under the rules";
-}
-
-TEST(RawCryptoFlow, PromptReadsTheSecureMessagingDecisionFromTheCardView)
-{
-    Harness h;
-    h.cardViews.underRules = true;
-    h.cardViews.shape = [](int, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData&) {
-        signPin(pin, PinState::Operational);
-    };
-
-    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
-
-    ASSERT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
-    ASSERT_EQ(h.prompter.pinOptions.size(), 1U);
-    EXPECT_EQ(h.prompter.pinOptions.front().pinId, kUserPinId);
-    EXPECT_EQ(h.prompter.pinOptions.front().retriesLeft, std::nullopt);
-    EXPECT_EQ(h.prompter.pinOptions.front().retriesMax, std::nullopt);
-}
-
 TEST(RawCryptoFlow, BlockedPinIsAuthFailedOnTheRawPath)
 {
     Harness h;
@@ -1848,77 +1807,57 @@ TEST(RawCryptoFlow, ManageDeniedOffersNoPreparation)
     EXPECT_EQ(h.opCalls, 0);
 }
 
-TEST(RawCryptoFlow, PromptUnderSecureMessagingNamesThePinAsTheListingDid)
-{
-    Harness h;
-    h.cardViews.underRules = true;
-    h.cardViews.listsNoPin = true;
-    h.listing = ListedPin::listing(kUserPin, Harness::cardKeyIdentity());
-
-    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
-
-    ASSERT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
-    ASSERT_EQ(h.prompter.pinOptions.size(), 1U);
-    const auto& o = h.prompter.pinOptions.front();
-    EXPECT_EQ(o.pinKind, "sign");
-    EXPECT_EQ(o.pinId, kUserPinId);
-    EXPECT_EQ(o.pinLabel, ListedPin::kLabel);
-    EXPECT_EQ(o.minLength, static_cast<std::uint32_t>(ListedPin::kMinLength));
-    EXPECT_EQ(o.maxLength, static_cast<std::uint32_t>(ListedPin::kMaxLength));
-    EXPECT_EQ(o.retriesLeft, std::nullopt);
-    EXPECT_EQ(o.retriesMax, std::nullopt);
-
-    Harness unlisted;
-    unlisted.cardViews.underRules = true;
-    unlisted.cardViews.listsNoPin = true;
-    ASSERT_EQ(unlisted.make().runSign(Mechanism::RsaPkcs1Sign, kInput).outcome, RawCryptoFlow::Outcome::Ok);
-    ASSERT_EQ(unlisted.prompter.pinOptions.size(), 1U);
-    EXPECT_EQ(unlisted.prompter.pinOptions.front().pinKind, "unknown") << "no listing: the kind is not known";
-}
-
 // A lease outlives the channel it verified the PIN on; the fresh read after
 // the loss shows the PIN blocked. That read is judged as the first was: the
 // notice, AuthFailed, and no second operation with the key.
 TEST(RawCryptoFlow, AStateTheReadAfterALostChannelShowsIsJudgedAsTheFirstReads)
 {
-    Harness h;
-    h.lease.insert(kUserPinId);
-    h.channelVerified = true;
-    h.dropChannelOnNextNullPinOp = true;
-    h.cardViews.shape = [](int read, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData&) {
-        signPin(pin, read == 1 ? PinState::Operational : PinState::Blocked);
-        pin.recovery = LibreSCRS::Plugin::PinRecovery::IssuerProcess;
-    };
+    for (const bool secureMessaging : {false, true}) {
+        SCOPED_TRACE(secureMessaging);
+        Harness h;
+        h.secureMessaging = secureMessaging;
+        h.lease.insert(kUserPinId);
+        h.channelVerified = true;
+        h.dropChannelOnNextNullPinOp = true;
+        h.cardViews.shape = [](int read, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData&) {
+            signPin(pin, read == 1 ? PinState::Operational : PinState::Blocked);
+            pin.recovery = LibreSCRS::Plugin::PinRecovery::IssuerProcess;
+        };
 
-    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
+        const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
 
-    EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::AuthFailed);
-    EXPECT_EQ(h.prompter.notices, (std::vector{LibreSCRS::PrompterWire::NoticeKind::PinBlocked}));
-    EXPECT_EQ(h.prompter.pinCalls, 0);
-    EXPECT_EQ(h.opCalls, 1) << "no second sign";
-    EXPECT_EQ(h.cardViews.reads, 2);
+        EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::AuthFailed);
+        EXPECT_EQ(h.prompter.notices, (std::vector{LibreSCRS::PrompterWire::NoticeKind::PinBlocked}));
+        EXPECT_EQ(h.prompter.pinCalls, 0);
+        EXPECT_EQ(h.opCalls, 1) << "no second sign";
+        EXPECT_EQ(h.cardViews.reads, 2);
+    }
 }
 
 // The PIN dialog after a lost channel names the PIN as the read after the
 // loss does, not as the first read did.
 TEST(RawCryptoFlow, PromptAfterALostChannelNamesThePinAsTheReadAfterIt)
 {
-    Harness h;
-    h.lease.insert(kUserPinId);
-    h.channelVerified = true;
-    h.dropChannelOnNextNullPinOp = true;
-    h.cardViews.shape = [](int read, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData&) {
-        signPin(pin, PinState::Operational);
-        pin.retriesLeft = read == 1 ? 3 : 1;
-    };
+    for (const bool secureMessaging : {false, true}) {
+        SCOPED_TRACE(secureMessaging);
+        Harness h;
+        h.secureMessaging = secureMessaging;
+        h.lease.insert(kUserPinId);
+        h.channelVerified = true;
+        h.dropChannelOnNextNullPinOp = true;
+        h.cardViews.shape = [](int read, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData&) {
+            signPin(pin, PinState::Operational);
+            pin.retriesLeft = read == 1 ? 3 : 1;
+        };
 
-    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
+        const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
 
-    ASSERT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
-    ASSERT_EQ(h.prompter.pinOptions.size(), 1U);
-    EXPECT_EQ(h.prompter.pinOptions.front().retriesLeft, std::optional<std::uint32_t>{1})
-        << "the count of the read after the loss";
-    EXPECT_EQ(h.opCalls, 2);
+        ASSERT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
+        ASSERT_EQ(h.prompter.pinOptions.size(), 1U);
+        EXPECT_EQ(h.prompter.pinOptions.front().retriesLeft, std::optional<std::uint32_t>{1})
+            << "the count of the read after the loss";
+        EXPECT_EQ(h.opCalls, 2);
+    }
 }
 
 // A step the read after a lost channel calls for is taken through the same
@@ -1926,70 +1865,29 @@ TEST(RawCryptoFlow, PromptAfterALostChannelNamesThePinAsTheReadAfterIt)
 // charged again.
 TEST(RawCryptoFlow, AStepAfterALostChannelChargesTheRequestOnce)
 {
-    Harness h;
-    h.lease.insert(kUserPinId);
-    h.channelVerified = true;
-    h.dropChannelOnNextNullPinOp = true;
-    h.credentialManager.activateSigningKeyResult = {.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok};
-    h.cardViews.shape = [](int read, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData& key) {
-        signPin(pin, PinState::Operational);
-        key.activationPending = read == 2;
-        key.activatable = true;
-    };
+    for (const bool secureMessaging : {false, true}) {
+        SCOPED_TRACE(secureMessaging);
+        Harness h;
+        h.secureMessaging = secureMessaging;
+        h.lease.insert(kUserPinId);
+        h.channelVerified = true;
+        h.dropChannelOnNextNullPinOp = true;
+        h.credentialManager.activateSigningKeyResult = {.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok};
+        h.cardViews.shape = [](int read, LibreSCRS::Plugin::PinStatusEntry& pin, LibreSCRS::Plugin::KeyData& key) {
+            signPin(pin, PinState::Operational);
+            key.activationPending = read == 2;
+            key.activatable = true;
+        };
 
-    const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
+        const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
 
-    ASSERT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
-    EXPECT_TRUE(activatedTheKey(h.credentialManager));
-    ASSERT_EQ(h.prompter.pinOptions.size(), 2U);
-    EXPECT_EQ(h.prompter.pinOptions[0].purpose, LibreSCRS::PrompterWire::PromptPurpose::ActivateKey);
-    EXPECT_EQ(h.prompter.pinOptions[1].purpose, LibreSCRS::PrompterWire::PromptPurpose::Use);
-    EXPECT_EQ(h.allowPromptCalls, 1) << "one unit for the request";
-    EXPECT_EQ(h.cardChanges, 1);
-    EXPECT_EQ(h.opCalls, 2);
-}
-
-// Under the rules of secure messaging a lost channel is recovered as it was
-// before any preparation: the key is resolved again on the fresh read and the
-// PIN asked for once more. No step is taken there, and nothing is read but
-// that one read -- not even when it shows a key that waits for activation,
-// and also when the read under those rules lists the key's PIN.
-// listsPin=true, keyWaits=true is the variant that guards the rule in the
-// preparation; without a listed PIN the key that waits ends in a notice first.
-TEST(RawCryptoFlow, ALostChannelUnderSecureMessagingTakesNoStepAndReadsOnlyOnceMore)
-{
-    for (const bool listsPin : {false, true}) {
-        for (const bool keyWaits : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "listsPin=" << listsPin << " keyWaits=" << keyWaits);
-            Harness h;
-            h.lease.insert(kUserPinId);
-            h.channelVerified = true;
-            h.dropChannelOnNextNullPinOp = true;
-            h.cardViews.underRules = true;
-            h.cardViews.listsNoPin = !listsPin;
-            h.credentialManager.activateSigningKeyResult = {.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok};
-            h.cardViews.shape = [keyWaits](int read, LibreSCRS::Plugin::PinStatusEntry& pin,
-                                           LibreSCRS::Plugin::KeyData& key) {
-                signPin(pin, PinState::Operational);
-                key.activationPending = keyWaits && read == 2;
-                key.activatable = true;
-            };
-
-            const auto r = h.make().runSign(Mechanism::RsaPkcs1Sign, kInput);
-
-            EXPECT_EQ(h.cardViews.reads, 2) << "the first read and the one after the loss";
-            EXPECT_TRUE(h.credentialManager.calls.empty()) << "no step under secure messaging";
-            EXPECT_EQ(h.cardChanges, 0);
-            if (keyWaits) {
-                EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::NotSupported);
-                EXPECT_EQ(h.prompter.notices, (std::vector{LibreSCRS::PrompterWire::NoticeKind::KeyNotActive}));
-                EXPECT_EQ(h.prompter.pinCalls, 0) << "a key that waits is not tried";
-                EXPECT_EQ(h.opCalls, 1);
-            } else {
-                EXPECT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
-                EXPECT_EQ(h.prompter.pinCalls, 1) << "the PIN, asked for once more";
-                EXPECT_EQ(h.opCalls, 2);
-            }
-        }
+        ASSERT_EQ(r.outcome, RawCryptoFlow::Outcome::Ok);
+        EXPECT_TRUE(activatedTheKey(h.credentialManager));
+        ASSERT_EQ(h.prompter.pinOptions.size(), 2U);
+        EXPECT_EQ(h.prompter.pinOptions[0].purpose, LibreSCRS::PrompterWire::PromptPurpose::ActivateKey);
+        EXPECT_EQ(h.prompter.pinOptions[1].purpose, LibreSCRS::PrompterWire::PromptPurpose::Use);
+        EXPECT_EQ(h.allowPromptCalls, 1) << "one unit for the request";
+        EXPECT_EQ(h.cardChanges, 1);
+        EXPECT_EQ(h.opCalls, 2);
     }
 }

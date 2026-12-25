@@ -126,12 +126,6 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         if (request.verb == kVerbChange && !record->canChange) {
             return resultWith(CredentialOutcome::Unsupported);
         }
-        // A record listed under secure messaging names a PIN whose state the
-        // agent never read; a step that needs one is not taken, and the card
-        // is not even opened for it.
-        if (record->listedUnderSecureMessaging && request.verb != kVerbChange) {
-            return resultWith(CredentialOutcome::Unsupported);
-        }
         std::optional<LibreSCRS::Plugin::KeyId> activateKey;
         if (request.activateKey) {
             const auto identity = keyIdentityFrom(*request.activateKey);
@@ -178,24 +172,15 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             return resultWith(CredentialOutcome::UserCancelled);
         }
 
-        bool underSecureMessaging =
-            record->listedUnderSecureMessaging || startsUnderSecureMessaging(*session, opened.candidates);
-        // Outside secure messaging the plugin that decides on the card in the
-        // reader now is read before the step. A channel the card raises in
-        // that read, announced or not, puts the step under its rules all the
-        // same.
-        std::shared_ptr<const CardView> view;
-        if (!underSecureMessaging) {
-            // What the listing added to that plugin's view for this PIN is
-            // added here the same way, so the step is judged as the listing
-            // offered it; another PIN's step reads nothing.
-            view =
-                withSupplements(deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token),
-                                *session, deps.token, record->pin);
-            if (deps.token.isCancelled()) {
-                return resultWith(CredentialOutcome::UserCancelled);
-            }
-            underSecureMessaging = view->underSecureMessagingRules();
+        // The plugin that decides on the card in the reader now is read before
+        // the step. What the listing added to that plugin's view for this PIN
+        // is added here the same way, so the step is judged as the listing
+        // offered it; another PIN's step reads nothing.
+        const std::shared_ptr<const CardView> view =
+            withSupplements(deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token),
+                            *session, deps.token, record->pin);
+        if (deps.token.isCancelled()) {
+            return resultWith(CredentialOutcome::UserCancelled);
         }
         PinStepEnv env{
             .session = *session,
@@ -207,7 +192,6 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
             .requester = deps.requester,
             .artifact = deps.artifact,
             .token = deps.token,
-            .underSecureMessaging = underSecureMessaging,
             .readAgain = [&]() -> std::shared_ptr<const CardView> {
                 return deps.cardViews.readForPinManagement(session, opened.candidates, provider, deps.token);
             },
@@ -222,50 +206,34 @@ CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest&
         };
 
         PinStepOutcome step;
-        if (underSecureMessaging) {
-            // Under the rules of secure messaging no list is read again -- the
-            // card gets the step and nothing else -- and the plugin is the one
-            // that decided the record in the listing. A step that is taken
-            // only on a state read in the same session is not taken: none is
-            // read under these rules.
-            if (request.verb != kVerbChange) {
-                return resultWith(CredentialOutcome::Unsupported);
+        // A PIN that the card's view no longer lists, or lists twice, is
+        // offered for no step.
+        const auto pin = stepPinFrom(*view, record->pin);
+        if (!pin) {
+            return resultWith(CredentialOutcome::Unsupported);
+        }
+        if (request.verb == kVerbChange) {
+            step = changePin(env, *pin);
+        } else if (request.verb == kVerbUnblock) {
+            std::optional<StepPin> puk;
+            if (pin->record.unblockedBy) {
+                puk = stepPinFrom(*view, *pin->record.unblockedBy);
             }
-            auto plugin = candidateNamed(opened.candidates, record->pinPluginId);
-            if (!plugin) {
-                return resultWith(CredentialOutcome::Unsupported);
-            }
-            step = changePin(env, stepPinFromListing(*record, std::move(plugin)));
+            step = unblockPin(env, *pin, puk);
+        } else if (activateKey) {
+            step = activatePin(env, *pin, stepKeyFrom(*view, *activateKey), /*activate=*/true);
         } else {
-            // A PIN that the card's view no longer lists, or lists twice, is
-            // offered for no step.
-            const auto pin = stepPinFrom(*view, record->pin);
-            if (!pin) {
-                return resultWith(CredentialOutcome::Unsupported);
-            }
-            if (request.verb == kVerbChange) {
-                step = changePin(env, *pin);
-            } else if (request.verb == kVerbUnblock) {
-                std::optional<StepPin> puk;
-                if (pin->record.unblockedBy) {
-                    puk = stepPinFrom(*view, *pin->record.unblockedBy);
+            // A key the PIN protects that waits for activation and stays
+            // inactive: the dialog says so.
+            std::optional<StepKey> pending;
+            for (const auto& keyId : pin->record.protects) {
+                auto key = stepKeyFrom(*view, keyId);
+                if (key && key->record.activationPending) {
+                    pending = std::move(key);
+                    break;
                 }
-                step = unblockPin(env, *pin, puk);
-            } else if (activateKey) {
-                step = activatePin(env, *pin, stepKeyFrom(*view, *activateKey), /*activate=*/true);
-            } else {
-                // A key the PIN protects that waits for activation and stays
-                // inactive: the dialog says so.
-                std::optional<StepKey> pending;
-                for (const auto& keyId : pin->record.protects) {
-                    auto key = stepKeyFrom(*view, keyId);
-                    if (key && key->record.activationPending) {
-                        pending = std::move(key);
-                        break;
-                    }
-                }
-                step = activatePin(env, *pin, pending, /*activate=*/false);
             }
+            step = activatePin(env, *pin, pending, /*activate=*/false);
         }
         reachedCard = step.reachedCard;
         return step.result;

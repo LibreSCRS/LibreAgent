@@ -399,10 +399,9 @@ void padField(CK_UTF8CHAR* dst, std::size_t len, const std::string& src)
 
 // Copy the caller's ready-to-sign block into the wire buffer VERBATIM. The
 // module is libcrypto-free and performs NO hashing and prepends NO DigestInfo
-// prefix for EITHER advertised mechanism — the caller's data already has the
-// right form per the slot's single advertised mechanism: a complete pre-built
-// DigestInfo for CKM_RSA_PKCS (DigestInfo cards), or the RAW message for
-// CKM_SHA256_RSA_PKCS (hash-on-card cards, where the CARD computes SHA-256).
+// prefix for any advertised mechanism — the caller's data already has the form
+// the mechanism it chose takes: a complete pre-built DigestInfo for
+// CKM_RSA_PKCS, the RAW message for CKM_SHA256_RSA_PKCS.
 // The copy is kept as a distinct helper so the std::bad_alloc it can throw
 // lands on the RpcInFlightGuard's every-exit-path cleanup in doSign, not inside
 // the guarded region.
@@ -720,23 +719,28 @@ CK_DECLARE_FUNCTION(CK_RV, C_GetMechanismInfo)(CK_SLOT_ID slotID, CK_MECHANISM_T
         pInfo->flags = CKF_HW | CKF_DERIVE | CKF_EC_F_P | CKF_EC_OID | CKF_EC_UNCOMPRESS;
         break;
     case CKM_SHA256_RSA_PKCS:
-        // Hash-on-card family: sign only (the pkcs15 plugin has no decipher primitive).
+        // A message: sign only.
         pInfo->ulMinKeySize = 2048;
         pInfo->ulMaxKeySize = 4096;
         pInfo->flags = CKF_HW | CKF_SIGN;
         break;
     case CKM_RSA_PKCS_PSS:
         // A signature padding: sign only. Named here so it never takes the
-        // flags of the branch below, which include decryption.
+        // flags of the branch below, which may include decryption.
         pInfo->ulMinKeySize = 2048;
         pInfo->ulMaxKeySize = 4096;
         pInfo->flags = CKF_HW | CKF_SIGN;
         break;
     default:
-        // CKM_RSA_PKCS: DigestInfo family, sign and decrypt.
+        // CKM_RSA_PKCS: what the slot's RSA keys do with it.
         pInfo->ulMinKeySize = 2048;
         pInfo->ulMaxKeySize = 4096;
-        pInfo->flags = CKF_HW | CKF_SIGN | CKF_DECRYPT;
+        pInfo->flags = CKF_HW;
+        for (const Object& object : slot->objects) {
+            if (object.keyType != KeyType::Rsa)
+                continue;
+            pInfo->flags |= (object.sign ? CKF_SIGN : 0UL) | (object.decrypt ? CKF_DECRYPT : 0UL);
+        }
         break;
     }
     return CKR_OK;
@@ -1585,8 +1589,8 @@ CK_DECLARE_FUNCTION(CK_RV, C_DecryptInit)
     const Slot* slot = g_lib->state.slotById(s->slot);
     if (!slot)
         return CKR_SESSION_HANDLE_INVALID;
-    // Only CKM_RSA_PKCS decrypt; reject anything else (incl. when the slot does
-    // not advertise it, e.g. NAM v1 -> CKR_MECHANISM_INVALID).
+    // Only CKM_RSA_PKCS decrypts; reject anything else, and that one too on a
+    // slot that does not advertise it.
     if (pMechanism->mechanism != CKM_RSA_PKCS || !slotHasMechanism(*slot, CKM_RSA_PKCS))
         return CKR_MECHANISM_INVALID;
     const Object* obj = g_lib->state.resolveObject(s->slot, hKey);
@@ -1826,8 +1830,8 @@ CK_DECLARE_FUNCTION(CK_RV, C_SignInit)(CK_SESSION_HANDLE hSession, CK_MECHANISM_
     const CK_MECHANISM_TYPE mech = pMechanism->mechanism;
     // Four sign mechanisms, each only where the slot advertised it: the two
     // RSA families (CKM_RSA_PKCS over a caller-built DigestInfo; CKM_SHA256_RSA_PKCS
-    // over the raw message the card hashes), CKM_RSA_PKCS_PSS and CKM_ECDSA over
-    // the caller's digest. The module never hashes, so the combined
+    // over the raw message, hashed by the agent or the card), CKM_RSA_PKCS_PSS
+    // and CKM_ECDSA over the caller's digest. The module never hashes, so the combined
     // CKM_SHAxxx_RSA_PKCS_PSS and anything else are CKR_MECHANISM_INVALID.
     const PssParameterSet* pss = nullptr;
     std::optional<LibreSCRS::Agent::Mechanism> agentMechanism;

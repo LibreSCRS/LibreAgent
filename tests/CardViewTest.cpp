@@ -139,16 +139,16 @@ const PinStatusEntry* listed(const CardView& view, const LibreSCRS::Plugin::PinI
     return it == view.pins().end() ? nullptr : &*it;
 }
 
-const std::vector<CardEntry> kKeyUseUnderSecureMessaging{CardEntry::ReadCertificates, CardEntry::ReadKeys};
+const std::vector<CardEntry> kKeyUse{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList};
 
 } // namespace
 
 // --- what the plugin after the card's view adds --------------------------------
 //
-// Outside secure messaging the plugin after the card's view is read only for
-// the unblock of a blocked PIN the view has not judged. What it adds is that
-// unblock alone, and only when it reads the PIN as the view does; the record,
-// and every other step, stay the view's.
+// The plugin after the card's view is read only for the unblock of a blocked
+// PIN the view has not judged. What it adds is that unblock alone, and only
+// when it reads the PIN as the view does; the record, and every other step,
+// stay the view's.
 
 namespace {
 
@@ -993,9 +993,6 @@ TEST(CardView, RecordAndActionComeFromTheSamePlugin)
                 const auto own = listedBy(*pin->plugin, pin->record.id, *s.session);
                 ASSERT_TRUE(own.has_value()) << "the plugin that decides lists the PIN";
                 EXPECT_EQ(listedPin, pin->record) << "the list carries the record of the plugin a change goes through";
-                if (view->underSecureMessagingRules()) {
-                    continue;
-                }
                 if (!pin->unblockBy) {
                     EXPECT_EQ(pin->record, *own) << "and the record is its own";
                     continue;
@@ -1144,37 +1141,33 @@ const std::vector<Scenarios::NamedScenario> kSecureMessagingFromTheFirstPlugin{
 
 } // namespace
 
-TEST_P(CardViewUnderSecureMessaging, UnderSecureMessagingOnlyTheFirstViewWithDataIsRead)
+TEST_P(CardViewUnderSecureMessaging, OnlyTheFirstPluginWithDataIsReadAndEveryListOfIt)
 {
     for (const auto purpose : {CardViewPurpose::KeyUse, CardViewPurpose::CertificateListing}) {
         SCOPED_TRACE(static_cast<int>(purpose));
         const auto s = GetParam().make();
         const auto view = readCard(s, purpose);
 
-        EXPECT_TRUE(view->underSecureMessagingRules());
-        EXPECT_EQ(s.card->log.entries(kFirst), kKeyUseUnderSecureMessaging);
+        // A listing of certificates takes nothing from the PINs.
+        const bool pins = purpose == CardViewPurpose::KeyUse;
+        EXPECT_EQ(s.card->log.entries(kFirst),
+                  pins ? kKeyUse : (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}));
         EXPECT_TRUE(s.card->log.calls(kSecond).empty()) << describe(s.card->log.calls(kSecond));
-        EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, 0}}));
+        EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, pins ? 2U : 0U}}));
         const auto key = view->resolveByCert(idOf(s.certificate));
         ASSERT_TRUE(key.has_value()) << "the one view decides";
         EXPECT_EQ(key->plugin->pluginId(), kFirst);
-        EXPECT_TRUE(view->pins().empty());
     }
 }
 
-TEST_P(CardViewUnderSecureMessaging, ListingPinsUnderSecureMessagingReadsOnlyTheFirstPluginThatHasPins)
+TEST_P(CardViewUnderSecureMessaging, AListingOfPinsReadsEveryListOfTheFirstPluginWithPins)
 {
     const auto s = GetParam().make();
     const auto view = readCard(s, CardViewPurpose::PinManagement);
 
-    EXPECT_TRUE(view->underSecureMessagingRules());
     EXPECT_TRUE(s.card->log.calls(kSecond).empty()) << describe(s.card->log.calls(kSecond));
-    const auto first = s.card->log.entries(kFirst);
-    ASSERT_FALSE(first.empty());
-    EXPECT_EQ(first.front(), CardEntry::GetPinList) << "a listing of PINs starts where it started before";
-    EXPECT_EQ(first.back(), CardEntry::ReadKeys);
-    EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 1U);
-    EXPECT_EQ(s.card->log.count(CardEntry::ReadKeys), 1U);
+    EXPECT_EQ(s.card->log.entries(kFirst),
+              (std::vector{CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}));
     EXPECT_EQ(view->pins().size(), 2U);
     EXPECT_EQ(view->pin(s.pin)->plugin->pluginId(), kFirst);
 }
@@ -1185,41 +1178,7 @@ INSTANTIATE_TEST_SUITE_P(EveryWay, CardViewUnderSecureMessaging,
                              return std::string{info.param.name};
                          });
 
-TEST(CardView, ListingPinsOnACardThatAnnouncesAChannelReadsNoCertificates)
-{
-    for (const auto make :
-         {&Scenarios::secureMessagingAlreadyEstablished, &Scenarios::firstReadRaisesLiveChannelAnnounced,
-          &Scenarios::firstReadRaisesFailedChannelAnnounced}) {
-        const auto s = make();
-        (void)readCard(s, CardViewPurpose::PinManagement);
-
-        EXPECT_EQ(s.card->log.entries(), (std::vector{CardEntry::GetPinList, CardEntry::ReadKeys}));
-    }
-}
-
-TEST(CardView, SecureMessagingRaisedByTheFirstReadStopsTheResolution)
-{
-    {
-        const auto s = Scenarios::firstReadRaisesLiveChannelUnannounced();
-        const auto view = readCard(s);
-
-        EXPECT_EQ(s.card->log.entries(), kKeyUseUnderSecureMessaging) << describe(s.card->log.calls());
-        EXPECT_TRUE(view->underSecureMessagingRules());
-    }
-    {
-        // A channel that failed is gone by the next plugin call, and the card
-        // still expects secure messaging: the decision was taken when the
-        // channel was seen, and it stays.
-        const auto s = Scenarios::firstReadRaisesFailedChannelUnannounced();
-        const auto view = readCard(s);
-
-        EXPECT_EQ(s.card->log.entries(), kKeyUseUnderSecureMessaging) << describe(s.card->log.calls());
-        EXPECT_FALSE(s.session->carriesSecureMessaging()) << "the session no longer shows it";
-        EXPECT_TRUE(view->underSecureMessagingRules()) << "the view does";
-    }
-}
-
-TEST(CardView, PreReadAuthRequirementMeansSecureMessagingFromTheStart)
+TEST(CardView, AnAnnouncedChannelThatNeverComesUpChangesNothing)
 {
     {
         // The first plugin manages PINs and reads no keys: it gets no call.
@@ -1227,10 +1186,8 @@ TEST(CardView, PreReadAuthRequirementMeansSecureMessagingFromTheStart)
         const auto view = readCard(s);
 
         EXPECT_TRUE(s.card->log.calls(kFirst).empty()) << describe(s.card->log.calls(kFirst));
-        EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
-        EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
+        EXPECT_EQ(s.card->log.entries(kSecond), kKeyUse);
         EXPECT_FALSE(s.session->carriesSecureMessaging()) << "no channel was ever raised";
-        EXPECT_TRUE(view->underSecureMessagingRules());
     }
     {
         // The first plugin's read fails before the channel is up.
@@ -1238,34 +1195,29 @@ TEST(CardView, PreReadAuthRequirementMeansSecureMessagingFromTheStart)
         const auto view = readCard(s);
 
         EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
-        EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
-        EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
+        EXPECT_EQ(s.card->log.entries(kSecond), kKeyUse);
         EXPECT_FALSE(s.session->carriesSecureMessaging()) << "no channel was ever raised";
-        EXPECT_TRUE(view->underSecureMessagingRules());
     }
 }
 
-TEST(CardView, EmptyFirstViewUnderSecureMessagingIsPassedOverAsToday)
+TEST(CardView, EmptyFirstViewUnderSecureMessagingIsPassedOver)
 {
     const auto s = Scenarios::emptyFirstViewUnderSecureMessaging();
     const auto view = readCard(s);
 
     EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
-    EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
-    EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
-    EXPECT_TRUE(view->underSecureMessagingRules());
+    EXPECT_EQ(s.card->log.entries(kSecond), kKeyUse);
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value());
     EXPECT_EQ(key->plugin->pluginId(), kSecond);
 }
 
-TEST(CardView, CandidateOutsideTheSetRequiringPaceDoesNotSwitchToSecureMessagingRules)
+TEST(CardView, APluginThatHandlesNoKeyAndNoPinIsNotAsked)
 {
     const auto s = Scenarios::hybridCardOnContactReader();
     ASSERT_EQ(s.plugin(0).pluginId(), "scripted-document");
     const auto view = readCard(s);
 
-    EXPECT_FALSE(view->underSecureMessagingRules());
     EXPECT_EQ(s.plugin(0).preReadAuthQueries(), 0U) << "a plugin that handles no key and no PIN is not asked";
     EXPECT_TRUE(s.card->log.calls("scripted-document").empty());
     EXPECT_EQ(s.card->log.count(kFirst, CardEntry::GetPinList), 1U);
@@ -1300,14 +1252,13 @@ TEST(CardView, CertificatesWithoutABodyArePassedOverUnderSecureMessaging)
     const auto view = readCard(s);
 
     EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
-    EXPECT_EQ(s.card->log.entries(kSecond), kKeyUseUnderSecureMessaging);
-    EXPECT_EQ(s.card->log.count(CardEntry::GetPinList), 0U);
+    EXPECT_EQ(s.card->log.entries(kSecond), kKeyUse);
     const auto key = view->resolveByCert(idOf(s.certificate));
     ASSERT_TRUE(key.has_value());
     EXPECT_EQ(key->plugin->pluginId(), kSecond);
 }
 
-TEST(CardView, WithoutSecureMessagingEachListOfTheCardsViewIsReadExactlyOnce)
+TEST(CardView, EachListOfTheCardsViewIsReadExactlyOnce)
 {
     for (const auto purpose :
          {CardViewPurpose::KeyUse, CardViewPurpose::CertificateListing, CardViewPurpose::PinManagement}) {
@@ -1316,7 +1267,6 @@ TEST(CardView, WithoutSecureMessagingEachListOfTheCardsViewIsReadExactlyOnce)
         const auto view = readCard(s, purpose);
 
         const bool pins = purpose != CardViewPurpose::CertificateListing;
-        EXPECT_FALSE(view->underSecureMessagingRules());
         EXPECT_EQ(s.card->log.count(kFirst, CardEntry::ReadCertificates), 1U);
         EXPECT_EQ(s.card->log.count(kFirst, CardEntry::ReadKeys), 1U);
         EXPECT_EQ(s.card->log.count(kFirst, CardEntry::GetPinList), pins ? 1U : 0U);
@@ -1327,15 +1277,14 @@ TEST(CardView, WithoutSecureMessagingEachListOfTheCardsViewIsReadExactlyOnce)
 
 // --- the card's view: its first plugin with data ------------------------------------
 
-// Outside secure messaging, as under it, the card's view is the first plugin
-// whose list the read is for has data: a listing of certificates and an
-// operation with a key read that plugin and leave the second untouched.
+// The card's view is the first plugin whose list the read is for has data: a
+// listing of certificates and an operation with a key read that plugin and
+// leave the second untouched.
 TEST(CardView, AListingOfCertificatesReadsOnlyTheFirstPluginWithCertificates)
 {
     const auto s = Scenarios::twoPluginsAgree();
     const auto view = readCard(s, CardViewPurpose::CertificateListing);
 
-    EXPECT_FALSE(view->underSecureMessagingRules());
     EXPECT_EQ(s.card->log.entries(kFirst), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
         << describe(s.card->log.calls());
     EXPECT_TRUE(s.card->log.entries(kSecond).empty()) << describe(s.card->log.calls());
@@ -1394,7 +1343,6 @@ TEST(CardView, ListingCertificatesOfOneCandidateReadsCertificatesAndKeysOnly)
     ASSERT_EQ(s.candidates().size(), 1U);
     const auto view = readCard(s, CardViewPurpose::CertificateListing);
 
-    EXPECT_FALSE(view->underSecureMessagingRules());
     EXPECT_EQ(s.card->log.entries(), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
         << describe(s.card->log.calls());
     EXPECT_EQ(view->readViews(), (std::vector<ReadView>{{kFirst, 1, 1, 0}}));
@@ -1415,7 +1363,6 @@ TEST(CardView, ListingCertificatesOfOneCandidateReadsCertificatesAndKeysOnly)
 TEST(CardView, ListingCertificatesOfOneCandidateGivesWhatTheFullReadGives)
 {
     std::size_t cards = 0;
-    std::size_t compared = 0;
     for (const auto& scenario : Scenarios::all()) {
         const auto listing = scenario.make();
         if (listing.candidates().size() != 1) {
@@ -1427,7 +1374,7 @@ TEST(CardView, ListingCertificatesOfOneCandidateGivesWhatTheFullReadGives)
         const auto listingCalls = listing.card->log.entries();
 
         const auto full = scenario.make();
-        const auto firstFullRead = readCard(full, CardViewPurpose::KeyUse);
+        (void)readCard(full, CardViewPurpose::KeyUse);
         std::vector<CardEntry> expected;
         for (const auto entry : full.card->log.entries()) {
             if (entry != CardEntry::GetPinList) {
@@ -1436,15 +1383,7 @@ TEST(CardView, ListingCertificatesOfOneCandidateGivesWhatTheFullReadGives)
         }
         EXPECT_EQ(listingCalls, expected) << describe(listing.card->log.calls());
         EXPECT_EQ(std::ranges::count(listingCalls, CardEntry::GetPinList), 0);
-        EXPECT_EQ(withoutPins->underSecureMessagingRules(), firstFullRead->underSecureMessagingRules());
-        if (withoutPins->underSecureMessagingRules()) {
-            // Neither read lists a PIN under those rules; a second read of the
-            // same card would no longer start where the first one did.
-            continue;
-        }
-        ++compared;
         const auto withPins = readCard(listing, CardViewPurpose::KeyUse);
-        EXPECT_FALSE(withPins->underSecureMessagingRules());
         EXPECT_EQ(withoutPins->readsKeys(), withPins->readsKeys());
 
         ASSERT_EQ(withoutPins->certificates().size(), withPins->certificates().size());
@@ -1475,7 +1414,6 @@ TEST(CardView, ListingCertificatesOfOneCandidateGivesWhatTheFullReadGives)
         }
     }
     EXPECT_GE(cards, 20U) << "the table has cards of one plugin";
-    EXPECT_GE(compared, 20U) << "most of them without secure messaging";
 }
 
 // Two plugins can read the PIN of a key differently; a listing of

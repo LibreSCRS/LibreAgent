@@ -48,9 +48,9 @@ TEST(CertDerExportByKey, AnswersWithTheCertificateThatOffersTheKey)
     EXPECT_FALSE(Operations::exportKeyCertDer(s.candidates(), keyNoCertificateNames(), *s.session).has_value());
 }
 
-// Outside secure messaging a key no plugin's certificates offer is looked for
-// with every plugin.
-TEST(CertDerExportByKey, OutsideSecureMessagingEveryPluginIsAsked)
+// A key the certificates of the first plugin do not offer is looked for with
+// every plugin.
+TEST(CertDerExportByKey, AKeyTheFirstPluginHasNoCertificateForIsLookedForWithEveryPlugin)
 {
     Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
     EXPECT_FALSE(Operations::exportKeyCertDer(s.candidates(), keyNoCertificateNames(), *s.session).has_value());
@@ -58,27 +58,10 @@ TEST(CertDerExportByKey, OutsideSecureMessagingEveryPluginIsAsked)
     EXPECT_EQ(s.card->log.count("scripted-second", CardEntry::ReadCertificates), 1u);
 }
 
-// Under the rules of secure messaging -- a plugin says the card asks for a
-// channel, or the first read raises one -- the first plugin with data is the
-// only one touched: the second is never called, whether or not the key was
-// found.
-TEST(CertDerExportByKey, UnderSecureMessagingTheSecondPluginIsUntouched)
-{
-    for (const bool announced : {true, false}) {
-        Scenarios::CardScenario s = announced ? Scenarios::firstReadRaisesLiveChannelAnnounced()
-                                              : Scenarios::firstReadRaisesLiveChannelUnannounced();
-        EXPECT_FALSE(Operations::exportKeyCertDer(s.candidates(), keyNoCertificateNames(), *s.session).has_value());
-        EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::ReadCertificates), 1u) << announced;
-        EXPECT_TRUE(s.card->log.calls("scripted-second").empty()) << "announced=" << announced;
-    }
-}
-
 // The export by certificate id is what the agent reads once its read cache no
-// longer holds the certificate. Under the rules of secure messaging it keeps
-// the rule of every read of the card: the first plugin with data is the only
-// one touched, whether or not the certificate is found there. The whole log
-// is that plugin's one certificate read.
-TEST(CertDerExport, UnderSecureMessagingTheSecondPluginIsUntouched)
+// longer holds the certificate. Over a channel, announced or not, the plugins
+// are asked in order until one has it, as without one.
+TEST(CertDerExport, OverAChannelThePluginsAreAskedInOrderUntilOneHasIt)
 {
     for (const bool announced : {true, false}) {
         for (const bool known : {true, false}) {
@@ -87,17 +70,15 @@ TEST(CertDerExport, UnderSecureMessagingTheSecondPluginIsUntouched)
             const std::string certId = known ? sha256Hex(s.certificate) : std::string(64, '0');
             const auto der = Operations::exportCertDer(s.candidates(), certId, *s.session);
             EXPECT_EQ(der.has_value(), known) << "announced=" << announced << " known=" << known;
-            const auto& calls = s.card->log.calls();
-            ASSERT_EQ(calls.size(), 1u) << "announced=" << announced << " known=" << known;
-            EXPECT_EQ(calls.front().pluginId, "scripted-first");
-            EXPECT_EQ(calls.front().entry, CardEntry::ReadCertificates);
+            EXPECT_EQ(s.card->log.entries("scripted-first"), std::vector{CardEntry::ReadCertificates});
+            EXPECT_EQ(s.card->log.entries("scripted-second").size(), known ? 0u : 1u);
         }
     }
 }
 
-// Outside secure messaging a certificate id the first plugin does not list is
-// looked for with every plugin.
-TEST(CertDerExport, OutsideSecureMessagingEveryPluginIsAsked)
+// A certificate id the first plugin does not list is looked for with every
+// plugin.
+TEST(CertDerExport, ACertificateTheFirstPluginDoesNotListIsLookedForWithEveryPlugin)
 {
     Scenarios::CardScenario s = Scenarios::Detail::twoPluginCard();
     EXPECT_FALSE(Operations::exportCertDer(s.candidates(), std::string(64, '0'), *s.session).has_value());

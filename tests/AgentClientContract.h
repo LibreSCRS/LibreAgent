@@ -66,9 +66,12 @@
 //       // The same reader and card, its cert an RSA key whose keyUsage permits
 //       // signing only (no key or data encipherment).
 //       static std::unique_ptr<Harness> servingSigningOnlyRsaCert();
-//       // The same reader, its card one that asks for its CAN before reading
-//       // (it hashes on the card), its cert an RSA key permitting encipherment.
-//       static std::unique_ptr<Harness> servingHashOnCardRsaCert();
+//       // The same reader, cert and RSA key (permitting encipherment), on a
+//       // card that asks for its CAN before reading.
+//       static std::unique_ptr<Harness> servingRsaCertBehindTheCan();
+//       // The same key on a card that asks for nothing, its record saying the
+//       // card does not decipher with it.
+//       static std::unique_ptr<Harness> servingRsaCertThatDoesNotDecipher();
 //       // A client with nothing on the other end at all.
 //       static std::unique_ptr<Harness> unreachable();
 //
@@ -493,7 +496,6 @@ TYPED_TEST_P(AgentClientContract, AnRsaKeyWithoutEnciphermentDoesNotDecrypt)
         ASSERT_NE(e, nullptr);
         EXPECT_EQ(e->keyType, LibreSCRS::Agent::KeyType::Rsa);
         EXPECT_TRUE(e->canDecrypt) << "an RSA key permitting encipherment, on a card that decrypts";
-        EXPECT_FALSE(e->signsHashOnCard);
     }
     auto harness = TypeParam::servingSigningOnlyRsaCert();
     ASSERT_NE(harness, nullptr);
@@ -504,16 +506,27 @@ TYPED_TEST_P(AgentClientContract, AnRsaKeyWithoutEnciphermentDoesNotDecrypt)
     EXPECT_TRUE(e->canSign);
 }
 
-// A card that asks for its CAN hashes on the card: its RSA key signs the
-// message, and the card has no decipher primitive to offer.
-TYPED_TEST_P(AgentClientContract, AHashOnCardKeySignsTheMessageAndDoesNotDecrypt)
+// A card that asks for its CAN offers its key the same way as one that asks for
+// nothing: the CAN opens the channel and says nothing of the key.
+TYPED_TEST_P(AgentClientContract, ACardsReadingSecretChangesNothingAboutItsKey)
 {
-    auto harness = TypeParam::servingHashOnCardRsaCert();
+    auto harness = TypeParam::servingRsaCertBehindTheCan();
     ASSERT_NE(harness, nullptr);
     const AgentSnapshot snap = harness->client().snapshot();
     const CertEntry* e = Detail::firstCertOn<TypeParam>(snap);
     ASSERT_NE(e, nullptr);
-    EXPECT_TRUE(e->signsHashOnCard);
+    EXPECT_TRUE(e->canSign);
+    EXPECT_TRUE(e->canDecrypt);
+}
+
+// Whether the card deciphers with a key is the key record's.
+TYPED_TEST_P(AgentClientContract, AKeyTheCardDoesNotDecipherWithDoesNotDecrypt)
+{
+    auto harness = TypeParam::servingRsaCertThatDoesNotDecipher();
+    ASSERT_NE(harness, nullptr);
+    const AgentSnapshot snap = harness->client().snapshot();
+    const CertEntry* e = Detail::firstCertOn<TypeParam>(snap);
+    ASSERT_NE(e, nullptr);
     EXPECT_TRUE(e->canSign);
     EXPECT_FALSE(e->canDecrypt);
 }
@@ -774,11 +787,12 @@ REGISTER_TYPED_TEST_SUITE_P(AgentClientContract, EveryRefusalReachesItsOwnStatus
                             ACardWithoutACertificateIsNamedAfterItsReader, ACertWithoutACommonNameDoesNotNameTheToken,
                             AReaderCarriesItsName, TheCardsConsentRuleReachesTheEntry, ASignWithoutALeaseIsNotLoggedIn,
                             TheKeyFactsReachTheEntry, TheRsaPssCapabilityReachesTheEntry,
-                            AnRsaKeyWithoutEnciphermentDoesNotDecrypt, AHashOnCardKeySignsTheMessageAndDoesNotDecrypt,
-                            ADeriveOnlyKeyArrivesAsOneThatDoesNotSign, AnEcKeyServesItsPoint,
-                            ASignTheAgentRefusesAsInvalidIsInvalidInput, ADecryptTheAgentRefusesAsInvalidIsInvalidInput,
-                            OnlyASigningMechanismIsSentAsASignature, ADeriveAnswersTheSecretOrItsRefusal,
-                            ALoginHoldsUntilItEnds, AnAgentThatDoesNotOfferTheQuestionLeavesItUnanswered,
+                            AnRsaKeyWithoutEnciphermentDoesNotDecrypt, ACardsReadingSecretChangesNothingAboutItsKey,
+                            AKeyTheCardDoesNotDecipherWithDoesNotDecrypt, ADeriveOnlyKeyArrivesAsOneThatDoesNotSign,
+                            AnEcKeyServesItsPoint, ASignTheAgentRefusesAsInvalidIsInvalidInput,
+                            ADecryptTheAgentRefusesAsInvalidIsInvalidInput, OnlyASigningMechanismIsSentAsASignature,
+                            ADeriveAnswersTheSecretOrItsRefusal, ALoginHoldsUntilItEnds,
+                            AnAgentThatDoesNotOfferTheQuestionLeavesItUnanswered,
                             DeriveAndAlwaysAuthenticateAreTheKeysRecord, ACertificateThatOffersNoKeyIsStillListed,
                             OneKeyUnderTwoCertificatesIsReadOnce, APssCertificateKeepsTheCertificatesType,
                             ACertificateWithoutAKeyLeavesTheTokenLabel);

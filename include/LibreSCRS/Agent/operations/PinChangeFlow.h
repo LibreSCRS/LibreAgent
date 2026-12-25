@@ -88,10 +88,9 @@ struct PinManageFlowDeps
 // unblocks it, and the activation of a transport PIN -- alone, or with the key
 // `activateKey` names. The flow opens the card and hands the one step to the
 // plugin that decides for the PIN; the step checks the state it needs, raises
-// its one dialog, makes its call or calls and reports the outcome, and, where
-// the card is read without secure messaging, the state the PIN was left in.
-// Under the rules of secure messaging no state is read, so only a change is
-// taken there. Assumes the request already passed validatePinManageRequest.
+// its one dialog, makes its call or calls and reports the outcome and the
+// state the PIN was left in. Assumes the request already passed
+// validatePinManageRequest.
 [[nodiscard]] CredentialOpResult runPinManage(PinManageFlowDeps& deps, const PinManageRequest& request);
 
 } // namespace LibreSCRS::Agent::Operations

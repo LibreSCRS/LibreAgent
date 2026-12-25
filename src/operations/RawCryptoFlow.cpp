@@ -273,7 +273,7 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         if (!key) {
             return {.status = RawCryptoStatus::KeyNotFound, .key = std::nullopt, .view = view};
         }
-        const RawCryptoStatus status = m_deps.preflight(*key, mechanism, bytes, *session);
+        const RawCryptoStatus status = m_deps.preflight(*key, mechanism, bytes);
         if (status != RawCryptoStatus::Ok) {
             return {.status = status, .key = std::nullopt, .view = view};
         }
@@ -344,7 +344,6 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
             .requester = requester,
             .artifact = artifact,
             .token = m_deps.token,
-            .underSecureMessaging = false,
             .readAgain = [&] { return m_deps.cardViews.read(session, candidates, m_provider, m_deps.token); },
             .forgetDeposit = [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(candidates, *session, pin); },
             // The preparation names the key of the operation in each step.
@@ -354,7 +353,6 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         .mayManageCredentials = m_deps.mayManageCredentials,
         .chargeRequest = promptAllowed,
         .operationActivatesTheKey = false,
-        .listing = m_deps.listing,
     }};
     bool cardChangeReported = false;
     // Judges @p view through the one preparation of the request: its steps,
@@ -389,7 +387,7 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         auto& prepared = std::get<KeyUseVerdict>(verdict);
         usePrompt = prepared.prompt;
         if (preparation.stepsTaken() > stepsBefore) {
-            const RawCryptoStatus again = m_deps.preflight(*prepared.key, mechanism, bytes, *session);
+            const RawCryptoStatus again = m_deps.preflight(*prepared.key, mechanism, bytes);
             if (again != RawCryptoStatus::Ok) {
                 return makeError(refusalOutcome(again), "pkcs11: request refused before any PIN prompt");
             }
@@ -570,8 +568,8 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     //    two keys) is CardError too, and costs the same one prompt. A reply
     //    that does not verify never gets here: it ended the operation above,
     //    with no prompt and no retry. Whatever can be decided before the card -- the
-    //    key's family, the input's length, the peer's point, an RSA mechanism
-    //    the key's card does not take -- the preflight refuses
+    //    key's family, the input's length, the peer's point, a decryption the
+    //    card does not do with the key -- the preflight refuses
     //    before the first prompt.
     const bool consentAsked = alreadyVerified && result.status == RawCryptoStatus::ConsentRequired;
     const bool channelLost = alreadyVerified && !consentAsked && outcome == Outcome::CardError;

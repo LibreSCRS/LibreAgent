@@ -20,7 +20,6 @@
 #include <expected>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -223,8 +222,6 @@ private:
     // The same leave for an operation the host already authorized as PIN
     // management: the unit of the budget of credential changes alone.
     [[nodiscard]] std::function<bool()> mutationUnitFor(const OperationTarget& target) const;
-    // The card's latest listing, as the agent keeps it when it is asked.
-    [[nodiscard]] std::function<std::optional<CredentialSnapshot>()> listingFor(const std::string& cardKey) const;
     // Drops what the agent keeps of the card's lists once a step changed it.
     [[nodiscard]] std::function<void()> cardChangedFor(const std::string& cardKey) const;
 

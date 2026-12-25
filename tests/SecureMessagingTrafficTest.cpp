@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
-// What the card is asked while its session runs under secure messaging.
+// Secure messaging is a transport: the card session wraps the commands, and
+// nothing above it may do another thing because of it.
 //
-// A plain command under secure messaging ends the channel, and a card that
-// stays in it answers the next one with an error. Wrapping every command is
-// the card session's work: these tests cannot see a command, only the plugin
-// calls that lead to one. What they hold is the agent's part: under secure
-// messaging each flow calls only the plugin entries a flow called before --
-// the certificates of each candidate up to the first that has some, that
-// candidate's keys, the operation and the deposit of its PIN -- and nothing
-// of any candidate after it. No list of PINs, no state, no step.
+// Every flow is run on every scripted card twice: once with no channel, once
+// with a channel that comes up in one of the ways a channel does. What a
+// client gets, every plugin call, every dialog with everything it says, and
+// what the card is left with have to be the same.
+//
+// A fault that spoils both runs alike would pass that comparison, so the calls
+// of each flow are also held to a written list (the last part of this file).
 //
 // Every flow runs through production code: the card view, the preparation
-// before the PIN, the signer and its engine, the raw operations. Each test
-// compares the whole call log with the calls it allows, so a call nobody
-// listed fails it.
+// before the PIN, the steps, the signer and its engine, the raw operations.
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
+#include <LibreSCRS/Agent/cache/CardReadCache.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
+#include <LibreSCRS/Agent/cache/CredentialSnapshotCache.h>
 #include <LibreSCRS/Agent/config/ConfigStore.h>
 #include <LibreSCRS/Agent/crypto/Mechanism.h>
 #include <LibreSCRS/Agent/operations/BatchSignFlow.h>
@@ -26,14 +26,16 @@
 #include <LibreSCRS/Agent/operations/CertReadFlow.h>
 #include <LibreSCRS/Agent/operations/LmSeams.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h> // OperationPhaseSink
+#include <LibreSCRS/Agent/operations/PinChangeFlow.h>
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/operations/SignFlow.h>
 #include <LibreSCRS/Agent/operations/SigningEngineProvider.h>
 #include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include "operations/CardView.h"
-#include "operations/CredentialListFlow.h" // recordDecisions
-#include "operations/LmRawCrypto.h"        // bindLmRawCrypto
+#include "operations/CredentialListFlow.h"
+#include "operations/KeyActivationFlow.h"
+#include "operations/LmRawCrypto.h" // bindLmRawCrypto
 #include "operations/RawCryptoFlow.h"
 #include "util/Sha256Hex.h"
 
@@ -56,10 +58,12 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <ostream>
-#include <set>
+#include <sstream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -71,155 +75,118 @@ using namespace LibreSCRS::Agent::Operations;
 namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
 using LibreSCRS::PrompterWire::NoticeKind;
 using LibreSCRS::PrompterWire::PromptPurpose;
+using LibreSCRS::SmartCard::Testing::installStandInChannel;
+using LibreSCRS::SmartCard::Testing::StandInChannel;
 using Scenarios::CardScenario;
 
 namespace {
 
-constexpr std::string_view kFirst = "scripted-first";
-constexpr std::string_view kSecond = "scripted-second";
-
 // --- the flows -------------------------------------------------------------------
 
-enum class Flow : std::uint8_t { CertificateList, Sign, Batch, RawSign, RawDerive };
+enum class Flow : std::uint8_t {
+    CertificateList,
+    Sign,
+    Batch,
+    RawSign,
+    RawDerive,
+    PinList,
+    ChangePin,
+    UnblockPin,
+    ActivatePin,
+    ActivatePinAndKey,
+    ActivateKey,
+};
 
-constexpr Flow kEveryFlow[] = {Flow::CertificateList, Flow::Sign, Flow::Batch, Flow::RawSign, Flow::RawDerive};
-constexpr Flow kEveryOperation[] = {Flow::Sign, Flow::Batch, Flow::RawSign, Flow::RawDerive};
-
-std::string_view nameOf(Flow flow)
+struct NamedFlow
 {
-    switch (flow) {
-    case Flow::CertificateList:
-        return "certificate list";
-    case Flow::Sign:
-        return "sign";
-    case Flow::Batch:
-        return "batch";
-    case Flow::RawSign:
-        return "raw sign";
-    case Flow::RawDerive:
-        return "raw derive";
-    }
-    return "?";
+    std::string_view name;
+    Flow flow;
+};
+
+void PrintTo(const NamedFlow& flow, std::ostream* os)
+{
+    *os << flow.name;
 }
+
+constexpr NamedFlow kEveryFlow[] = {
+    {"certificateList", Flow::CertificateList},
+    {"sign", Flow::Sign},
+    {"batch", Flow::Batch},
+    {"rawSign", Flow::RawSign},
+    {"rawDerive", Flow::RawDerive},
+    {"pinList", Flow::PinList},
+    {"changePin", Flow::ChangePin},
+    {"unblockPin", Flow::UnblockPin},
+    {"activatePin", Flow::ActivatePin},
+    {"activatePinAndKey", Flow::ActivatePinAndKey},
+    {"activateKey", Flow::ActivateKey},
+};
 
 // The two documents of a batch.
 constexpr std::size_t kBatchDocuments = 2;
 
-// How often a request of @p flow reads the card: once, and a batch once per
-// document, each signature against the card in the reader then.
-std::size_t readsOf(Flow flow)
-{
-    return flow == Flow::Batch ? kBatchDocuments : 1U;
-}
-
-// The reads of the card a request of @p flow makes: a listing of
-// certificates, or the use of a key at each read of an operation.
-[[nodiscard]] std::vector<CardViewPurpose> readsFor(Flow flow)
-{
-    return std::vector<CardViewPurpose>(
-        readsOf(flow), flow == Flow::CertificateList ? CardViewPurpose::CertificateListing : CardViewPurpose::KeyUse);
-}
-
-// What the plugin that decides is asked under secure messaging, in order: at
-// each of @p reads its certificates and its keys, then, for an operation, the
-// PIN deposited and the operation itself. A batch the card stops reads fewer
-// than its documents. With @p refused, the card refused every operation of
-// the request, and each is followed by the erase of its deposit, which
-// reaches no card.
-std::vector<CardEntry> decidingCalls(Flow flow, std::size_t reads, bool refused = false)
-{
-    std::vector<CardEntry> calls;
-    for (std::size_t i = 0; i < reads; ++i) {
-        calls.insert(calls.end(), {CardEntry::ReadCertificates, CardEntry::ReadKeys});
-        switch (flow) {
-        case Flow::CertificateList:
-            break;
-        case Flow::Sign:
-        case Flow::Batch:
-        case Flow::RawSign:
-            calls.insert(calls.end(), {CardEntry::DepositPin, CardEntry::Sign});
-            if (refused) {
-                calls.push_back(CardEntry::DepositPin);
-            }
-            break;
-        case Flow::RawDerive:
-            calls.insert(calls.end(), {CardEntry::DepositPin, CardEntry::Decipher});
-            if (refused) {
-                calls.push_back(CardEntry::DepositPin);
-            }
-            break;
-        }
-    }
-    return calls;
-}
-
-std::vector<CardEntry> decidingCalls(Flow flow)
-{
-    return decidingCalls(flow, readsOf(flow));
-}
-
-// Every entry a flow may call under secure messaging: the certificates, the
-// keys, the operation and the deposit, and nothing else.
-std::set<CardEntry> allowedEntries(Flow flow)
-{
-    const auto calls = decidingCalls(flow);
-    return {calls.begin(), calls.end()};
-}
-
 // --- the prompter ----------------------------------------------------------------
 
-struct Asked
+template <typename T>
+std::string shown(const std::optional<T>& value)
 {
-    enum class Form : std::uint8_t { Pin, PinChange, Notice, Can, Mrz } form;
-    PromptOptions options;
-    std::optional<NoticeKind> notice;
-};
+    return value ? std::to_string(static_cast<long long>(*value)) : std::string{"-"};
+}
 
-// Answers every PIN dialog with `pin`, and records every dialog with its
-// options. A step's dialog is answered too: a test that sees one fails on
-// the log, not on a dialog left hanging.
-class RecordingPrompter final : public PrompterClientBase
+// Everything a dialog says, but what differs between two requests of one kind
+// (the prompt's id).
+std::string told(std::string_view form, const PromptOptions& o)
+{
+    std::ostringstream out;
+    out << form << " purpose=" << shown(o.purpose) << " kind=" << o.pinKind << " id=" << o.pinId << " label='"
+        << o.pinLabel << "' key='" << o.keyLabel << "' card='" << o.cardLabel << "' tries=" << shown(o.retriesLeft)
+        << "/" << shown(o.retriesMax) << " length=" << o.minLength << ".." << o.maxLength << " new=" << o.newMinLength
+        << ".." << o.newMaxLength << " optional=" << o.newPinOptional << " target=" << o.targetPinKind << " '"
+        << o.targetPinLabel << "' uses=" << shown(o.usesLeft) << " unblocks=" << shown(o.unblocksLeft)
+        << " activation=" << shown(o.keyActivation) << " guidance=" << o.guidanceKey << " recovery=" << o.recovery;
+    return out.str();
+}
+
+// The holder: knows every value of the card, and signs with the PIN the last
+// dialog set.
+class Holder final : public PrompterClientBase
 {
 public:
-    std::vector<Asked> log;
+    std::vector<std::string> log;
     std::string pin{Scenarios::kPinValue};
 
     PromptResult requestPin(const PromptOptions& options) override
     {
-        log.push_back({Asked::Form::Pin, options, std::nullopt});
-        return {PromptStatus::Ok, LibreSCRS::Secure::String{pin}, ""};
+        log.push_back(told("pin", options));
+        const bool code = options.purpose == PromptPurpose::Unblock;
+        return {PromptStatus::Ok, LibreSCRS::Secure::String{code ? std::string{Scenarios::kPukValue} : pin}, ""};
     }
     PinChangePromptResult requestPinChange(const PromptOptions& options) override
     {
-        log.push_back({Asked::Form::PinChange, options, std::nullopt});
-        return {PromptStatus::Ok, LibreSCRS::Secure::String{pin}, LibreSCRS::Secure::String{Scenarios::kNewPinValue},
-                ""};
+        log.push_back(told("pin change", options));
+        std::string current = pin;
+        if (options.purpose == PromptPurpose::Unblock) {
+            current = Scenarios::kPukValue;
+        } else if (options.purpose == PromptPurpose::ActivatePin) {
+            current = Scenarios::kTransportValue;
+        }
+        pin = Scenarios::kNewPinValue;
+        return {PromptStatus::Ok, LibreSCRS::Secure::String{current}, LibreSCRS::Secure::String{pin}, ""};
     }
     PromptStatus showNotice(NoticeKind kind, const PromptOptions& options) override
     {
-        log.push_back({Asked::Form::Notice, options, kind});
+        log.push_back(told("notice " + std::to_string(static_cast<int>(kind)), options));
         return PromptStatus::Ok;
     }
     PromptResult requestCan(const PromptOptions& options) override
     {
-        log.push_back({Asked::Form::Can, options, std::nullopt});
+        log.push_back(told("can", options));
         return {PromptStatus::Error, std::nullopt, "no access number here"};
     }
     PromptResult requestMrz(const PromptOptions& options) override
     {
-        log.push_back({Asked::Form::Mrz, options, std::nullopt});
+        log.push_back(told("mrz", options));
         return {PromptStatus::Error, std::nullopt, "no MRZ here"};
-    }
-
-    [[nodiscard]] std::vector<const Asked*> of(Asked::Form form) const
-    {
-        std::vector<const Asked*> out;
-        for (const auto& asked : log) {
-            if (asked.form == form) {
-                out.push_back(&asked);
-            }
-        }
-        return out;
     }
 };
 
@@ -249,24 +216,34 @@ std::unique_ptr<CardSessionHolder> holderOver(const CardScenario& card)
     return std::make_unique<CardSessionHolder>("Scripted reader", std::move(factory), std::move(resolver));
 }
 
-// The snapshot the list flow keeps of @p card, read as it reads it.
-CredentialSnapshot listingOf(const CardScenario& card)
-{
-    const auto view =
-        resolveCardView(*card.session, card.candidates(), CardViewPurpose::PinManagement, LibreSCRS::CancelToken{});
-    const auto listing = LmCredentialManager{}.list(*view);
-    CredentialSnapshot snapshot;
-    snapshot.records = toCredentialRecords(listing.entries, listing.keys);
-    snapshot.keys = toCredentialKeys(listing.keys);
-    recordDecisions(snapshot.records, *view);
-    snapshot.version = 1;
-    return snapshot;
-}
-
 // An ECDH peer on the card key's curve.
 std::vector<std::uint8_t> peerPoint()
 {
     return LibreSCRS::Agent::Test::encodedPublicPoint(LibreSCRS::Agent::Test::ecKey("P-256").get());
+}
+
+template <typename Result>
+std::string told(const Result& result)
+{
+    return "outcome " + std::to_string(static_cast<int>(result.outcome)) + " code " +
+           std::to_string(static_cast<int>(result.code)) + " " + result.msgKey + " '" + result.msgFallback + "'";
+}
+
+std::string told(const CredentialOpResult& result)
+{
+    return "outcome " + std::to_string(static_cast<int>(result.outcome)) + " tries " + shown(result.retriesLeft) +
+           " blocked " + std::to_string(result.blocked) + " after " + result.pinStateAfter.value_or("-");
+}
+
+std::string told(const CredentialRecord& r)
+{
+    std::ostringstream out;
+    out << r.id << " " << r.kind << " '" << r.label << "' " << r.state << " tries=" << shown(r.retriesLeft) << "/"
+        << shown(r.retriesMax) << " uses=" << shown(r.usesLeft) << "/" << shown(r.usesMax)
+        << " unblocks=" << shown(r.unblocksLeft) << " change=" << r.canChange << " unblock=" << r.unblockable
+        << " by=" << r.unblockedBy.value_or("-") << " activate=" << r.activatable << " recovery=" << r.recovery
+        << " protects=" << r.protects.size() << " guidance=" << r.blockedGuidanceKey.value_or("-");
+    return out.str();
 }
 
 // One card and everything a flow runs through, the signing engine included.
@@ -293,17 +270,16 @@ public:
 
     CardScenario card;
     FakeCardViewSource cardViews;
-    RecordingPrompter prompter;
-    // The card's latest listing, as the agent keeps it; none: never listed.
-    std::optional<CredentialSnapshot> listing;
+    Holder prompter;
 
     [[nodiscard]] bool engineReady() const
     {
         return m_engine->snapshot().engine != nullptr;
     }
 
-    // Runs @p flow once, as a new request; whether it ended Ok.
-    bool run(Flow flow)
+    // Runs @p flow once, as a new request, and says what the client got. A
+    // change of a PIN or a key is asked for as a client asks: after a listing.
+    std::string run(Flow flow)
     {
         m_holder = holderOver(card);
         switch (flow) {
@@ -317,8 +293,20 @@ public:
             return raw(Mechanism::EcdsaSign, std::vector<std::uint8_t>(32, 0x5A));
         case Flow::RawDerive:
             return raw(Mechanism::EcdhDerive, peerPoint());
+        case Flow::PinList:
+            return pinList();
+        case Flow::ChangePin:
+            return manage("change");
+        case Flow::UnblockPin:
+            return manage("unblock");
+        case Flow::ActivatePin:
+            return manage("activate_pin");
+        case Flow::ActivatePinAndKey:
+            return manage("activate_pin", card.key);
+        case Flow::ActivateKey:
+            return activateKey();
         }
-        return false;
+        return "?";
     }
 
 private:
@@ -333,7 +321,7 @@ private:
         return p;
     }
 
-    bool certificateList()
+    std::string certificateList()
     {
         CertReadFlow flow{CertReadFlowDeps{
             .holder = *m_holder,
@@ -352,10 +340,18 @@ private:
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
         }};
         const auto result = flow.run();
-        return result.outcome == CertReadFlow::Outcome::Ok && !result.certs.empty();
+        std::string out = told(result);
+        for (const auto& c : result.certs) {
+            out += "; certificate signs=" + std::to_string(c.signingCapable);
+        }
+        for (const auto& k : result.keys) {
+            out += "; key '" + k.label + "' pin=" + k.pinId.value_or("-") +
+                   " pending=" + std::to_string(k.activationPending) + " activatable=" + std::to_string(k.activatable);
+        }
+        return out;
     }
 
-    bool sign()
+    std::string sign()
     {
         SignFlow flow{SignFlowDeps{
             .holder = *m_holder,
@@ -373,12 +369,11 @@ private:
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
             .mayManageCredentials = [] { return true; },
             .cardChanged = [] {},
-            .listing = [this] { return listing; },
         }};
-        return flow.run().outcome == SignFlow::Outcome::Ok;
+        return told(flow.run());
     }
 
-    bool batch()
+    std::string batch()
     {
         std::vector<BatchDocumentInput> documents;
         for (std::size_t i = 0; i < kBatchDocuments; ++i) {
@@ -403,12 +398,11 @@ private:
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
             .mayManageCredentials = [] { return true; },
             .cardChanged = [] {},
-            .listing = [this] { return listing; },
         }};
-        return flow.run().outcome == BatchSignFlow::Outcome::Ok;
+        return told(flow.run());
     }
 
-    bool raw(Mechanism mechanism, const std::vector<std::uint8_t>& input)
+    std::string raw(Mechanism mechanism, const std::vector<std::uint8_t>& input)
     {
         RawCryptoFlowDeps deps{
             .holder = *m_holder,
@@ -435,12 +429,100 @@ private:
             .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
             .mayManageCredentials = [] { return true; },
             .cardChanged = [] {},
-            .listing = [this] { return listing; },
         };
         bindLmRawCrypto(deps);
         RawCryptoFlow flow{std::move(deps)};
         const auto result = mechanism == Mechanism::EcdhDerive ? flow.runDerive(input) : flow.runSign(mechanism, input);
-        return result.outcome == RawCryptoFlow::Outcome::Ok;
+        return "outcome " + std::to_string(static_cast<int>(result.outcome)) + " " + result.msgFallback;
+    }
+
+    std::string pinList()
+    {
+        CredentialListFlow flow{CredentialListFlowDeps{
+            .holder = *m_holder,
+            .cardViews = cardViews,
+            .credentials = m_credentials,
+            .prompter = prompter,
+            .serializer = m_serializer,
+            .cache = m_cache,
+            .snapshotCache = m_snapshots,
+            .phaseSink = m_phaseSink,
+            .cardKey = "card-A",
+            .requester = "test-client",
+            .artifact = "credentials",
+            .token = m_source.token(),
+            .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
+        }};
+        const auto result = flow.run();
+        std::string out = told(result);
+        for (const auto& record : result.snapshot.records) {
+            out += "; " + told(record);
+        }
+        for (const auto& key : result.snapshot.keys) {
+            out += "; key activatable=" + std::to_string(key.activatable);
+        }
+        return out;
+    }
+
+    std::string manage(std::string verb, const std::optional<LibreSCRS::Plugin::KeyId>& key = std::nullopt)
+    {
+        const std::string listed = pinList();
+        const auto snapshot = m_snapshots.get("card-A");
+        PinManageRequest request;
+        request.cardKey = "card-A";
+        request.pinId = pinIdText(card.pin).value_or("-");
+        request.verb = std::move(verb);
+        if (key) {
+            request.activateKey = std::vector<std::uint8_t>(key->bytes.begin(), key->bytes.end());
+        }
+        if (const auto valid = validatePinManageRequest(request, snapshot ? &*snapshot : nullptr); !valid) {
+            return listed + "; refused " + std::to_string(static_cast<int>(valid.error()));
+        }
+        PinManageFlowDeps deps{
+            .holder = *m_holder,
+            .cardViews = cardViews,
+            .credentialManager = m_credentials,
+            .prompter = prompter,
+            .serializer = m_serializer,
+            .cache = m_cache,
+            .snapshotCache = m_snapshots,
+            .cardReadCache = m_reads,
+            .phaseSink = m_phaseSink,
+            .snapshot = &*snapshot,
+            .cardKey = "card-A",
+            .requester = "test-client",
+            .reader = "Scripted reader",
+            .artifact = "",
+            .token = m_source.token(),
+            .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
+        };
+        return listed + "; " + told(runPinManage(deps, request));
+    }
+
+    std::string activateKey()
+    {
+        const std::string listed = pinList();
+        return listed + "; " +
+               told(runKeyActivation(KeyActivationFlowDeps{
+                   .holder = *m_holder,
+                   .cardViews = cardViews,
+                   .credentials = m_credentials,
+                   .prompter = prompter,
+                   .serializer = m_serializer,
+                   .cache = m_cache,
+                   .snapshotCache = m_snapshots,
+                   .cardReadCache = m_reads,
+                   .phaseSink = m_phaseSink,
+                   .snapshot = m_snapshots.get("card-A"),
+                   .key = card.key,
+                   .cardKey = "card-A",
+                   .requester = "test-client",
+                   .reader = "Scripted reader",
+                   .artifact = "",
+                   .token = m_source.token(),
+                   .refusalGenerationAtPublish = PublishedRefusalGeneration{0},
+                   .mayManageCredentials = [] { return true; },
+               }));
     }
 
     std::filesystem::path m_dir;
@@ -453,557 +535,253 @@ private:
     LmCredentialManager m_credentials;
     PromptSerializer m_serializer;
     CredentialCache m_cache;
+    CredentialSnapshotCache m_snapshots;
+    CardReadCache m_reads;
     NullPhaseSink m_phaseSink;
     LibreSCRS::CancelSource m_source;
     BatchPinHolder m_pinHolder;
 };
 
-// --- the ways a session comes to run under secure messaging -----------------------
+// --- the ways a card comes to run under secure messaging ---------------------------
 
-// A card under secure messaging, and which of its candidates the rules let a
-// flow reach: those it passes over with one certificate read, the one that
-// decides, and every other, which nothing may touch.
-struct SecureMessagingCard
+struct Way
 {
     std::string_view name;
-    CardScenario (*make)();
-    std::vector<std::string_view> passedOver;
-    std::string_view deciding;
+    void (*apply)(CardScenario&);
 };
 
-void PrintTo(const SecureMessagingCard& card, std::ostream* os)
+[[nodiscard]] bool isRead(CardEntry entry)
 {
-    *os << card.name;
+    return entry == CardEntry::ReadCertificates || entry == CardEntry::ReadKeys || entry == CardEntry::GetPinList;
 }
 
-// (a) the channel is there before the first call.
-const SecureMessagingCard kEstablished{"established", &Scenarios::secureMessagingAlreadyEstablished, {}, kFirst};
-// (b) the first certificate read raises it, and the card said it would.
-const SecureMessagingCard kLiveAnnounced{"liveAnnounced", &Scenarios::firstReadRaisesLiveChannelAnnounced, {}, kFirst};
-const SecureMessagingCard kFailedAnnounced{
-    "failedAnnounced", &Scenarios::firstReadRaisesFailedChannelAnnounced, {}, kFirst};
-// (c) the first certificate read raises it, and nobody said it would.
-const SecureMessagingCard kLiveUnannounced{
-    "liveUnannounced", &Scenarios::firstReadRaisesLiveChannelUnannounced, {}, kFirst};
-const SecureMessagingCard kFailedUnannounced{
-    "failedUnannounced", &Scenarios::firstReadRaisesFailedChannelUnannounced, {}, kFirst};
-// (d) the card asks for a channel and none comes up.
-const SecureMessagingCard kRequiredNoCertificates{
-    "requiredFirstWithoutCertificates", &Scenarios::channelRequiredFirstCandidateWithoutCertificates, {}, kSecond};
-const SecureMessagingCard kRequiredReadFails{
-    "requiredFirstReadFails", &Scenarios::channelRequiredFirstReadFailsBeforeChannel, {kFirst}, kSecond};
-// (e) the first candidate raises the channel and has nothing.
-const SecureMessagingCard kEmptyFirstView{
-    "emptyFirstView", &Scenarios::emptyFirstViewUnderSecureMessaging, {kFirst}, kSecond};
+// The first call of the kind @p in says raises the channel, whichever plugin
+// it is made to.
+void raiseIn(CardScenario& card, bool (*in)(CardEntry), StandInChannel channel)
+{
+    auto raised = std::make_shared<bool>(false);
+    for (const auto& plugin : card.plugins) {
+        plugin->script.onCall = [raised, in, channel](CardEntry entry, LibreSCRS::SmartCard::CardSession& session) {
+            if (!*raised && in(entry)) {
+                *raised = true;
+                installStandInChannel(session, channel);
+            }
+        };
+    }
+}
 
-const std::vector<SecureMessagingCard> kEverySecureMessagingCard{
-    kEstablished,       kLiveAnnounced,          kFailedAnnounced,   kLiveUnannounced,
-    kFailedUnannounced, kRequiredNoCertificates, kRequiredReadFails, kEmptyFirstView,
+void announce(CardScenario& card)
+{
+    for (const auto& plugin : card.plugins) {
+        plugin->script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
+    }
+}
+
+constexpr Way kEveryWay[] = {
+    {"a live channel before the first call",
+     [](CardScenario& c) { installStandInChannel(*c.session, StandInChannel::LiveSecureMessaging); }},
+    {"a failed channel before the first call",
+     [](CardScenario& c) { installStandInChannel(*c.session, StandInChannel::FailedSecureMessaging); }},
+    {"announced and never raised", [](CardScenario& c) { announce(c); }},
+    {"announced, raised by the first read",
+     [](CardScenario& c) {
+         announce(c);
+         raiseIn(c, &isRead, StandInChannel::LiveSecureMessaging);
+     }},
+    {"unannounced, raised by the first read",
+     [](CardScenario& c) { raiseIn(c, &isRead, StandInChannel::LiveSecureMessaging); }},
+    {"raised by the first read, and failed",
+     [](CardScenario& c) { raiseIn(c, &isRead, StandInChannel::FailedSecureMessaging); }},
+    {"raised in the step",
+     [](CardScenario& c) {
+         raiseIn(c, [](CardEntry entry) { return !isRead(entry); }, StandInChannel::LiveSecureMessaging);
+     }},
 };
 
-std::string testNameOf(const ::testing::TestParamInfo<SecureMessagingCard>& info)
+// --- what is compared ---------------------------------------------------------------
+
+// All a request left behind that anybody can see.
+std::string everythingAfter(Rig& rig, Flow flow)
 {
-    return std::string{info.param.name};
+    std::ostringstream out;
+    out << "client: " << rig.run(flow) << "\ncalls:\n" << describe(rig.card.card->log.calls()) << "dialogs:\n";
+    for (const auto& dialog : rig.prompter.log) {
+        out << dialog << "\n";
+    }
+    out << "reads:";
+    for (const auto purpose : rig.cardViews.reads) {
+        out << " " << static_cast<int>(purpose);
+    }
+    out << "\ncard:";
+    const auto counters = rig.card.card->counters();
+    for (const auto& pin : counters.pins) {
+        out << " [" << describe(pin.pin) << " state=" << static_cast<int>(pin.state) << " tries=" << pin.retriesLeft
+            << " uses=" << shown(pin.usesLeft) << " unblocks=" << shown(pin.unblocksLeft) << "]";
+    }
+    for (const bool pending : counters.keysPendingActivation) {
+        out << " pending=" << pending;
+    }
+    return out.str();
 }
 
-// The whole log of one request of @p flow against what the rules allow: every
-// call is one of the calls listed for its candidate, a candidate passed over
-// had its certificates read once and nothing else, the deciding one exactly
-// the calls of the flow, and every other candidate nothing at all. @p reads:
-// how often the request read the card; by default every read of the flow.
-void expectOnlyTheAllowedCalls(const CardScenario& card, const SecureMessagingCard& sm, Flow flow,
-                               std::optional<std::size_t> reads = std::nullopt, bool refused = false)
+// Every card of the table that does not come with a channel of its own.
+std::vector<Scenarios::NamedScenario> cardsWithoutAChannel()
 {
-    const std::size_t times = reads.value_or(readsOf(flow));
-    SCOPED_TRACE(std::string{nameOf(flow)});
-    const auto allowed = allowedEntries(flow);
+    std::vector<Scenarios::NamedScenario> out;
+    for (const auto& scenario : Scenarios::all()) {
+        const CardScenario card = scenario.make();
+        const bool asks = std::ranges::any_of(card.plugins, [](const auto& plugin) {
+            return plugin->script.preReadAuth != LibreSCRS::Auth::PreReadAuthMethod::None ||
+                   plugin->script.channel != ChannelOnCertificateRead::None;
+        });
+        if (!asks && !card.session->carriesSecureMessaging()) {
+            out.push_back(scenario);
+        }
+    }
+    return out;
+}
+
+class SecureMessagingParity : public ::testing::TestWithParam<NamedFlow>
+{};
+
+} // namespace
+
+TEST_P(SecureMessagingParity, TheChannelChangesNothing)
+{
+    const auto cards = cardsWithoutAChannel();
+    ASSERT_GE(cards.size(), 50U);
+    for (const auto& scenario : cards) {
+        Rig plain{scenario.make()};
+        ASSERT_TRUE(plain.engineReady());
+        const std::string expected = everythingAfter(plain, GetParam().flow);
+        for (const Way& way : kEveryWay) {
+            CardScenario card = scenario.make();
+            way.apply(card);
+            Rig rig{std::move(card)};
+            EXPECT_EQ(everythingAfter(rig, GetParam().flow), expected) << scenario.name << ", " << way.name;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryFlow, SecureMessagingParity, ::testing::ValuesIn(kEveryFlow),
+                         [](const ::testing::TestParamInfo<NamedFlow>& info) { return std::string{info.param.name}; });
+
+// --- the written list ------------------------------------------------------------------
+
+namespace {
+
+// One call as two characters: which plugin of the card (1, 2) and what it was
+// asked. A deposit of an empty value is the erasure of one.
+std::string written(const CardScenario& card)
+{
+    const auto letter = [](const CardCall& call) {
+        switch (call.entry) {
+        case CardEntry::ReadCertificates:
+            return 'C';
+        case CardEntry::ReadKeys:
+            return 'K';
+        case CardEntry::GetPinList:
+            return 'P';
+        case CardEntry::ChangePin:
+            return 'H';
+        case CardEntry::UnblockPin:
+            return 'U';
+        case CardEntry::ActivateTransportPin:
+            return 'T';
+        case CardEntry::ActivateSigningKey:
+            return 'A';
+        case CardEntry::DepositPin:
+            return call.valueLengths.empty() || call.valueLengths.front() == 0 ? 'e' : 'D';
+        case CardEntry::Sign:
+            return 'S';
+        case CardEntry::Decipher:
+            return 'X';
+        case CardEntry::ClearCredentials:
+            return 'c';
+        case CardEntry::ReadCard:
+        case CardEntry::ReadTokenInfo:
+        case CardEntry::SetCredentials:
+            return '?';
+        }
+        return '?';
+    };
+    std::string out;
     for (const CardCall& call : card.card->log.calls()) {
-        const bool passedOver = std::ranges::find(sm.passedOver, call.pluginId) != sm.passedOver.end();
-        if (passedOver) {
-            EXPECT_EQ(call.entry, CardEntry::ReadCertificates) << "a candidate passed over: " << describe(call);
-        } else if (call.pluginId == sm.deciding) {
-            EXPECT_TRUE(allowed.contains(call.entry)) << "not a call of this flow: " << describe(call);
-        } else {
-            ADD_FAILURE() << "a candidate after the first with data: " << describe(call);
-        }
+        const auto plugin = std::ranges::find_if(
+            card.plugins, [&](const auto& candidate) { return candidate->pluginId() == call.pluginId; });
+        out += out.empty() ? "" : " ";
+        out += std::to_string(std::distance(card.plugins.begin(), plugin) + 1);
+        out += letter(call);
     }
-    for (const auto passed : sm.passedOver) {
-        EXPECT_EQ(card.card->log.entries(passed), std::vector<CardEntry>(times, CardEntry::ReadCertificates))
-            << passed << ": one certificate read for each read of the card";
-    }
-    const auto deciding = card.card->log.calls(sm.deciding);
-    EXPECT_EQ(card.card->log.entries(sm.deciding), decidingCalls(flow, times, refused)) << describe(deciding);
-    // An erase of a deposit follows an operation, and carries no value.
-    for (std::size_t i = 1; i < deciding.size(); ++i) {
-        if (deciding[i].entry == CardEntry::DepositPin &&
-            (deciding[i - 1].entry == CardEntry::Sign || deciding[i - 1].entry == CardEntry::Decipher)) {
-            EXPECT_EQ(deciding[i].valueLengths, std::vector<std::size_t>{0}) << "an erase: " << describe(deciding);
-        }
-    }
-    EXPECT_EQ(card.card->log.count(CardEntry::GetPinList), 0U);
+    return out;
 }
 
-[[nodiscard]] std::size_t mutations(const CardScenario& card)
-{
-    std::size_t n = 0;
-    for (const auto entry : {CardEntry::ChangePin, CardEntry::UnblockPin, CardEntry::ActivateTransportPin,
-                             CardEntry::ActivateSigningKey}) {
-        n += card.card->log.count(entry);
-    }
-    return n;
-}
-
-} // namespace
-
-// --- each flow, under each way to secure messaging ------------------------------
-
-TEST(SecureMessagingTraffic, CertificateListUnderSecureMessagingReadsOnlyTheFirstView)
-{
-    for (const auto& sm : kEverySecureMessagingCard) {
-        SCOPED_TRACE(std::string{sm.name});
-        Rig rig{sm.make()};
-
-        EXPECT_TRUE(rig.run(Flow::CertificateList)) << "the certificates are listed as they were";
-        expectOnlyTheAllowedCalls(rig.card, sm, Flow::CertificateList);
-        EXPECT_EQ(rig.cardViews.reads, readsFor(Flow::CertificateList)) << "the card is read once";
-        EXPECT_TRUE(rig.prompter.log.empty());
-    }
-}
-
-TEST(SecureMessagingTraffic, SignUnderSecureMessagingCallsOnlyCertificatesKeysDepositAndSign)
-{
-    for (const auto& sm : kEverySecureMessagingCard) {
-        for (const Flow flow : {Flow::Sign, Flow::Batch}) {
-            SCOPED_TRACE(std::string{sm.name} + ", " + std::string{nameOf(flow)});
-            Rig rig{sm.make()};
-            ASSERT_TRUE(rig.engineReady());
-
-            EXPECT_TRUE(rig.run(flow));
-            expectOnlyTheAllowedCalls(rig.card, sm, flow);
-            EXPECT_EQ(rig.cardViews.reads, readsFor(flow)) << "no read but the signature's own";
-            EXPECT_EQ(rig.prompter.of(Asked::Form::Pin).size(), 1U) << "one PIN dialog, of the operation";
-            EXPECT_EQ(rig.prompter.log.size(), 1U);
-        }
-    }
-}
-
-TEST(SecureMessagingTraffic, RawSignUnderSecureMessagingCallsOnlyCertificatesKeysDepositAndSign)
-{
-    for (const auto& sm : kEverySecureMessagingCard) {
-        SCOPED_TRACE(std::string{sm.name});
-        Rig rig{sm.make()};
-
-        EXPECT_TRUE(rig.run(Flow::RawSign));
-        expectOnlyTheAllowedCalls(rig.card, sm, Flow::RawSign);
-        EXPECT_EQ(rig.cardViews.reads, readsFor(Flow::RawSign));
-        EXPECT_EQ(rig.prompter.of(Asked::Form::Pin).size(), 1U);
-        EXPECT_EQ(rig.prompter.log.size(), 1U);
-    }
-}
-
-// --- the steps before the PIN ------------------------------------------------------
-
-namespace {
-
-// A row of the table that decides what comes before the PIN dialog, as a card
-// in that state. Under secure messaging no row offers a step.
-struct PreparationRow
+struct WrittenFlow
 {
     std::string_view name;
     CardScenario (*make)();
-    // The read shows the key waiting for activation: a notice ends the
-    // operation before its PIN dialog.
-    bool endsWithANotice;
-    // Every operation of the request ends Ok: the card takes the PIN as it
-    // is, with no step before it.
-    bool expectedOk;
+    Flow flow;
+    std::string_view calls;
 };
 
-void PrintTo(const PreparationRow& row, std::ostream* os)
+CardScenario oneActivePlugin()
 {
-    *os << row.name;
+    return Scenarios::operationalPinActiveKey();
 }
 
-const PreparationRow kPreparationRows[] = {
-    {"unblock", &Scenarios::blockedPinHolderRecoveryResetOnly, false, false},
-    {"unblockAndSet", &Scenarios::blockedPinHolderRecoverySetsNewPin, false, false},
-    {"blocked", &Scenarios::blockedPinNoRecovery, false, false},
-    {"change", &Scenarios::pinNeedsChangeChangeable, false, false},
-    {"needsChange", &Scenarios::pinNeedsChangeNotChangeable, false, false},
-    {"activatePin", &Scenarios::transportPinActivatableKeyActive, false, false},
-    {"activatePinAndKey", &Scenarios::transportPinKeyPendingActivatable, true, false},
-    {"transport", &Scenarios::transportPinNotActivatable, false, false},
-    {"activateKey", &Scenarios::operationalPinKeyPendingActivatable, true, false},
-    {"keyNotActive", &Scenarios::operationalPinKeyPendingNotActivatable, true, false},
-    {"use", &Scenarios::operationalPinActiveKey, false, true},
+// A use of a key reads certificates, keys, PINs; the management of a PIN reads
+// PINs, certificates, keys; a listing of certificates reads no PIN. A client
+// lists before it asks for a change, and every step is followed by one read. A
+// PIN a step changed is forgotten by every plugin of the card, and every
+// document of a batch is signed on a read of its own.
+constexpr WrittenFlow kWritten[] = {
+    {"one plugin, CertificateList", &oneActivePlugin, Flow::CertificateList, "1C 1K"},
+    {"one plugin, Sign", &oneActivePlugin, Flow::Sign, "1C 1K 1P 1D 1S"},
+    {"one plugin, Batch", &oneActivePlugin, Flow::Batch, "1C 1K 1P 1D 1S 1C 1K 1P 1D 1S"},
+    {"one plugin, RawSign", &oneActivePlugin, Flow::RawSign, "1C 1K 1P 1D 1S"},
+    {"one plugin, RawDerive", &oneActivePlugin, Flow::RawDerive, "1C 1K 1P 1D 1X"},
+    {"one plugin, PinList", &oneActivePlugin, Flow::PinList, "1P 1C 1K"},
+    {"one plugin, ChangePin", &oneActivePlugin, Flow::ChangePin, "1P 1C 1K 1P 1C 1K 1H 1e 1P 1C 1K"},
+    {"two plugins, CertificateList", &Scenarios::twoPluginsAgree, Flow::CertificateList, "1C 1K"},
+    {"two plugins, Sign", &Scenarios::twoPluginsAgree, Flow::Sign, "1C 1K 1P 1D 1S"},
+    {"two plugins, Batch", &Scenarios::twoPluginsAgree, Flow::Batch, "1C 1K 1P 1D 1S 1C 1K 1P 1D 1S"},
+    {"two plugins, RawSign", &Scenarios::twoPluginsAgree, Flow::RawSign, "1C 1K 1P 1D 1S"},
+    {"two plugins, RawDerive", &Scenarios::twoPluginsAgree, Flow::RawDerive, "1C 1K 1P 1D 1X"},
+    {"two plugins, PinList", &Scenarios::twoPluginsAgree, Flow::PinList, "1P 1C 1K"},
+    {"two plugins, ChangePin", &Scenarios::twoPluginsAgree, Flow::ChangePin, "1P 1C 1K 1P 1C 1K 1H 1e 2e 1P 1C 1K"},
+    {"an unblock", &Scenarios::blockedPinHolderRecoveryResetOnly, Flow::UnblockPin, "1P 1C 1K 1P 1C 1K 1U 1e 1P 1C 1K"},
+    {"an unblock the second plugin knows", &Scenarios::onlyTheSecondPluginOffersTheUnblock, Flow::UnblockPin,
+     "1P 1C 1K 2P 1P 1C 1K 2P 2U 1e 2e 1P 1C 1K"},
+    {"a signature with a blocked PIN", &Scenarios::blockedPinHolderRecoveryResetOnly, Flow::Sign,
+     "1C 1K 1P 1U 1e 1C 1K 1P 1D 1S"},
+    {"a raw signature with a blocked PIN", &Scenarios::blockedPinHolderRecoveryResetOnly, Flow::RawSign,
+     "1C 1K 1P 1U 1e 1C 1K 1P 1D 1S"},
+    {"a signature the second plugin unblocks for", &Scenarios::onlyTheSecondPluginOffersTheUnblock, Flow::Sign,
+     "1C 1K 1P 2P 2U 1e 2e 1C 1K 1P 1D 1S"},
+    {"a transport PIN and its key", &Scenarios::transportPinKeyPendingActivatable, Flow::ActivatePinAndKey,
+     "1P 1C 1K 1P 1C 1K 1T 1e 1A 1P 1C 1K"},
+    {"a transport PIN alone", &Scenarios::transportPinActivatableKeyActive, Flow::ActivatePin,
+     "1P 1C 1K 1P 1C 1K 1T 1e 1P 1C 1K"},
+    {"a key alone", &Scenarios::operationalPinKeyPendingActivatable, Flow::ActivateKey,
+     "1P 1C 1K 1C 1K 1P 1A 1C 1K 1P"},
+    {"a signature with a transport PIN", &Scenarios::transportPinKeyPendingActivatable, Flow::Sign,
+     "1C 1K 1P 1T 1e 1A 1C 1K 1P 1D 1S"},
 };
 
-// How the rules of secure messaging come to hold on a card of one plugin.
-struct Rules
-{
-    std::string_view name;
-    // The session carries a live channel before the first call.
-    bool channelOnTheSession = false;
-    // The card says it asks for a channel.
-    bool announced = false;
-    // The first certificate read raises a channel, live or failed.
-    ChannelOnCertificateRead raised = ChannelOnCertificateRead::None;
-};
-
-const Rules kEveryRules[] = {
-    {"channel on the session", true, false, ChannelOnCertificateRead::None},
-    {"asked for, never raised", false, true, ChannelOnCertificateRead::None},
-    {"raised live, announced", false, true, ChannelOnCertificateRead::Live},
-    {"raised failed, announced", false, true, ChannelOnCertificateRead::Failed},
-    {"raised live, unannounced", false, false, ChannelOnCertificateRead::Live},
-    {"raised failed, unannounced", false, false, ChannelOnCertificateRead::Failed},
-};
-
-// The deciding plugin of every card of the table: the only one.
-const SecureMessagingCard kOnePlugin{"one plugin", nullptr, {}, kFirst};
-
-class SecureMessagingPreparation : public ::testing::TestWithParam<PreparationRow>
-{};
-
 } // namespace
 
-// Each row of the table, on a card whose plugin reads the state even under
-// secure messaging and whose latest listing says what step the PIN needs: no
-// step, no list of PINs, no state read again. What the read says of the key
-// may end the operation with a notice; nothing else is asked.
-TEST_P(SecureMessagingPreparation, PreparationUnderSecureMessagingCallsNothingOnTheCard)
+TEST(SecureMessagingTraffic, EveryFlowMakesTheCallsWrittenHere)
 {
-    const PreparationRow& row = GetParam();
-    for (const Rules& rules : kEveryRules) {
-        for (const Flow flow : kEveryOperation) {
-            SCOPED_TRACE(std::string{nameOf(flow)} + ", " + std::string{rules.name});
-            Rig rig{row.make()};
-            // The listing was made before the card ran under the rules: it
-            // knows the PIN's state.
-            rig.listing = listingOf(rig.card);
-            rig.card.card->log.clear();
-            rig.card.plugin().script.readsStateUnderSecureMessaging = true;
-            if (rules.channelOnTheSession) {
-                LibreSCRS::SmartCard::Testing::installStandInChannel(
-                    *rig.card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+    for (const WrittenFlow& written : kWritten) {
+        for (std::size_t way = 0; way <= std::size(kEveryWay); ++way) {
+            CardScenario card = written.make();
+            if (way < std::size(kEveryWay)) {
+                kEveryWay[way].apply(card);
             }
-            if (rules.announced) {
-                rig.card.plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-            }
-            rig.card.plugin().script.channel = rules.raised;
-            if (rules.raised != ChannelOnCertificateRead::None) {
-                ASSERT_FALSE(rig.card.session->carriesSecureMessaging()) << "no channel before the first read";
-            }
-
-            const bool ok = rig.run(flow);
-            EXPECT_EQ(ok, row.expectedOk);
-
-            EXPECT_EQ(mutations(rig.card), 0U) << describe(rig.card.card->log.calls());
-            EXPECT_EQ(rig.card.card->log.count(CardEntry::GetPinList), 0U);
-            // Each read is an operation's own: none follows a step. A batch
-            // stops at a document the card refuses.
-            const std::size_t operations =
-                rig.card.card->log.count(CardEntry::Sign) + rig.card.card->log.count(CardEntry::Decipher);
-            EXPECT_EQ(rig.cardViews.count(CardViewPurpose::KeyUse), rig.cardViews.reads.size());
-            EXPECT_EQ(rig.cardViews.reads.size(), row.endsWithANotice ? 1U : operations) << "no read after a step";
-            EXPECT_LE(rig.cardViews.reads.size(), readsOf(flow));
-            EXPECT_TRUE(rig.prompter.of(Asked::Form::PinChange).empty()) << "no step dialog";
-            for (const Asked* asked : rig.prompter.of(Asked::Form::Pin)) {
-                EXPECT_EQ(asked->options.purpose, PromptPurpose::Use) << "no step dialog";
-            }
-            if (row.endsWithANotice) {
-                EXPECT_FALSE(ok);
-                EXPECT_EQ(rig.card.card->log.entries(), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
-                    << "a notice adds no call: " << describe(rig.card.card->log.calls());
-                EXPECT_EQ(rig.prompter.of(Asked::Form::Notice).size(), 1U);
-            } else {
-                // The whole log, call by call, for the reads the request made.
-                expectOnlyTheAllowedCalls(rig.card, kOnePlugin, flow, rig.cardViews.reads.size(), !ok);
-                EXPECT_EQ(rig.prompter.of(Asked::Form::Pin).size(), 1U) << "the PIN is asked for as usual";
-                EXPECT_TRUE(rig.prompter.of(Asked::Form::Notice).empty());
-            }
+            Rig rig{std::move(card)};
+            static_cast<void>(rig.run(written.flow));
+            EXPECT_EQ(::written(rig.card), written.calls)
+                << written.name << ", " << (way < std::size(kEveryWay) ? kEveryWay[way].name : "no channel");
         }
     }
-}
-
-INSTANTIATE_TEST_SUITE_P(EveryRow, SecureMessagingPreparation, ::testing::ValuesIn(kPreparationRows),
-                         [](const ::testing::TestParamInfo<PreparationRow>& info) {
-                             return std::string{info.param.name};
-                         });
-
-// A key that waits for activation, read as waiting under secure messaging:
-// the notice says so, and the card is asked nothing for it -- not the PIN,
-// not the operation.
-TEST(SecureMessagingTraffic, NoticeUnderSecureMessagingCallsNothingOnTheCard)
-{
-    for (const auto& sm : kEverySecureMessagingCard) {
-        for (const bool activatable : {true, false}) {
-            for (const Flow flow : kEveryOperation) {
-                SCOPED_TRACE(std::string{sm.name} + ", " + std::string{nameOf(flow)} +
-                             (activatable ? ", activatable" : ", not activatable"));
-                CardScenario card = sm.make();
-                Scenarios::Detail::keyWaitsForActivation(card, activatable);
-                for (const auto& plugin : card.plugins) {
-                    plugin->script.readsStateUnderSecureMessaging = true;
-                }
-                Rig rig{std::move(card)};
-
-                EXPECT_FALSE(rig.run(flow));
-
-                ASSERT_EQ(rig.prompter.log.size(), 1U);
-                EXPECT_EQ(rig.prompter.log.front().form, Asked::Form::Notice);
-                EXPECT_EQ(rig.prompter.log.front().notice, NoticeKind::KeyNotActive);
-                for (const CardCall& call : rig.card.card->log.calls()) {
-                    const bool passedOver = std::ranges::find(sm.passedOver, call.pluginId) != sm.passedOver.end();
-                    EXPECT_TRUE(passedOver || call.pluginId == sm.deciding) << describe(call);
-                }
-                EXPECT_EQ(rig.card.card->log.entries(sm.deciding),
-                          (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
-                    << describe(rig.card.card->log.calls(sm.deciding));
-                for (const auto passed : sm.passedOver) {
-                    EXPECT_EQ(rig.card.card->log.entries(passed), std::vector{CardEntry::ReadCertificates});
-                }
-            }
-        }
-    }
-}
-
-// --- what is never read ----------------------------------------------------------
-
-// The PINs are listed only when a client asks for the list. An operation reads
-// none under secure messaging, also when the agent keeps a listing of the
-// card.
-TEST(SecureMessagingTraffic, PinListIsNotReadOnTheOperationPathUnderSecureMessaging)
-{
-    for (const auto& sm : kEverySecureMessagingCard) {
-        for (const bool listed : {false, true}) {
-            for (const Flow flow : kEveryOperation) {
-                SCOPED_TRACE(std::string{sm.name} + ", " + std::string{nameOf(flow)} +
-                             (listed ? ", listed before" : ", never listed"));
-                Rig rig{sm.make()};
-                if (listed) {
-                    rig.listing = listingOf(Scenarios::Detail::twoPluginCard());
-                }
-
-                EXPECT_TRUE(rig.run(flow));
-
-                EXPECT_EQ(rig.card.card->log.count(CardEntry::GetPinList), 0U) << describe(rig.card.card->log.calls());
-                EXPECT_EQ(rig.cardViews.count(CardViewPurpose::PinManagement), 0U);
-                expectOnlyTheAllowedCalls(rig.card, sm, flow);
-            }
-        }
-    }
-}
-
-namespace {
-
-class SecureMessagingCandidates : public ::testing::TestWithParam<SecureMessagingCard>
-{};
-
-} // namespace
-
-// Under secure messaging the first candidate with data is the last one
-// touched, in every flow. One passed over for having nothing had its
-// certificates read once, and nothing else.
-TEST_P(SecureMessagingCandidates, NoCandidateAfterTheFirstWithDataIsTouchedUnderSecureMessaging)
-{
-    const SecureMessagingCard& sm = GetParam();
-    for (const Flow flow : kEveryFlow) {
-        Rig rig{sm.make()};
-
-        EXPECT_TRUE(rig.run(flow)) << nameOf(flow);
-
-        expectOnlyTheAllowedCalls(rig.card, sm, flow);
-        for (const auto& plugin : rig.card.plugins) {
-            const auto id = plugin->pluginId();
-            const bool reached = id == sm.deciding || std::ranges::find(sm.passedOver, id) != sm.passedOver.end();
-            if (!reached) {
-                EXPECT_TRUE(rig.card.card->log.calls(id).empty())
-                    << nameOf(flow) << ": " << describe(rig.card.card->log.calls(id));
-            }
-        }
-    }
-}
-
-// (a)-(c) and (e): the ways to a channel in which a candidate after the first
-// with data exists to be left alone.
-INSTANTIATE_TEST_SUITE_P(EveryWay, SecureMessagingCandidates,
-                         ::testing::Values(kEstablished, kLiveAnnounced, kFailedAnnounced, kLiveUnannounced,
-                                           kFailedUnannounced, kEmptyFirstView),
-                         testNameOf);
-
-// --- what the PIN dialog says -----------------------------------------------------
-
-namespace {
-
-class SecureMessagingPrompt : public ::testing::TestWithParam<SecureMessagingCard>
-{};
-
-} // namespace
-
-// The PIN dialog under secure messaging names the PIN as the agent's latest
-// listing of the card did -- its kind, label and bounds -- and never with a
-// count of tries: the listing is from another session, and a wrong PIN since
-// is not in it. With no listing the kind is unknown. Nothing is read for it.
-TEST_P(SecureMessagingPrompt, PromptUnderSecureMessagingUsesOnlyCachedPinFacts)
-{
-    const SecureMessagingCard& sm = GetParam();
-    for (const Flow flow : kEveryOperation) {
-        SCOPED_TRACE(std::string{nameOf(flow)});
-        {
-            // Never listed.
-            Rig rig{sm.make()};
-            rig.card.card->log.clear();
-            EXPECT_TRUE(rig.run(flow));
-            expectOnlyTheAllowedCalls(rig.card, sm, flow);
-
-            const auto dialogs = rig.prompter.of(Asked::Form::Pin);
-            ASSERT_EQ(dialogs.size(), 1U);
-            const PromptOptions& o = dialogs.front()->options;
-            EXPECT_EQ(o.pinKind, "unknown");
-            EXPECT_EQ(o.pinId, pinIdText(rig.card.pin).value());
-            EXPECT_FALSE(o.keyLabel.empty());
-            EXPECT_TRUE(o.pinLabel.empty());
-            EXPECT_FALSE(o.retriesLeft.has_value());
-            EXPECT_FALSE(o.retriesMax.has_value());
-            EXPECT_EQ(rig.card.card->log.count(CardEntry::GetPinList), 0U);
-        }
-        {
-            // Listed earlier, outside secure messaging, with every try left.
-            const CardScenario earlier = Scenarios::Detail::twoPluginCard();
-            Rig rig{sm.make()};
-            ASSERT_EQ(earlier.key, rig.card.key) << "the same card, listed in another session";
-            rig.listing = listingOf(earlier);
-            const auto record = std::ranges::find(rig.listing->records, rig.card.pin, &CredentialRecord::pin);
-            ASSERT_NE(record, rig.listing->records.end());
-            ASSERT_NE(record->kind, "unknown");
-            ASSERT_FALSE(record->label.empty());
-            ASSERT_EQ(record->retriesLeft, 3);
-            ASSERT_EQ(record->retriesMax, 3);
-            ASSERT_TRUE(record->minLength.has_value());
-            ASSERT_TRUE(record->maxLength.has_value());
-
-            // A request with a wrong PIN spends a try the listing does not know of.
-            rig.prompter.pin = std::string{Scenarios::kWrongValue};
-            rig.card.card->log.clear();
-            EXPECT_FALSE(rig.run(flow));
-            // The card refused the PIN at the first signature: one read,
-            // its deposit and its operation, nothing after it.
-            expectOnlyTheAllowedCalls(rig.card, sm, flow, 1U, /*refused=*/true);
-            ASSERT_EQ(rig.card.card->pin(rig.card.pin).retriesLeft, 2) << "the card took the try";
-            EXPECT_EQ(rig.prompter.of(Asked::Form::Pin).size(), 1U)
-                << "a wrong PIN ends the request; no dialog of it follows";
-
-            // The next request.
-            rig.prompter.pin = std::string{Scenarios::kPinValue};
-            rig.prompter.log.clear();
-            rig.card.card->log.clear();
-            EXPECT_TRUE(rig.run(flow));
-            expectOnlyTheAllowedCalls(rig.card, sm, flow);
-
-            const auto dialogs = rig.prompter.of(Asked::Form::Pin);
-            ASSERT_EQ(dialogs.size(), 1U);
-            const PromptOptions& o = dialogs.front()->options;
-            EXPECT_EQ(o.pinKind, record->kind);
-            EXPECT_EQ(o.pinLabel, record->label);
-            EXPECT_EQ(o.minLength, static_cast<std::uint32_t>(*record->minLength));
-            EXPECT_EQ(o.maxLength, static_cast<std::uint32_t>(*record->maxLength));
-            EXPECT_FALSE(o.retriesLeft.has_value()) << "the listing's 3 of 3 is not what the card holds now";
-            EXPECT_FALSE(o.retriesMax.has_value());
-            EXPECT_EQ(rig.card.card->log.count(CardEntry::GetPinList), 0U);
-        }
-    }
-}
-
-// A channel on the session, and (d): the card asks for a channel the session
-// does not carry -- the read's decision, not the session, says the rules hold.
-INSTANTIATE_TEST_SUITE_P(SessionAndDecision, SecureMessagingPrompt,
-                         ::testing::Values(kEstablished, kRequiredNoCertificates, kRequiredReadFails), testNameOf);
-
-// --- a channel the first read raises ----------------------------------------------
-
-namespace {
-
-class SecureMessagingRaisedByTheRead : public ::testing::TestWithParam<SecureMessagingCard>
-{};
-
-} // namespace
-
-// The session carries no channel when the flow starts; the first certificate
-// read raises it, announced or not, and it stays up or fails. Every flow
-// takes the rules from that call on: no second candidate, no list of PINs.
-TEST_P(SecureMessagingRaisedByTheRead, SecureMessagingRaisedByTheFirstReadIsHonouredByEveryFlow)
-{
-    const SecureMessagingCard& sm = GetParam();
-    for (const Flow flow : kEveryFlow) {
-        Rig rig{sm.make()};
-        ASSERT_FALSE(rig.card.session->carriesSecureMessaging()) << "no channel before the first read";
-
-        EXPECT_TRUE(rig.run(flow)) << nameOf(flow);
-
-        expectOnlyTheAllowedCalls(rig.card, sm, flow);
-        EXPECT_TRUE(rig.card.card->log.calls(kSecond).empty()) << nameOf(flow);
-    }
-}
-
-// (b) and (c), each with a channel that stays up and one that fails.
-INSTANTIATE_TEST_SUITE_P(BothWays, SecureMessagingRaisedByTheRead,
-                         ::testing::Values(kLiveAnnounced, kFailedAnnounced, kLiveUnannounced, kFailedUnannounced),
-                         testNameOf);
-
-// --- without secure messaging ------------------------------------------------------
-
-namespace {
-
-// What a card of one plugin is asked without secure messaging by one request
-// of @p flow that ends Ok: the listing of certificates reads its certificates
-// and keys; an operation reads every list at each read, then deposits the PIN
-// and runs.
-std::vector<CardEntry> plainCalls(Flow flow)
-{
-    std::vector<CardEntry> calls;
-    for (std::size_t i = 0; i < readsOf(flow); ++i) {
-        calls.insert(calls.end(), {CardEntry::ReadCertificates, CardEntry::ReadKeys});
-        if (flow == Flow::CertificateList) {
-            continue;
-        }
-        calls.insert(calls.end(), {CardEntry::GetPinList, CardEntry::DepositPin,
-                                   flow == Flow::RawDerive ? CardEntry::Decipher : CardEntry::Sign});
-    }
-    return calls;
-}
-
-} // namespace
-
-// Nothing of a listing of certificates comes from the PINs, and one plugin
-// has no second reading of them to agree with: they are not read. Every
-// operation still reads them, for the state of the key's PIN.
-TEST(SecureMessagingTraffic, WithoutSecureMessagingOnlyTheCertificateListOfOnePluginReadsNoPins)
-{
-    for (const Flow flow : kEveryFlow) {
-        SCOPED_TRACE(std::string{nameOf(flow)});
-        Rig rig{Scenarios::operationalPinActiveKey()};
-        ASSERT_EQ(rig.card.candidates().size(), 1U);
-        ASSERT_TRUE(rig.engineReady());
-
-        EXPECT_TRUE(rig.run(flow));
-
-        EXPECT_EQ(rig.card.card->log.entries(), plainCalls(flow)) << describe(rig.card.card->log.calls());
-        EXPECT_EQ(rig.cardViews.reads, readsFor(flow));
-    }
-}
-
-// Two plugins serve the card: the listing of certificates reads the card's
-// view alone, its certificates and keys, and no PIN of either.
-TEST(SecureMessagingTraffic, WithoutSecureMessagingTheCertificateListOfTwoPluginsReadsTheCardsViewOnly)
-{
-    Rig rig{Scenarios::twoPluginsAgree()};
-    ASSERT_EQ(rig.card.candidates().size(), 2U);
-
-    EXPECT_TRUE(rig.run(Flow::CertificateList));
-
-    EXPECT_EQ(rig.card.card->log.entries(), (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys}))
-        << describe(rig.card.card->log.calls());
-    EXPECT_TRUE(rig.card.card->log.entries(kSecond).empty());
-    EXPECT_EQ(rig.cardViews.reads, readsFor(Flow::CertificateList));
 }

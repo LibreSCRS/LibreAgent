@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include "operations/CertDerExport.h"
-#include "operations/CardView.h" // walkCardPlugins
-#include "util/Sha256Hex.h"      // sha256Hex
+#include "util/Sha256Hex.h" // sha256Hex
 #include <LibreSCRS/Logging.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
-#include <LibreSCRS/CancelToken.h>
-#include <algorithm>
 #include <functional>
-#include <memory>
 
 namespace LibreSCRS::Agent::Operations {
 
@@ -26,36 +22,29 @@ std::optional<std::vector<std::uint8_t>> matchCertDer(const std::vector<std::vec
 
 namespace {
 
-// The DER @p match finds in the certificates of the first plugin that has
-// it. The plugins are read as every read of the card walks them
-// (walkCardPlugins): under the rules of secure messaging only the first
-// plugin with certificates is touched, whether or not it has the one asked
-// for.
+// The DER @p match finds in the certificates of the first plugin that has it,
+// asked in order.
 std::optional<std::vector<std::uint8_t>> exportFirst(
     const CandidateList& candidates, LibreSCRS::SmartCard::CardSession& session,
     const std::function<std::optional<std::vector<std::uint8_t>>(std::span<const LibreSCRS::Plugin::CertificateData>)>&
         match)
 {
-    std::optional<std::vector<std::uint8_t>> found;
-    walkCardPlugins(
-        session, candidates, LibreSCRS::Plugin::CardCapabilities::PKI, LibreSCRS::CancelToken{},
-        [&](const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& cand, bool&) -> PluginVisit {
-            if (!LibreSCRS::Plugin::hasCapability(cand->capabilities(), LibreSCRS::Plugin::CardCapabilities::PKI)) {
-                return {};
-            }
-            std::vector<LibreSCRS::Plugin::CertificateData> certs;
-            try {
-                certs = cand->readCertificates(session);
-            } catch (...) {
-                log::warn("certder: a candidate threw on readCertificates; skipping");
-            }
-            found = match(certs);
-            const bool hasData = std::ranges::any_of(certs, [](const LibreSCRS::Plugin::CertificateData& certificate) {
-                return !certificate.derBytes.empty();
-            });
-            return PluginVisit{.primaryHasData = hasData, .done = found.has_value()};
-        });
-    return found;
+    for (const auto& candidate : candidates) {
+        if (!candidate ||
+            !LibreSCRS::Plugin::hasCapability(candidate->capabilities(), LibreSCRS::Plugin::CardCapabilities::PKI)) {
+            continue;
+        }
+        std::vector<LibreSCRS::Plugin::CertificateData> certs;
+        try {
+            certs = candidate->readCertificates(session);
+        } catch (...) {
+            log::warn("certder: a candidate threw on readCertificates; skipping");
+        }
+        if (auto found = match(certs)) {
+            return found;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace

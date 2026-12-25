@@ -175,10 +175,16 @@ struct SocketContractTraits
         return make({}, /*withCert=*/true, holderName(), /*signingCapable=*/true, kDigitalSignature);
     }
 
-    static std::unique_ptr<Harness> servingHashOnCardRsaCert()
+    static std::unique_ptr<Harness> servingRsaCertBehindTheCan()
     {
         return make({}, /*withCert=*/true, holderName(), /*signingCapable=*/true, kKeyEncipherment,
                     W::PreReadAuth::Can);
+    }
+
+    static std::unique_ptr<Harness> servingRsaCertThatDoesNotDecipher()
+    {
+        return make([](T::FakeSocketAgent& fake) { fake.setDeciphers(certId(), false); },
+                    /*withCert=*/true, holderName(), /*signingCapable=*/true, kKeyEncipherment);
     }
 
     static std::unique_ptr<Harness> servingDeriveOnlyEcCert()

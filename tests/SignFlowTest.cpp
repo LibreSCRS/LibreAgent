@@ -27,7 +27,6 @@
 #include <LibreSCRS/Agent/wire/ErrorCode.h>
 
 #include "fakes/CardScenarios.h"
-#include "fakes/ListedPin.h"
 #include "fakes/FakeCardViewSource.h"
 #include "operations/CardView.h"
 #include "util/Sha256Hex.h"
@@ -219,8 +218,6 @@ struct Harness
     // The client's leave to take such a step.
     std::function<bool()> mayManage = [] { return true; };
     int cardChanges = 0;
-    // The card's latest listing, as the agent keeps it.
-    std::optional<CredentialSnapshot> listing;
 
     SignParams baseParams() const
     {
@@ -258,7 +255,6 @@ struct Harness
                 LibreSCRS::Agent::PublishedRefusalGeneration{cache.refusalGenerationFor("card-A")},
             .mayManageCredentials = mayManage,
             .cardChanged = [this] { ++cardChanges; },
-            .listing = [this] { return listing; },
         }};
     }
 };
@@ -656,36 +652,4 @@ TEST(SignFlow, EachStateNoStepMendsEndsWithAMessageOfItsOwn)
         EXPECT_EQ(r.msgKey, msgKey);
         EXPECT_FALSE(r.msgFallback.empty()) << msgKey;
     }
-}
-
-// Under the rules of secure messaging the read lists no PIN: the dialog names
-// the key's PIN as the card's listing did, without its count of tries.
-TEST(SignFlow, PromptUnderSecureMessagingNamesThePinAsTheListingDid)
-{
-    Harness h;
-    h.card.plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-    h.listing = ListedPin::listing(h.card.pin, h.card.key);
-    h.signer.cardPin = std::string{CardScenarios::kPinValue};
-    h.prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue}, ""};
-
-    const auto r = h.make().run();
-
-    ASSERT_EQ(r.outcome, SignFlow::Outcome::Ok);
-    ASSERT_EQ(h.prompter.pinOptions.size(), 1U);
-    const auto& o = h.prompter.pinOptions.front();
-    EXPECT_EQ(o.pinKind, "sign");
-    EXPECT_EQ(o.pinId, pinIdText(h.card.pin).value());
-    EXPECT_EQ(o.pinLabel, ListedPin::kLabel);
-    EXPECT_EQ(o.minLength, static_cast<std::uint32_t>(ListedPin::kMinLength));
-    EXPECT_EQ(o.maxLength, static_cast<std::uint32_t>(ListedPin::kMaxLength));
-    EXPECT_EQ(o.retriesLeft, std::nullopt);
-    EXPECT_EQ(o.retriesMax, std::nullopt);
-
-    Harness unlisted;
-    unlisted.card.plugin().script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-    unlisted.signer.cardPin = std::string{CardScenarios::kPinValue};
-    unlisted.prompter.pinResult = {PromptStatus::Ok, LibreSCRS::Secure::String{CardScenarios::kPinValue}, ""};
-    ASSERT_EQ(unlisted.make().run().outcome, SignFlow::Outcome::Ok);
-    ASSERT_EQ(unlisted.prompter.pinOptions.size(), 1U);
-    EXPECT_EQ(unlisted.prompter.pinOptions.front().pinKind, "unknown") << "no listing: the kind is not known";
 }

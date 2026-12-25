@@ -155,6 +155,17 @@ void FakeSocketAgent::setSignsRsaPss(const std::string& certId, bool on)
     }
 }
 
+void FakeSocketAgent::setDeciphers(const std::string& certId, bool on)
+{
+    const std::lock_guard lock{m_mutex};
+    for (auto& r : m_readers) {
+        for (auto& c : r.certs) {
+            if (c.certId == certId)
+                c.deciphers = on;
+        }
+    }
+}
+
 void FakeSocketAgent::setCertInfoSignsRsaPss(const std::string& certId, bool on)
 {
     const std::lock_guard lock{m_mutex};
@@ -631,6 +642,7 @@ W::CertListResult FakeSocketAgent::buildListing(const std::string& card) const
             ki.keyType = c.keyType;
             ki.keyBits = c.keyBits;
             ki.canSign = c.signingCapable;
+            ki.canDecipher = c.deciphers && c.keyType == KeyType::Rsa;
             ki.canDerive = c.canDerive;
             ki.canSignPss = c.keySignsPss;
             ki.alwaysAuthenticate = c.alwaysAuthenticate;

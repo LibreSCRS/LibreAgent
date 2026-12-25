@@ -5,7 +5,6 @@
 #include "operations/PinMutationSteps.h"
 #include <LibreSCRS/Agent/backend/PromptTypes.h>
 #include <LibreSCRS/Agent/backend/PrompterWire.h>
-#include <LibreSCRS/Agent/value/CredentialRecord.h>
 
 #include <cstdint>
 #include <expected>
@@ -36,8 +35,6 @@
 // After a step the card is read again and the list is judged anew from the
 // top. A request takes at most two steps and no step twice; one that would
 // need a third, or a step it may not take, ends with the notice of that row.
-// Under the rules of secure messaging no step is offered at all: no state is
-// read there, and a step taken on a state not read is a guess.
 //
 // A step is taken only with the client's leave to manage the card's PINs,
 // asked once, the first time a step would be offered. A dialog of the request
@@ -114,18 +111,9 @@ struct KeyUseMessage
 };
 [[nodiscard]] KeyUseMessage keyUseMessage(LibreSCRS::PrompterWire::NoticeKind kind);
 
-// The record of @p listing that is the PIN @p pin and lists @p key among the
-// keys it protects; none when no record is, or more than one. A record of
-// another PIN that lists the key, or one of the same PIN that does not, lends
-// a dialog about the key nothing.
-[[nodiscard]] const CredentialRecord* listedRecordOf(const std::optional<CredentialSnapshot>& listing,
-                                                     const LibreSCRS::Plugin::PinId& pin,
-                                                     const LibreSCRS::Plugin::KeyId& key);
-
 struct KeyUsePreparationDeps
 {
-    // Where the steps run. readAgain reads the card after a step;
-    // underSecureMessaging is set by the preparation for each step.
+    // Where the steps run. readAgain reads the card after a step.
     PinStepEnv steps;
     // The key of the operation in a read of the card.
     std::function<std::expected<ResolvedKey, KeyRefusal>(const CardView&)> resolve;
@@ -139,11 +127,6 @@ struct KeyUsePreparationDeps
     // The operation is the activation of its key: a key that waits for
     // activation and can be activated is Ready rather than a step.
     bool operationActivatesTheKey = false;
-    // The card's latest listing. Under the rules of secure messaging a read
-    // lists no PIN; the PIN dialog then names the key's PIN as the listing
-    // did -- its kind, label and length bounds, never its count of tries.
-    // Unwired or none: the PIN's kind is unknown.
-    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 class KeyUsePreparation
@@ -187,7 +170,7 @@ private:
         Use
     };
 
-    [[nodiscard]] bool mayTake(Row row, const CardView& view);
+    [[nodiscard]] bool mayTake(Row row);
     [[nodiscard]] bool charge();
 
     KeyUsePreparationDeps m_deps;

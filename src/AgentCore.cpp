@@ -45,8 +45,7 @@ runRawCrypto(Mechanism mechanism, Operations::CardSessionHolder& holder, Operati
              Operations::PromptSerializer& serializer, CredentialCache& cache, const std::string& cardKey,
              const std::string& requester, const KeyIdentityBytes& key, std::span<const std::uint8_t> bytes,
              const Pkcs11Broker::LeasePinState& pinState, LibreSCRS::CancelToken token,
-             PublishedRefusalGeneration refusalGenerationAtPublish, std::function<void()> cardChanged,
-             std::function<std::optional<CredentialSnapshot>()> listing)
+             PublishedRefusalGeneration refusalGenerationAtPublish, std::function<void()> cardChanged)
 {
     const LibreSCRS::CancelToken shutdown = token;
     NullPhaseSink phaseSink;
@@ -89,7 +88,6 @@ runRawCrypto(Mechanism mechanism, Operations::CardSessionHolder& holder, Operati
         .mayManageCredentials = [gate = pinState.mayManageCredentials,
                                  shutdown] { return !shutdown.isCancelled() && gate && gate(); },
         .cardChanged = std::move(cardChanged),
-        .listing = std::move(listing),
     };
     // The preflight and the three card operations, each in its own slot.
     Operations::bindLmRawCrypto(deps);
@@ -315,14 +313,12 @@ void AgentCore::runRawCryptoOnWorker(Mechanism mechanism, const std::string& rea
         rc->readerId, rc->readerName,
         [done, input, cardKey = rc->cardKey, requester, key, pinState, ctx, mechanism,
          refusalGenerationAtPublish](Operations::CardSessionHolder& holder) {
-            auto result = runRawCrypto(
-                mechanism, holder, *ctx->prompter, *ctx->serializer, *ctx->credentials, cardKey, requester, key, *input,
-                pinState, ctx->shutdown, refusalGenerationAtPublish,
-                [ctx, cardKey] {
-                    ctx->snapshotCache->invalidate(cardKey);
-                    ctx->readCache->invalidate(cardKey);
-                },
-                [ctx, cardKey] { return ctx->snapshotCache->get(cardKey); });
+            auto result =
+                runRawCrypto(mechanism, holder, *ctx->prompter, *ctx->serializer, *ctx->credentials, cardKey, requester,
+                             key, *input, pinState, ctx->shutdown, refusalGenerationAtPublish, [ctx, cardKey] {
+                                 ctx->snapshotCache->invalidate(cardKey);
+                                 ctx->readCache->invalidate(cardKey);
+                             });
             // A plaintext or a derived secret: wiped on every way out, the
             // teardown skip included. Handed on, it is moved and leaves nothing.
             const SecureZeroOnExit wipe{result.bytes};

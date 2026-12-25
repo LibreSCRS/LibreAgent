@@ -698,10 +698,9 @@ struct PluginScript
     // may raise a channel it never announced, or announce one it never raises.
     LibreSCRS::Auth::PreReadAuthMethod preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::None;
     ChannelOnCertificateRead channel = ChannelOnCertificateRead::None;
-    // The in-tree plugins read neither PIN state nor key state on a card that
-    // asks for a channel or under secure messaging. true makes this one read
-    // them all the same, for a test of a rule that must hold even then.
-    bool readsStateUnderSecureMessaging = false;
+    // Called in every read and every change of the card, once the entry is
+    // logged: a test raises the card's channel here, in the call it means.
+    std::function<void(CardEntry, LibreSCRS::SmartCard::CardSession&)> onCall;
 
     // What this plugin makes of each record of the card: edit it in place,
     // return false to leave it out of the list. A plugin that renames a PIN
@@ -811,6 +810,7 @@ protected:
         const std::lock_guard lock{m_card->mutex};
         record(CardEntry::ReadCertificates);
         failIfScripted(CardEntry::ReadCertificates); // a read that fails does so before the channel is up
+        called(CardEntry::ReadCertificates, session);
         using LibreSCRS::SmartCard::Testing::installStandInChannel;
         using LibreSCRS::SmartCard::Testing::StandInChannel;
         if (script.channel == ChannelOnCertificateRead::Live && !session.hasLiveSecureChannel()) {
@@ -832,8 +832,9 @@ protected:
         const std::lock_guard lock{m_card->mutex};
         record(CardEntry::ReadKeys);
         failIfScripted(CardEntry::ReadKeys);
+        called(CardEntry::ReadKeys, session);
         std::vector<KeyData> out;
-        for (auto& [index, key] : viewOfKeys(session)) {
+        for (auto& [index, key] : viewOfKeys()) {
             out.push_back(std::move(key));
         }
         return out;
@@ -844,8 +845,9 @@ protected:
         const std::lock_guard lock{m_card->mutex};
         record(CardEntry::GetPinList);
         failIfScripted(CardEntry::GetPinList);
+        called(CardEntry::GetPinList, session);
         std::vector<PinStatusEntry> out;
-        for (auto& [index, pin] : viewOfPins(session)) {
+        for (auto& [index, pin] : viewOfPins()) {
             out.push_back(std::move(pin));
         }
         return out;
@@ -860,13 +862,14 @@ protected:
         call.valueLengths = {oldPin.size(), newPin.size()};
         m_card->log.add(std::move(call));
         failIfScripted(CardEntry::ChangePin);
+        called(CardEntry::ChangePin, session);
         if (const auto scripted = scriptedAnswer(CardEntry::ChangePin)) {
             return *scripted;
         }
         if (oldPin.empty() || newPin.empty()) {
             return answer(PINResultOutcome::InvalidPin);
         }
-        const auto target = onePin(session, pin);
+        const auto target = onePin(pin);
         if (!target) {
             return answer(PINResultOutcome::PluginError);
         }
@@ -894,13 +897,14 @@ protected:
         call.valueLengths = {transportValue.size(), newPin.size()};
         m_card->log.add(std::move(call));
         failIfScripted(CardEntry::ActivateTransportPin);
+        called(CardEntry::ActivateTransportPin, session);
         if (const auto scripted = scriptedAnswer(CardEntry::ActivateTransportPin)) {
             return *scripted;
         }
         if (transportValue.empty() || newPin.empty()) {
             return answer(PINResultOutcome::InvalidPin);
         }
-        const auto target = onePin(session, pin);
+        const auto target = onePin(pin);
         if (!target) {
             return answer(PINResultOutcome::PluginError);
         }
@@ -930,13 +934,14 @@ protected:
         call.valueLengths = {pukValue.size(), newPin.size()};
         m_card->log.add(std::move(call));
         failIfScripted(CardEntry::UnblockPin);
+        called(CardEntry::UnblockPin, session);
         if (const auto scripted = scriptedAnswer(CardEntry::UnblockPin)) {
             return *scripted;
         }
         if (pukValue.empty()) {
             return answer(PINResultOutcome::InvalidPin);
         }
-        const auto target = onePin(session, pin);
+        const auto target = onePin(pin);
         if (!target) {
             return answer(PINResultOutcome::PluginError);
         }
@@ -944,7 +949,7 @@ protected:
         if (!entry.unblockable || entry.unblockStyle == UnblockStyle::Unknown) {
             return answer(PINResultOutcome::Unsupported);
         }
-        const auto code = onePin(session, puk);
+        const auto code = onePin(puk);
         if (entry.unblockedBy != puk || !code) {
             return answer(PINResultOutcome::PluginError);
         }
@@ -989,20 +994,21 @@ protected:
         call.valueLengths = {signPin.size()};
         m_card->log.add(std::move(call));
         failIfScripted(CardEntry::ActivateSigningKey);
+        called(CardEntry::ActivateSigningKey, session);
         if (const auto scripted = scriptedAnswer(CardEntry::ActivateSigningKey)) {
             return *scripted;
         }
         if (signPin.empty()) {
             return answer(PINResultOutcome::InvalidPin);
         }
-        const auto target = oneKey(session, key);
+        const auto target = oneKey(key);
         if (!target || target->second.protection != LibreSCRS::Plugin::KeyProtection::Pin || !target->second.pin) {
             return answer(PINResultOutcome::PluginError);
         }
         if (!target->second.activatable) {
             return answer(PINResultOutcome::Unsupported);
         }
-        const auto keyPin = onePin(session, *target->second.pin);
+        const auto keyPin = onePin(*target->second.pin);
         if (!keyPin) {
             return answer(PINResultOutcome::PluginError);
         }
@@ -1041,7 +1047,7 @@ protected:
         failIfScripted(CardEntry::Sign);
         SignResult result;
         result.outcome = SignResultOutcome::PluginError;
-        const auto target = oneKey(session, key);
+        const auto target = oneKey(key);
         if (!target || !target->second.canSign ||
             !ScriptedCardDetail::takesForSigning(m_card->keys[target->first].material, mechanism, data.size())) {
             return result; // before a PIN is presented
@@ -1092,7 +1098,7 @@ protected:
         failIfScripted(CardEntry::Decipher);
         DecipherResult result;
         result.outcome = DecipherResultOutcome::PluginError;
-        const auto target = oneKey(session, key);
+        const auto target = oneKey(key);
         if (!target ||
             !(mechanism == DecipherMechanism::ECDH_RAW ? target->second.canDerive : target->second.canDecipher)) {
             return result; // before a PIN is presented
@@ -1161,6 +1167,12 @@ private:
             throw std::runtime_error{"scripted card: " + std::string{toString(entry)} + " failed"};
         }
     }
+    void called(CardEntry entry, CardSession& session) const
+    {
+        if (script.onCall) {
+            script.onCall(entry, session);
+        }
+    }
     [[nodiscard]] std::optional<PINResult> scriptedAnswer(CardEntry entry) const
     {
         const auto it = script.pinResults.find(entry);
@@ -1226,7 +1238,7 @@ private:
         if (key.protection != KeyProtection::Pin || !key.pin) {
             return Presented::NotPossible;
         }
-        const auto keyPin = onePin(session, *key.pin);
+        const auto keyPin = onePin(*key.pin);
         const auto deposit = m_deposits.find({&session, *key.pin});
         if (!keyPin || deposit == m_deposits.end()) {
             return Presented::NotPossible; // nothing deposited: no PIN is presented
@@ -1238,54 +1250,31 @@ private:
         return cardPin.lifecycle == PinState::Operational ? Presented::Accepted : Presented::NotPossible;
     }
 
-    [[nodiscard]] bool readsState(const CardSession& session) const
-    {
-        // A plugin reads no state on a card it knows to ask for a channel, nor
-        // while the session carries secure messaging. One that raises a channel
-        // it never announced has no such knowledge until the channel is up.
-        const bool channelCard =
-            script.preReadAuth != LibreSCRS::Auth::PreReadAuthMethod::None || session.carriesSecureMessaging();
-        return script.readsStateUnderSecureMessaging || !channelCard;
-    }
-
     // (index on the card, the record as this plugin publishes it)
-    [[nodiscard]] std::vector<std::pair<std::size_t, KeyData>> viewOfKeys(const CardSession& session) const
+    [[nodiscard]] std::vector<std::pair<std::size_t, KeyData>> viewOfKeys() const
     {
-        const bool state = readsState(session);
         std::vector<std::pair<std::size_t, KeyData>> out;
         for (std::size_t i = 0; i < m_card->keys.size(); ++i) {
             KeyData key = m_card->keys[i].record;
-            if (!state) {
-                key.activationPending = false; // not read is not "active"
-            }
             if (!script.keyView || script.keyView(key)) {
                 out.emplace_back(i, std::move(key));
             }
         }
         return out;
     }
-    [[nodiscard]] std::vector<std::pair<std::size_t, PinStatusEntry>> viewOfPins(const CardSession& session) const
+    [[nodiscard]] std::vector<std::pair<std::size_t, PinStatusEntry>> viewOfPins() const
     {
-        const bool state = readsState(session);
-        const auto keys = viewOfKeys(session);
+        const auto keys = viewOfKeys();
         std::vector<std::pair<std::size_t, PinStatusEntry>> out;
         for (std::size_t i = 0; i < m_card->pins.size(); ++i) {
             const ScriptedCard::Pin& pin = m_card->pins[i];
             PinStatusEntry entry = pin.declared;
             entry.retriesMax = pin.retriesMax;
-            if (state) {
-                entry.state = pin.state();
-                entry.retriesLeft = pin.retriesLeft;
-                entry.usesLeft = pin.usesLeft;
-                entry.unblocksLeft = pin.unblocksLeft;
-                entry.activatable = pin.declared.activatable && entry.state == PinState::Transport;
-            } else {
-                entry.state = PinState::Unknown;
-                entry.retriesLeft.reset();
-                entry.usesLeft.reset();
-                entry.unblocksLeft.reset();
-                entry.activatable = false;
-            }
+            entry.state = pin.state();
+            entry.retriesLeft = pin.retriesLeft;
+            entry.usesLeft = pin.usesLeft;
+            entry.unblocksLeft = pin.unblocksLeft;
+            entry.activatable = pin.declared.activatable && entry.state == PinState::Transport;
             if (!entry.unblockable) {
                 entry.unblockedBy.reset();
                 entry.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
@@ -1305,11 +1294,10 @@ private:
     }
     // The one PIN / key this plugin publishes under the identity; none when
     // the identity names nothing here, or more than one.
-    [[nodiscard]] std::optional<std::pair<std::size_t, PinStatusEntry>> onePin(const CardSession& session,
-                                                                               const PinId& id) const
+    [[nodiscard]] std::optional<std::pair<std::size_t, PinStatusEntry>> onePin(const PinId& id) const
     {
         std::optional<std::pair<std::size_t, PinStatusEntry>> found;
-        for (auto& candidate : viewOfPins(session)) {
+        for (auto& candidate : viewOfPins()) {
             if (candidate.second.id == id) {
                 if (found) {
                     return std::nullopt;
@@ -1319,11 +1307,10 @@ private:
         }
         return found;
     }
-    [[nodiscard]] std::optional<std::pair<std::size_t, KeyData>> oneKey(const CardSession& session,
-                                                                        const KeyId& id) const
+    [[nodiscard]] std::optional<std::pair<std::size_t, KeyData>> oneKey(const KeyId& id) const
     {
         std::optional<std::pair<std::size_t, KeyData>> found;
-        for (auto& candidate : viewOfKeys(session)) {
+        for (auto& candidate : viewOfKeys()) {
             if (candidate.second.id == id) {
                 if (found) {
                     return std::nullopt;

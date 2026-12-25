@@ -9,6 +9,7 @@
 #include <LibreSCRS/Agent/backend/PrompterWire.h>
 #include <LibreSCRS/Agent/operations/LmSeams.h> // listingKeysOf
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
+#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include <LibreSCRS/Certificate/ParsedCertificate.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
@@ -24,7 +25,6 @@ namespace LibreSCRS::Agent::Operations {
 
 namespace {
 
-using LibreSCRS::Plugin::PinRecovery;
 using LibreSCRS::Plugin::PINResult;
 using LibreSCRS::Plugin::PINResultOutcome;
 using LibreSCRS::Plugin::PinState;
@@ -90,12 +90,11 @@ PromptOptions optionsFor(const PinStepEnv& env, PromptPurpose purpose, const Lib
     return opts;
 }
 
-// The PIN's state once the step is over, read again from the card; none under
-// secure messaging, where no state is read -- also when the channel came up in
-// the step's own call -- and none when the read does not say it.
+// The PIN's state once the step is over, read again from the card; none when
+// the read does not say it.
 std::optional<std::string> stateAfter(const PinStepEnv& env, const LibreSCRS::Plugin::PinId& pin)
 {
-    if (env.underSecureMessaging || env.session.carriesSecureMessaging() || !env.readAgain) {
+    if (!env.readAgain) {
         return std::nullopt;
     }
     const auto view = env.readAgain();
@@ -200,35 +199,6 @@ std::optional<StepPin> stepPinFrom(const CardView& view, const LibreSCRS::Plugin
             }
         }
     }
-    return out;
-}
-
-StepPin stepPinFromListing(const CredentialRecord& record, std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> plugin)
-{
-    using LibreSCRS::Plugin::PinKind;
-    StepPin out;
-    out.record.id = record.pin;
-    out.record.label = record.label;
-    for (const auto kind : {PinKind::UserPin, PinKind::SignPin, PinKind::Puk, PinKind::Can}) {
-        if (detail::credentialKindToken(kind) == record.kind) {
-            out.record.kind = kind;
-        }
-    }
-    if (record.minLength && *record.minLength >= 0) {
-        out.record.minLength = static_cast<std::size_t>(*record.minLength);
-    }
-    if (record.maxLength && *record.maxLength >= 0) {
-        out.record.maxLength = static_cast<std::size_t>(*record.maxLength);
-    }
-    out.record.canChange = record.canChange;
-    out.record.protects.reserve(record.protects.size());
-    for (const auto& key : record.protects) {
-        LibreSCRS::Plugin::KeyId id;
-        id.bytes = key;
-        out.record.protects.push_back(id);
-    }
-    // The state and every count stay unknown: none was read in this session.
-    out.plugin = std::move(plugin);
     return out;
 }
 
@@ -372,12 +342,7 @@ PinStepOutcome activatePin(PinStepEnv& env, const StepPin& pin, const std::optio
 PinStepOutcome unblockPin(PinStepEnv& env, const StepPin& pin, const std::optional<StepPin>& puk)
 {
     const auto& target = pin.record;
-    if (!pin.plugin || target.state != PinState::Blocked || !target.unblockable || !target.unblockedBy ||
-        target.recovery != PinRecovery::HolderViaPuk || target.unblockStyle == UnblockStyle::Unknown) {
-        return refused(CredentialOutcome::Unsupported);
-    }
-    if (!puk || puk->record.id != *target.unblockedBy || puk->record.state == PinState::Blocked ||
-        (puk->record.usesLeft && *puk->record.usesLeft <= 0)) {
+    if (!pin.plugin || !unblockOffered(target, puk ? &puk->record : nullptr)) {
         return refused(CredentialOutcome::Unsupported);
     }
 

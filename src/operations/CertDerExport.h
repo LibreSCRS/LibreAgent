@@ -20,9 +20,7 @@ matchCertDer(const std::vector<std::vector<std::uint8_t>>& candidateDers, const 
 
 // Live export: re-read the PKI candidates off @p session and return the DER for
 // @p certId: the first plugin that lists it (the applet self-activates on
-// the live session). It resolves no key, so it builds no card view; it walks
-// the plugins as a card view's read does (walkCardPlugins): under the rules
-// of secure messaging only the first plugin with certificates is read.
+// the live session). It resolves no key, so it builds no card view.
 // nullopt when no candidate read owns it.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>>
 exportCertDer(const CandidateList& candidates, const std::string& certId, LibreSCRS::SmartCard::CardSession& session);

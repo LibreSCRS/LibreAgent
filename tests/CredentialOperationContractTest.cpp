@@ -194,8 +194,8 @@ CredentialSnapshot makeSnapshot(bool keyActivatable = false)
     CredentialSnapshot s;
     s.records.push_back(std::move(r));
     if (keyActivatable) {
-        s.keys.push_back(CredentialKey{
-            .id = SigningCard::card().key, .activatable = true, .pluginId = {}, .pin = SigningCard::card().pin});
+        s.keys.push_back(
+            CredentialKey{.id = SigningCard::card().key, .activatable = true, .pin = SigningCard::card().pin});
     }
     s.version = 1;
     return s;

@@ -304,8 +304,9 @@ TEST(ModuleAbi, SlotDescriptionIsTheReaderName)
     EXPECT_EQ(trimmedField(si[2].slotDescription, sizeof(si[2].slotDescription)), kReader2);
 }
 
-// A key the agent does not sign RSA-PSS with: raw CKM_RSA_PKCS and nothing else.
-TEST(ModuleAbi, MechanismListHasRawRsaPkcsOnly_NoHashCombos_NoPssWithoutTheCapability)
+// A key the agent does not sign RSA-PSS with: the two PKCS#1 v1.5 forms and
+// nothing else.
+TEST(ModuleAbi, MechanismListHasBothPkcs1Forms_NoPssWithoutTheCapability)
 {
     SocketFixture agent;
     LoadedModule m;
@@ -315,23 +316,15 @@ TEST(ModuleAbi, MechanismListHasRawRsaPkcsOnly_NoHashCombos_NoPssWithoutTheCapab
     CK_MECHANISM_TYPE mechs[16];
     CK_ULONG n = 16;
     ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &n), CKR_OK);
-    bool rsa = false, sha256 = false, pss = false;
-    for (CK_ULONG i = 0; i < n; ++i) {
-        if (mechs[i] == CKM_RSA_PKCS)
-            rsa = true;
-        if (mechs[i] == CKM_SHA256_RSA_PKCS)
-            sha256 = true;
-        if (mechs[i] == CKM_RSA_PKCS_PSS)
-            pss = true;
-    }
-    EXPECT_TRUE(rsa);
-    EXPECT_FALSE(sha256) << "the libcrypto-free module must not advertise hash-RSA combos";
-    EXPECT_FALSE(pss);
-    EXPECT_EQ(n, 1u) << "only raw CKM_RSA_PKCS is advertised";
+    EXPECT_EQ((std::vector<CK_MECHANISM_TYPE>(mechs, mechs + n)),
+              (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_SHA256_RSA_PKCS}));
 
-    // The withdrawn combos report CKR_MECHANISM_INVALID from C_GetMechanismInfo.
     CK_MECHANISM_INFO info{};
-    EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_SHA256_RSA_PKCS, &info), CKR_MECHANISM_INVALID);
+    ASSERT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_SHA256_RSA_PKCS, &info), CKR_OK);
+    EXPECT_EQ(info.flags, CKF_HW | CKF_SIGN) << "a message is signed, never decrypted";
+    for (const CK_MECHANISM_TYPE combo : {CKM_SHA384_RSA_PKCS, CKM_SHA512_RSA_PKCS}) {
+        EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, combo, &info), CKR_MECHANISM_INVALID) << combo;
+    }
     ASSERT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS, &info), CKR_OK);
     EXPECT_TRUE(info.flags & CKF_SIGN);
     EXPECT_TRUE(info.flags & CKF_DECRYPT);
@@ -339,8 +332,8 @@ TEST(ModuleAbi, MechanismListHasRawRsaPkcsOnly_NoHashCombos_NoPssWithoutTheCapab
 }
 
 // A key the agent signs RSA-PSS with adds CKM_RSA_PKCS_PSS -- over a digest the
-// caller computed -- next to CKM_RSA_PKCS. The module still hashes nothing, so
-// no hash-and-sign mechanism appears with it.
+// caller computed. The module hashes nothing, so no hash-and-sign RSA-PSS
+// mechanism appears with it.
 TEST(ModuleAbi, MechanismListOffersRsaPssForAKeyThatSignsIt)
 {
     SocketFixture agent(true, "None", [](FakeSocketAgent& f) { f.setSignsRsaPss(kCertId); });
@@ -352,10 +345,10 @@ TEST(ModuleAbi, MechanismListOffersRsaPssForAKeyThatSignsIt)
     CK_ULONG n = 16;
     ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &n), CKR_OK);
     const std::vector<CK_MECHANISM_TYPE> got(mechs, mechs + n);
-    EXPECT_EQ(got, (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_RSA_PKCS_PSS}));
+    EXPECT_EQ(got, (std::vector<CK_MECHANISM_TYPE>{CKM_RSA_PKCS, CKM_SHA256_RSA_PKCS, CKM_RSA_PKCS_PSS}));
     CK_MECHANISM_INFO info{};
-    for (const CK_MECHANISM_TYPE hashing : {CKM_SHA256_RSA_PKCS, CKM_SHA1_RSA_PKCS_PSS, CKM_SHA256_RSA_PKCS_PSS,
-                                            CKM_SHA384_RSA_PKCS_PSS, CKM_SHA512_RSA_PKCS_PSS}) {
+    for (const CK_MECHANISM_TYPE hashing :
+         {CKM_SHA1_RSA_PKCS_PSS, CKM_SHA256_RSA_PKCS_PSS, CKM_SHA384_RSA_PKCS_PSS, CKM_SHA512_RSA_PKCS_PSS}) {
         EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, hashing, &info), CKR_MECHANISM_INVALID) << hashing;
     }
 }
@@ -582,43 +575,58 @@ TEST(ModuleAbi, RateLimitedSurfacedFromSign)
     EXPECT_EQ(m.fn->C_Sign(session, data.data(), data.size(), sig, &sigLen), CKR_FUNCTION_REJECTED);
 }
 
-TEST(ModuleAbi, NamHashOnCardOffersSha256RsaPkcsSignOnly)
+// CKM_RSA_PKCS says what the slot's keys do with it: a slot none of whose RSA
+// keys decipher does not offer decryption, on a card that asks for its CAN and
+// on one that does not.
+TEST(ModuleAbi, TheRsaPkcsFlagsFollowTheSlotsKeys)
 {
-    // Can (hash-on-card / IAS-ECC SSCD) card: it hashes the RAW message
-    // on-card, so the proxy advertises CKM_SHA256_RSA_PKCS (sign-only) and NOT
-    // CKM_RSA_PKCS (the card rejects a caller-built DigestInfo). Decrypt stays
-    // gated (the pkcs15 plugin has no decipher primitive).
+    for (const std::string method : {"None", "Can"}) {
+        for (const bool deciphers : {true, false}) {
+            SCOPED_TRACE(method + (deciphers ? ", deciphers" : ", does not decipher"));
+            SocketFixture agent(true, method, [&](FakeSocketAgent& f) { f.setDeciphers(kCertId, deciphers); });
+            LoadedModule m;
+            ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
+            const CK_SLOT_ID slot = firstPresentSlot(m.fn);
+            CK_MECHANISM_INFO info{};
+            ASSERT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS, &info), CKR_OK);
+            EXPECT_EQ(info.flags, CKF_HW | CKF_SIGN | (deciphers ? CKF_DECRYPT : 0UL));
+
+            CK_SESSION_HANDLE session = 0;
+            ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+            const CK_OBJECT_HANDLE key = findPrivateKey(m.fn, session);
+            ASSERT_NE(key, CK_INVALID_HANDLE);
+            CK_MECHANISM raw{CKM_RSA_PKCS, nullptr, 0};
+            EXPECT_EQ(m.fn->C_DecryptInit(session, &raw, key), deciphers ? CKR_OK : CKR_KEY_FUNCTION_NOT_PERMITTED);
+        }
+    }
+}
+
+// Either form signs, and the agent is asked for exactly the one the caller
+// chose. A message no frame carries is refused by its length and costs neither
+// the login nor the next signature.
+TEST(ModuleAbi, BothPkcs1FormsSignAndATooLongMessageKeepsTheLogin)
+{
     SocketFixture agent(true, "Can");
     LoadedModule m;
     ASSERT_EQ(m.fn->C_Initialize(nullptr), CKR_OK);
-    CK_SLOT_ID slot = firstPresentSlot(m.fn);
-
-    // Mechanism list: exactly {CKM_SHA256_RSA_PKCS}.
-    CK_MECHANISM_TYPE mechs[8];
-    CK_ULONG n = 8;
-    ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &n), CKR_OK);
-    ASSERT_EQ(n, 1u) << "hash-on-card token advertises exactly one sign mechanism";
-    EXPECT_EQ(mechs[0], CKM_SHA256_RSA_PKCS);
-
-    // C_GetMechanismInfo: SIGN only, never DECRYPT; CKM_RSA_PKCS not advertised.
-    CK_MECHANISM_INFO info{};
-    ASSERT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_SHA256_RSA_PKCS, &info), CKR_OK);
-    EXPECT_TRUE((info.flags & CKF_SIGN) != 0);
-    EXPECT_TRUE((info.flags & CKF_DECRYPT) == 0) << "hash-on-card sign is sign-only";
-    EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS, &info), CKR_MECHANISM_INVALID);
-
     CK_SESSION_HANDLE session = 0;
-    ASSERT_EQ(m.fn->C_OpenSession(slot, CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
-    CK_OBJECT_HANDLE key = findPrivateKey(m.fn, session);
+    ASSERT_EQ(m.fn->C_OpenSession(firstPresentSlot(m.fn), CKF_SERIAL_SESSION, nullptr, nullptr, &session), CKR_OK);
+    ASSERT_EQ(m.fn->C_Login(session, CKU_USER, nullptr, 0), CKR_OK);
+    const CK_OBJECT_HANDLE key = findPrivateKey(m.fn, session);
     ASSERT_NE(key, CK_INVALID_HANDLE);
-
-    // C_SignInit rejects the DigestInfo mechanism (the card cannot sign a
-    // caller-supplied DigestInfo). A failed init leaves no active operation, so
-    // assert the rejection FIRST, then the acceptance of the hash-on-card one.
-    CK_MECHANISM raw{CKM_RSA_PKCS, nullptr, 0};
-    EXPECT_EQ(m.fn->C_SignInit(session, &raw, key), CKR_MECHANISM_INVALID);
-    CK_MECHANISM sha{CKM_SHA256_RSA_PKCS, nullptr, 0};
-    EXPECT_EQ(m.fn->C_SignInit(session, &sha, key), CKR_OK);
+    const auto sign = [&](CK_MECHANISM_TYPE type, std::size_t length) {
+        CK_MECHANISM mech{type, nullptr, 0};
+        EXPECT_EQ(m.fn->C_SignInit(session, &mech, key), CKR_OK);
+        std::vector<CK_BYTE> data(length, 0x42);
+        CK_BYTE sig[512];
+        CK_ULONG sigLen = sizeof(sig);
+        return m.fn->C_Sign(session, data.data(), data.size(), sig, &sigLen);
+    };
+    EXPECT_EQ(sign(CKM_RSA_PKCS, 51), CKR_OK);
+    EXPECT_EQ(agent.fake->lastSignMechanism(), "rsa-pkcs");
+    EXPECT_EQ(sign(CKM_SHA256_RSA_PKCS, 1U << 20), CKR_DATA_LEN_RANGE);
+    EXPECT_EQ(sign(CKM_SHA256_RSA_PKCS, 4096), CKR_OK) << "without another login";
+    EXPECT_EQ(agent.fake->lastSignMechanism(), "sha256-rsa-pkcs");
 }
 
 TEST(ModuleAbi, CertValueFetchedLazily)
@@ -1956,10 +1964,10 @@ TEST(ModuleAbi, AnRsaKeyHasNoEcAttributes)
         << "CKA_ID is the agent's keyId (the double fills it with the certId's bytes), not a counter";
 }
 
-// The new ID card is a PACE card: its EC key signs CKM_ECDSA over the
-// caller's digest, never the RSA hash-on-card mechanism, and every length
-// question is answered from the model.
-TEST(ModuleAbi, AnEcKeyOnAPaceCardSignsEcdsaNotHashOnCard)
+// An EC key signs CKM_ECDSA over the caller's digest, never an RSA mechanism,
+// on a card that asks for its CAN too; every length question is answered from
+// the model.
+TEST(ModuleAbi, AnEcKeyBehindTheCanSignsEcdsaOnly)
 {
     SocketFixture agent(true, "Can", [](FakeSocketAgent& f) { seatEcKey(f, kCertId); });
     LoadedModule m;

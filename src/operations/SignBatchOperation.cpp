@@ -80,7 +80,6 @@ void SignBatchOperation::doWork()
         .refusalGenerationAtPublish = m_deps.refusalGenerationAtPublish,
         .mayManageCredentials = m_deps.mayManageCredentials,
         .cardChanged = m_deps.cardChanged,
-        .listing = m_deps.listing,
     });
     auto result = flow.run();
 

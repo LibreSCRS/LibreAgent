@@ -20,7 +20,7 @@
 #include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include "operations/CardView.h"
-#include "operations/CredentialListFlow.h" // recordDecisions
+#include "operations/CredentialListFlow.h"
 #include "operations/KeyActivationFlow.h"
 #include "operations/KeyUsePreparation.h"
 
@@ -624,7 +624,7 @@ TEST(PinManageFlow, UnblockOfANonBlockedPinIsUnsupported)
 {
     Rig rig{Scenarios::operationalPinActiveKey()};
     rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
-    ASSERT_TRUE(rig.snapshot.records.front().unblockable) << "the PIN can be unblocked once it is blocked";
+    ASSERT_FALSE(rig.snapshot.records.front().unblockable) << "nothing to unblock";
     const auto before = rig.card.card->counters();
 
     const auto result = rig.manage("unblock");
@@ -1009,7 +1009,7 @@ TEST(PinManageFlow, EveryDialogThatTakesANewPinBoundsIt)
     }
 }
 
-// --- under the rules of secure messaging ---------------------------------------
+// --- with a channel up ---------------------------------------------------------
 
 namespace {
 
@@ -1021,176 +1021,85 @@ const std::vector<Scenarios::NamedScenario> kSecureMessagingModes{
     {"firstReadRaisesFailedChannelUnannounced", &Scenarios::firstReadRaisesFailedChannelUnannounced},
 };
 
+// @p card, in the state the step @p step is for.
+Scenarios::CardScenario cardFor(std::string_view step, Scenarios::CardScenario card)
+{
+    if (step == "unblock") {
+        Scenarios::Detail::block(card, card.pin);
+    } else if (step == "activate_pin") {
+        Scenarios::Detail::putInTransport(card, true);
+    } else if (step == "activateKey") {
+        Scenarios::Detail::keyWaitsForActivation(card, true);
+    }
+    return card;
+}
+
+// What the holder types in the dialog of @p step.
+void scriptStep(Rig& rig, std::string_view step)
+{
+    rig.prompter.pinChangeResult =
+        twoSecrets(step == "activate_pin" ? Scenarios::kTransportValue : Scenarios::kPinValue, Scenarios::kNewPinValue);
+    rig.prompter.pinResult =
+        PromptResult{PromptStatus::Ok, secret(step == "unblock" ? Scenarios::kPukValue : Scenarios::kPinValue), ""};
+}
+
+CredentialOpResult take(Rig& rig, std::string_view step)
+{
+    return step == "activateKey" ? rig.activateKey(rig.card.key) : rig.manage(std::string{step});
+}
+
 } // namespace
 
-// The agent reads no state under secure messaging: after the step the card
-// gets no list and no state read, and the state after the step is not said.
-TEST(PinManageFlow, UnderSecureMessagingTheCardIsNotReadAfterTheStep)
+// Every step is taken over a channel as it is without one: once, on the state
+// read before it, and the state after it is read and said.
+TEST(PinManageFlow, EveryStepIsTakenOverAChannelAndTheStateAfterItIsRead)
 {
     for (const auto& mode : kSecureMessagingModes) {
-        for (const bool change : {true, false}) {
-            auto scenario = mode.make();
-            if (!change) {
-                Scenarios::Detail::keyWaitsForActivation(scenario, true);
-            }
-            Rig rig{std::move(scenario)};
-            rig.prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
-            rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), ""};
+        for (const std::string_view step : {"change", "activate_pin", "unblock", "activateKey"}) {
+            SCOPED_TRACE(std::string{mode.name} + " " + std::string{step});
+            Rig rig{cardFor(step, mode.make())};
+            scriptStep(rig, step);
 
-            const auto result = change ? rig.manage("change") : rig.activateKey(rig.card.key);
+            const auto result = take(rig, step);
 
-            EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << mode.name << " change=" << change;
-            EXPECT_EQ(result.pinStateAfter, std::nullopt) << mode.name << " change=" << change;
-            EXPECT_TRUE(rig.cardViews.reads.empty()) << mode.name << " change=" << change;
-            const auto calls = rig.card.card->log.calls();
-            const auto step = std::ranges::find_if(calls, [](const CardCall& c) { return isMutation(c.entry); });
-            ASSERT_NE(step, calls.end()) << mode.name;
-            // Up to the step, the whole of what the card is asked is the
-            // step: a PIN verified first, a state read or a second
-            // mutation fails here.
-            const std::vector<CardCall> upToTheStep{calls.begin(), std::next(step)};
-            ASSERT_EQ(upToTheStep.size(), 1U) << mode.name << " change=" << change << "\n" << describe(calls);
-            EXPECT_EQ(upToTheStep.front().entry, change ? CardEntry::ChangePin : CardEntry::ActivateSigningKey);
-            EXPECT_EQ(upToTheStep.front().pluginId, "scripted-first");
-            EXPECT_EQ(std::ranges::count_if(calls, [](const CardCall& c) { return isMutation(c.entry); }), 1)
-                << "one step";
-            for (auto it = std::next(step); it != calls.end(); ++it) {
-                EXPECT_EQ(it->entry, CardEntry::DepositPin) << mode.name << " change=" << change << "\n"
-                                                            << describe(calls);
-                EXPECT_EQ(it->valueLengths, std::vector<std::size_t>{0}) << "a forgotten deposit reaches no card";
-            }
-            for (const auto& call : calls) {
-                EXPECT_FALSE(isRead(call.entry)) << mode.name << " change=" << change << "\n" << describe(calls);
-            }
+            EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << describe(rig.card.card->log.calls());
+            EXPECT_EQ(result.pinStateAfter, std::optional<std::string>{"operational"});
+            EXPECT_EQ(mutationsOf(rig.card).size(), 1U) << describe(rig.card.card->log.calls());
+            EXPECT_EQ(rig.cardViews.reads.size(), 2U) << "one read before the step and one after";
         }
     }
 }
 
-// A step that is taken only on a state read in the same session is not
-// taken under secure messaging, where no state is read: no dialog, and the
-// card gets nothing.
-TEST(PinManageFlow, UnderSecureMessagingNoStepThatNeedsAStateIsTaken)
-{
-    for (const auto& mode : kSecureMessagingModes) {
-        for (const std::string_view verb : {"activate_pin", "unblock"}) {
-            auto scenario = mode.make();
-            if (verb == "unblock") {
-                Scenarios::Detail::block(scenario, scenario.pin);
-            } else {
-                Scenarios::Detail::putInTransport(scenario, true);
-            }
-            Rig rig{std::move(scenario)};
-            // Whatever the listing said of the PIN, the step needs a state
-            // read now.
-            for (auto& record : rig.snapshot.records) {
-                record.activatable = true;
-                record.unblockable = true;
-            }
-            rig.prompter.pinChangeResult = twoSecrets(Scenarios::kTransportValue, Scenarios::kNewPinValue);
-            rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
-            const auto before = rig.card.card->counters();
-
-            const auto result = rig.manage(std::string{verb});
-
-            EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported) << mode.name << " " << verb;
-            EXPECT_TRUE(rig.prompter.calls.empty()) << mode.name << " " << verb;
-            EXPECT_TRUE(rig.card.card->log.calls().empty()) << mode.name << " " << verb << "\n"
-                                                            << describe(rig.card.card->log.calls());
-            EXPECT_EQ(rig.card.card->counters(), before) << mode.name << " " << verb;
-        }
-    }
-}
-
-// A listing read without secure messaging, and a channel the card raises
-// afterwards without announcing it -- in the read before the step, or in the
-// step's own call. From then on the card runs under the rules of secure
-// messaging: nothing is read after the step, and no state after it is said.
-TEST(PinManageFlow, AChannelThatRisesAfterThePlainListingStopsEveryReadAfterTheStep)
+// A listing read without a channel, and a channel the card raises afterwards
+// without announcing it -- in the read before the step, or in the step's own
+// call. The step is taken once, and the card is read after it.
+TEST(PinManageFlow, AChannelThatRisesAfterThePlainListingChangesNothing)
 {
     for (const bool inTheMutation : {false, true}) {
-        for (const std::string_view step : {"change", "activateKey"}) {
-            auto scenario = Scenarios::Detail::twoPluginCard();
-            if (step == "activateKey") {
-                Scenarios::Detail::keyWaitsForActivation(scenario, true);
-            }
-            Rig rig{std::move(scenario)};
-            ASSERT_FALSE(rig.snapshot.records.front().listedUnderSecureMessaging) << "the listing ran in plain";
+        for (const std::string_view step : {"change", "activate_pin", "unblock", "activateKey"}) {
+            SCOPED_TRACE(std::string{step} + (inTheMutation ? " raised in the mutation" : " raised in the read"));
+            Rig rig{cardFor(step, Scenarios::Detail::twoPluginCard())};
             if (inTheMutation) {
                 rig.credentials.raiseInTheMutation = true;
             } else {
-                // The read before the step raises the channel.
                 rig.card.plugin(0).script.channel = ChannelOnCertificateRead::Live;
             }
-            rig.prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
-            rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPinValue), ""};
-            const std::size_t readsBefore = 1; // the one read before the step, at most
+            scriptStep(rig, step);
 
-            const auto result = step == "change" ? rig.manage("change") : rig.activateKey(rig.card.key);
+            const auto result = take(rig, step);
 
-            const auto label = std::string{step} + (inTheMutation ? " raised in the mutation" : " raised in the read");
-            EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << label << "\n" << describe(rig.card.card->log.calls());
-            EXPECT_EQ(result.pinStateAfter, std::nullopt) << label;
-            EXPECT_EQ(rig.cardViews.reads.size(), readsBefore) << label << ": the card is not read after the step";
-            const auto calls = rig.card.card->log.calls();
-            const auto mutation = std::ranges::find_if(calls, [](const CardCall& c) { return isMutation(c.entry); });
-            ASSERT_NE(mutation, calls.end()) << label << "\n" << describe(calls);
-            for (auto it = std::next(mutation); it != calls.end(); ++it) {
-                EXPECT_EQ(it->entry, CardEntry::DepositPin) << label << "\n" << describe(calls);
-                EXPECT_EQ(it->valueLengths, std::vector<std::size_t>{0}) << label;
-            }
+            EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << describe(rig.card.card->log.calls());
+            EXPECT_EQ(result.pinStateAfter, std::optional<std::string>{"operational"});
+            EXPECT_EQ(mutationsOf(rig.card).size(), 1U) << describe(rig.card.card->log.calls());
+            EXPECT_EQ(rig.cardViews.reads.size(), 2U) << "one read before the step and one after";
         }
     }
-}
-
-// The same, for the steps a state must be read for: a channel that rose in
-// the step's own call keeps the state after it unread.
-TEST(PinManageFlow, AChannelThatRisesInTheStepKeepsTheStateAfterItUnread)
-{
-    for (const std::string_view verb : {"activate_pin", "unblock"}) {
-        auto scenario = Scenarios::Detail::twoPluginCard();
-        if (verb == "unblock") {
-            Scenarios::Detail::block(scenario, scenario.pin);
-        } else {
-            Scenarios::Detail::putInTransport(scenario, true);
-        }
-        Rig rig{std::move(scenario)};
-        rig.credentials.raiseInTheMutation = true;
-        rig.prompter.pinChangeResult = twoSecrets(Scenarios::kTransportValue, Scenarios::kNewPinValue);
-        rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
-
-        const auto result = rig.manage(std::string{verb});
-
-        EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << verb << "\n" << describe(rig.card.card->log.calls());
-        EXPECT_EQ(result.pinStateAfter, std::nullopt) << verb;
-        EXPECT_EQ(rig.cardViews.reads.size(), 1U) << verb << ": only the read before the step";
-    }
-}
-
-// The PIN is listed as decided by another plugin than the one whose read
-// raises the channel: the step goes through the plugin the listing names.
-TEST(PinManageFlow, UnderAChannelRaisedByOnePluginTheStepGoesThroughThePluginTheListingNames)
-{
-    Rig rig{Scenarios::Detail::twoPluginCard()};
-    for (auto& record : rig.snapshot.records) {
-        record.pinPluginId = "scripted-second";
-    }
-    rig.card.plugin(0).script.channel = ChannelOnCertificateRead::Live;
-    rig.prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
-
-    const auto result = rig.manage("change");
-
-    EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << describe(rig.card.card->log.calls());
-    const auto mutations = mutationsOf(rig.card);
-    ASSERT_EQ(mutations.size(), 1U) << describe(rig.card.card->log.calls());
-    EXPECT_EQ(mutations.front().pluginId, "scripted-second");
-    EXPECT_EQ(mutations.front().entry, CardEntry::ChangePin);
-    EXPECT_EQ(result.pinStateAfter, std::nullopt);
 }
 
 // The transport PIN is activated with its key, and the card raises its
-// channel in the first of the two calls: the key is still activated, and
-// nothing is read after either call.
-TEST(PinManageFlow, AChannelThatRisesInTheFirstCallOfTheCombinedActivationReadsNothingAfter)
+// channel in the first of the two calls: the key is still activated, once, and
+// the card is read after both.
+TEST(PinManageFlow, AChannelThatRisesInTheFirstCallOfTheCombinedActivationLeavesTheSecond)
 {
     auto scenario = Scenarios::Detail::twoPluginCard();
     Scenarios::Detail::putInTransport(scenario, true);
@@ -1202,39 +1111,13 @@ TEST(PinManageFlow, AChannelThatRisesInTheFirstCallOfTheCombinedActivationReadsN
     const auto result = rig.manage("activate_pin", rig.card.key);
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << describe(rig.card.card->log.calls());
-    EXPECT_EQ(result.pinStateAfter, std::nullopt);
-    EXPECT_EQ(rig.cardViews.reads.size(), 1U) << "only the read before the step";
+    EXPECT_EQ(result.pinStateAfter, std::optional<std::string>{"operational"});
+    EXPECT_EQ(rig.cardViews.reads.size(), 2U) << "one read before the step and one after";
     const auto mutations = mutationsOf(rig.card);
     ASSERT_EQ(mutations.size(), 2U) << describe(rig.card.card->log.calls());
     EXPECT_EQ(mutations[0].entry, CardEntry::ActivateTransportPin);
     EXPECT_EQ(mutations[1].entry, CardEntry::ActivateSigningKey);
     EXPECT_EQ(rig.card.card->counters().keysPendingActivation, std::vector{false});
-}
-
-// A channel that rose in the read before the step puts the step under the
-// rules of secure messaging: a step that needs a state read is not taken.
-TEST(PinManageFlow, AChannelThatRisesInTheReadBeforeTheStepTakesNoStepThatNeedsAState)
-{
-    for (const std::string_view verb : {"activate_pin", "unblock"}) {
-        auto scenario = Scenarios::Detail::twoPluginCard();
-        if (verb == "unblock") {
-            Scenarios::Detail::block(scenario, scenario.pin);
-        } else {
-            Scenarios::Detail::putInTransport(scenario, true);
-        }
-        Rig rig{std::move(scenario)};
-        rig.card.plugin(0).script.channel = ChannelOnCertificateRead::Live;
-        rig.prompter.pinChangeResult = twoSecrets(Scenarios::kTransportValue, Scenarios::kNewPinValue);
-        rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
-        const auto before = rig.card.card->counters();
-
-        const auto result = rig.manage(std::string{verb});
-
-        EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported) << verb;
-        EXPECT_TRUE(rig.prompter.calls.empty()) << verb;
-        EXPECT_TRUE(mutationsOf(rig.card).empty()) << verb << "\n" << describe(rig.card.card->log.calls());
-        EXPECT_EQ(rig.card.card->counters(), before) << verb;
-    }
 }
 
 // --- what the agent checks itself ----------------------------------------------
@@ -1307,25 +1190,6 @@ TEST(PinManageFlow, AnActivatableKeyLeftOutOfTheStepIsSaidInTheDialog)
     EXPECT_EQ(rig.card.card->counters().keysPendingActivation, std::vector{true});
 }
 
-// A record listed under secure messaging names a PIN whose state the agent
-// never read: a step that needs it is refused before the card is opened.
-TEST(PinManageFlow, AStepThatNeedsAStateOfAPinListedUnderSecureMessagingDoesNotOpenTheCard)
-{
-    for (const std::string_view verb : {"activate_pin", "unblock"}) {
-        Rig rig{Scenarios::secureMessagingAlreadyEstablished()};
-        for (auto& record : rig.snapshot.records) {
-            ASSERT_TRUE(record.listedUnderSecureMessaging);
-            record.activatable = true;
-            record.unblockable = true;
-        }
-
-        EXPECT_EQ(rig.manage(std::string{verb}).outcome, CredentialOutcome::Unsupported) << verb;
-        EXPECT_EQ(rig.opens, 0) << verb;
-        EXPECT_TRUE(rig.prompter.calls.empty()) << verb;
-        EXPECT_TRUE(rig.card.card->log.calls().empty()) << verb;
-    }
-}
-
 // --- what the plugin after the card's view adds ------------------------------
 
 namespace {
@@ -1359,7 +1223,6 @@ TEST(PinManageFlow, TheListingReadsOnlyTheCardsViewWhenItOffersEveryStep)
     EXPECT_TRUE(card.card->log.entries("scripted-second").empty()) << describe(card.card->log.calls());
     const CredentialRecord* pin = recordOf(snapshot, card.pin);
     ASSERT_NE(pin, nullptr);
-    EXPECT_EQ(pin->pinPluginId, "scripted-first");
 }
 
 // One plugin: nothing to add, and nothing is asked beyond its three lists.
@@ -1387,7 +1250,6 @@ TEST(PinManageFlow, TheListingOffersTheUnblockOnlyThePluginAfterTheViewOffers)
     const CredentialRecord* pin = recordOf(listed, rig.card.pin);
     ASSERT_NE(pin, nullptr);
     EXPECT_TRUE(pin->unblockable);
-    EXPECT_EQ(pin->pinPluginId, "scripted-first") << "the record is the card's view's";
     EXPECT_EQ(secondAsked, std::vector{CardEntry::GetPinList}) << describe(rig.card.card->log.calls());
 
     rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
@@ -1446,8 +1308,8 @@ TEST(PinManageFlow, APluginAfterTheViewThatReadsThePinApartAddsNothing)
 }
 
 // One verdict: for every card of the table of agreement and every step, what
-// the listing offers is what the step carries out, through the plugin the
-// listing named; what it does not offer is refused before any dialog.
+// the listing offers is what the step carries out, through the plugin that
+// decides for the PIN; what it does not offer is refused before any dialog.
 TEST(PinManageFlow, TheListingAndTheStepGiveOneVerdict)
 {
     using Make = Scenarios::CardScenario (*)();
@@ -1475,8 +1337,7 @@ TEST(PinManageFlow, TheListingAndTheStepGiveOneVerdict)
             if ((verb == "unblock") != (rig.card.card->pin(rig.card.pin).retriesLeft == 0)) {
                 continue;
             }
-            // An unblock is offered for a PIN the listing shows blocked.
-            const bool offered = verb == "change" ? pin->canChange : pin->unblockable && pin->state == "blocked";
+            const bool offered = verb == "change" ? pin->canChange : pin->unblockable;
             if (verb == "change") {
                 rig.prompter.pinChangeResult = twoSecrets(Scenarios::kPinValue, Scenarios::kNewPinValue);
             } else {
@@ -1490,11 +1351,10 @@ TEST(PinManageFlow, TheListingAndTheStepGiveOneVerdict)
                 ++carried;
                 EXPECT_NE(result.outcome, CredentialOutcome::Unsupported);
                 ASSERT_FALSE(mutations.empty()) << describe(rig.card.card->log.calls());
-                // Through the plugin the listing decided for the PIN, but for
+                // Through the card's view, its first plugin with PINs, but for
                 // the one step the card says only the second plugin offers.
                 const bool secondOffersIt = name == "onlyTheSecondPluginOffersTheUnblock" && verb == "unblock";
-                EXPECT_EQ(mutations.front().pluginId,
-                          secondOffersIt ? std::string{"scripted-second"} : pin->pinPluginId);
+                EXPECT_EQ(mutations.front().pluginId, secondOffersIt ? "scripted-second" : "scripted-first");
             } else {
                 ++refused;
                 EXPECT_EQ(result.outcome, CredentialOutcome::Unsupported);
@@ -1505,6 +1365,84 @@ TEST(PinManageFlow, TheListingAndTheStepGiveOneVerdict)
     }
     EXPECT_GE(carried, 3U);
     EXPECT_GE(refused, 3U);
+}
+
+// What the listing says of an unblock is what the step does, also when the
+// client asks for a step the listing did not offer: both go by one rule.
+TEST(PinManageFlow, TheUnblockIsOfferedExactlyWhenTheStepTakesIt)
+{
+    using Change = void (*)(Scenarios::CardScenario&);
+    const std::pair<const char*, Change> cards[] = {
+        {"blocked", [](Scenarios::CardScenario&) {}},
+        {"not blocked", [](Scenarios::CardScenario& c) { c.card->pin(c.pin).retriesLeft = 3; }},
+        {"one try left", [](Scenarios::CardScenario& c) { c.card->pin(c.pin).retriesLeft = 1; }},
+        {"code blocked", [](Scenarios::CardScenario& c) { c.card->pin(c.puk).retriesLeft = 0; }},
+        {"code used up", [](Scenarios::CardScenario& c) { c.card->pin(c.puk).usesLeft = 0; }},
+        {"by the issuer",
+         [](Scenarios::CardScenario& c) {
+             c.card->pin(c.pin).declared.recovery = LibreSCRS::Plugin::PinRecovery::IssuerProcess;
+         }},
+        {"style not known",
+         [](Scenarios::CardScenario& c) {
+             c.card->pin(c.pin).declared.unblockStyle = LibreSCRS::Plugin::UnblockStyle::Unknown;
+         }},
+    };
+    std::size_t taken = 0;
+    for (const bool secureMessaging : {false, true}) {
+        for (const auto& [name, change] : cards) {
+            SCOPED_TRACE(std::string{name} + (secureMessaging ? ", over a channel" : ""));
+            auto scenario = Scenarios::blockedPinHolderRecoveryResetOnly();
+            change(scenario);
+            if (secureMessaging) {
+                LibreSCRS::SmartCard::Testing::installStandInChannel(
+                    *scenario.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+            }
+            Rig rig{std::move(scenario)};
+            const auto record = std::ranges::find(rig.snapshot.records, rig.card.pin, &CredentialRecord::pin);
+            ASSERT_NE(record, rig.snapshot.records.end());
+            const bool offered = record->unblockable;
+            record->unblockable = true;
+            rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
+
+            const auto result = rig.manage("unblock");
+
+            EXPECT_EQ(offered, result.outcome == CredentialOutcome::Ok);
+            EXPECT_EQ(offered, !mutationsOf(rig.card).empty()) << describe(rig.card.card->log.calls());
+            taken += offered ? 1U : 0U;
+        }
+    }
+    EXPECT_EQ(taken, 2U) << "the blocked PIN, with a channel and without one";
+}
+
+// The holder blocks the PIN: the listing made before offers no unblock, the
+// one made after does, and the step then goes through.
+TEST(PinManageFlow, AFreshListingOffersTheUnblockOnceThePinIsBlocked)
+{
+    for (const bool secureMessaging : {false, true}) {
+        SCOPED_TRACE(secureMessaging);
+        auto scenario = Scenarios::blockedPinHolderRecoveryResetOnly();
+        scenario.card->pin(scenario.pin).retriesLeft = 1;
+        if (secureMessaging) {
+            LibreSCRS::SmartCard::Testing::installStandInChannel(
+                *scenario.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+        }
+        Rig rig{std::move(scenario)};
+        const auto offered = [&rig] {
+            const auto r = std::ranges::find(rig.snapshot.records, rig.card.pin, &CredentialRecord::pin);
+            return r != rig.snapshot.records.end() && r->unblockable;
+        };
+        EXPECT_FALSE(offered());
+        rig.prompter.pinChangeResult = twoSecrets("00000000", Scenarios::kNewPinValue);
+        EXPECT_NE(rig.manage("change").outcome, CredentialOutcome::Ok);
+
+        rig.snapshot = listingOf(rig.card);
+
+        EXPECT_TRUE(offered());
+        rig.prompter.pinResult = PromptResult{PromptStatus::Ok, secret(Scenarios::kPukValue), ""};
+        EXPECT_EQ(rig.manage("unblock").outcome, CredentialOutcome::Ok);
+        rig.snapshot = listingOf(rig.card);
+        EXPECT_FALSE(offered()) << "the PIN is in use again";
+    }
 }
 
 // --- one rule for the steps the plugin after the view adds --------------------
@@ -1683,7 +1621,6 @@ std::vector<std::string> preparedThrough(Rig& rig)
                             .requester = "test-client",
                             .artifact = "signature",
                             .token = rig.source.token(),
-                            .underSecureMessaging = false,
                             .readAgain = read,
                             .forgetDeposit = [](const LibreSCRS::Plugin::PinId&) {},
                             .keyLabel = {}},
@@ -1691,7 +1628,6 @@ std::vector<std::string> preparedThrough(Rig& rig)
         .mayManageCredentials = [] { return true; },
         .chargeRequest = {},
         .operationActivatesTheKey = false,
-        .listing = {},
     }};
     (void)preparation.prepare(read());
     return changedThrough(card);

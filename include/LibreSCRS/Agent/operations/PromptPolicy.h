@@ -55,12 +55,10 @@ inline constexpr std::chrono::milliseconds kLongestDeadline{300'000};
 /// entry budget. A transport that carries a request through its prompting must
 /// outlive this, or it times out under a dialog the holder is still filling in.
 ///
-/// The chains that can occur: without secure messaging, two preparation steps
-/// and then the PIN or a notice (change + change + PIN, 420 s); under secure
-/// messaging an operation's channel secret, CAN or MRZ, and then the PIN or a
-/// notice (MRZ + PIN, 360 s) -- no preparation step is offered there -- and an
-/// explicit change's channel secret and the change. That last one may open
-/// with the MRZ, and MRZ + change is the longest of all.
+/// The chains that can occur: the channel's secret when the card asks for one,
+/// CAN or MRZ; then, for an operation with a key, at most two preparation steps
+/// and the PIN or a notice; or, for an explicit change, the change. The longest
+/// opens with the MRZ and takes both steps: MRZ + change + change + PIN.
 ///
 /// It is the longest chain that can occur, not the sum of every form that
 /// exists. What keeps the number honest is a test that drives the seams that
@@ -70,10 +68,8 @@ inline constexpr std::chrono::milliseconds kLongestDeadline{300'000};
 ///
 /// @since 5.0
 inline constexpr std::chrono::milliseconds kMaxSequentialPromptBudget =
-    deadlineFor(PromptKind::Mrz) + deadlineFor(PromptKind::ChangePin); // budget-ms: 480000
-
-// The chain of two preparation steps and the PIN fits.
-static_assert(kMaxSequentialPromptBudget >= 2 * deadlineFor(PromptKind::ChangePin) + deadlineFor(PromptKind::Pin));
+    deadlineFor(PromptKind::Mrz) + 2 * deadlineFor(PromptKind::ChangePin) +
+    deadlineFor(PromptKind::Pin); // budget-ms: 720000
 
 // A budget shorter than a single form would expire while the only dialog it
 // ever raised was still open.

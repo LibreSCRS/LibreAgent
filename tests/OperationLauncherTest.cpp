@@ -473,17 +473,13 @@ TEST_F(OperationLauncherTest, ASignGetsEveryDependency)
     core->credentialCache().noteRefusal(kCardKey, CredentialCache::RefusalKind::Cancelled);
     auto deps = launcher->depsFor(holder.get(), target, OperationLauncher::Sign{.params = someParams()});
     auto& [dHolder, dCardViews, dSigner, dCredentialManager, dPrompter, dSerializer, dCredentials, dCardKey,
-           dReaderName, dRequester, dParams, dRefusalGeneration, dMayManage, dCardChanged, dListing] = deps;
+           dReaderName, dRequester, dParams, dRefusalGeneration, dMayManage, dCardChanged] = deps;
     EXPECT_EQ(dHolder, holder.get());
     EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dSigner, signer.get());
     EXPECT_EQ(&dCredentialManager, credentials.get());
     EXPECT_TRUE(dMayManage);
     EXPECT_TRUE(dCardChanged);
-    ASSERT_TRUE(dListing);
-    EXPECT_FALSE(dListing().has_value()) << "the card was never listed";
-    core->credentialSnapshotCache().put(kCardKey, CredentialSnapshot{});
-    EXPECT_TRUE(dListing().has_value()) << "the listing as the agent keeps it when asked";
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
     EXPECT_EQ(&dCredentials, &core->credentialCache());
@@ -505,17 +501,13 @@ TEST_F(OperationLauncherTest, ASignBatchGetsEveryDependency)
     auto deps = launcher->depsFor(holder.get(), target,
                                   OperationLauncher::SignBatch{.params = someParams(), .documents = documents});
     auto& [dHolder, dCardViews, dSigner, dCredentialManager, dPrompter, dSerializer, dCredentials, dCardKey,
-           dReaderName, dRequester, dParams, dDocuments, dRefusalGeneration, dMayManage, dCardChanged, dListing] = deps;
+           dReaderName, dRequester, dParams, dDocuments, dRefusalGeneration, dMayManage, dCardChanged] = deps;
     EXPECT_EQ(dHolder, holder.get());
     EXPECT_EQ(&dCardViews, cardViews.get());
     EXPECT_EQ(&dSigner, signer.get());
     EXPECT_EQ(&dCredentialManager, credentials.get());
     EXPECT_TRUE(dMayManage);
     EXPECT_TRUE(dCardChanged);
-    ASSERT_TRUE(dListing);
-    EXPECT_FALSE(dListing().has_value()) << "the card was never listed";
-    core->credentialSnapshotCache().put(kCardKey, CredentialSnapshot{});
-    EXPECT_TRUE(dListing().has_value()) << "the listing as the agent keeps it when asked";
     EXPECT_EQ(&dPrompter, prompter.get());
     EXPECT_EQ(&dSerializer, &core->promptSerializer());
     EXPECT_EQ(&dCredentials, &core->credentialCache());

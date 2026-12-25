@@ -126,6 +126,7 @@ struct FakeCert
     bool ecPointSeated = false;    ///< setEcPoint() was called
     std::vector<std::uint8_t> der; ///< what GetCertDer answers; empty -> kCannedDer
     bool keySignsPss = false;      ///< key-info `canSignPss`
+    bool deciphers = true;         ///< key-info `canDecipher`, for an RSA key
     /// How the certificate pairs with its key. One that offers none carries no keyIdentity.
     CertPairing pairing = CertPairing::Proven;
     /// The identity of the key it offers; unset, the one keyIdentityOf(certId) names.
@@ -181,6 +182,9 @@ public:
     ///        with: key-info `canSignPss`, and cert-info `canSignPss` with it,
     ///        as the agent reports the one fact in both places.
     void setSignsRsaPss(const std::string& certId, bool on = true);
+    /// @brief Whether the key record of @p certId's key says the card
+    ///        deciphers with it.
+    void setDeciphers(const std::string& certId, bool on);
     /// @brief Set cert-info `canSignPss` alone, leaving the key record as it
     ///        is: a listing whose two places disagree.
     void setCertInfoSignsRsaPss(const std::string& certId, bool on);

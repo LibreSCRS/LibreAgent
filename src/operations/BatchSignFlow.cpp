@@ -360,7 +360,6 @@ BatchSignFlow::Result BatchSignFlow::run()
             .requester = requester,
             .artifact = std::string{Artifact::kSignatureBatch},
             .token = m_deps.token,
-            .underSecureMessaging = false,
             .readAgain = [&] { return m_deps.cardViews.read(session, candidates, provider, m_deps.token); },
             .forgetDeposit = [&](const LibreSCRS::Plugin::PinId& pin) { eraseDepositedPin(candidates, *session, pin); },
             // The preparation names the key of the operation in each step.
@@ -370,7 +369,6 @@ BatchSignFlow::Result BatchSignFlow::run()
         .mayManageCredentials = m_deps.mayManageCredentials,
         .chargeRequest = {},
         .operationActivatesTheKey = false,
-        .listing = m_deps.listing,
     }};
     bool cardChangeReported = false;
 

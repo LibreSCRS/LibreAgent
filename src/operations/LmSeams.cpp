@@ -1354,22 +1354,7 @@ std::vector<ListingKey> listingKeysOf(const CardView& view)
     for (const auto& key : view.keys()) {
         out.push_back(ListingKey{
             .record = key.record,
-            .offered = view.underSecureMessagingRules() ? key.plugin != nullptr : key.offered,
-            .pluginId = key.plugin ? key.plugin->pluginId() : std::string{},
-        });
-    }
-    return out;
-}
-
-std::vector<ListingKey> certificateListingKeysOf(const CardView& view)
-{
-    std::vector<ListingKey> out;
-    out.reserve(view.keys().size());
-    for (const auto& key : view.keys()) {
-        out.push_back(ListingKey{
-            .record = key.record,
             .offered = key.offered,
-            .pluginId = key.plugin ? key.plugin->pluginId() : std::string{},
         });
     }
     return out;
@@ -1424,7 +1409,7 @@ CertReadOutcome LmCertificateReader::read(const CardView& view)
     // operation judge the same.
     CertReadOutcome out;
     out.status = CertReadOutcome::Status::Ok;
-    const auto keys = certificateListingKeysOf(view);
+    const auto keys = listingKeysOf(view);
     // The card's iDs that two keys of different identity carry, each once, in
     // the order they first appear: no certificate is given one as its keyId.
     std::vector<std::vector<std::uint8_t>> repeated;
@@ -1460,10 +1445,7 @@ CredentialListing LmCredentialManager::list(const CardView& view)
     // publishes it, and the keys it lists, for the state of the key each PIN
     // protects. The listing and the operation judge the same: a key the
     // activation could not go through a plugin with is listed with no
-    // activation offered. Outside secure messaging that is a key the view
-    // does not offer. Under it no certificate is read, so no key is offered;
-    // an activation then goes to the plugin that decides for the key here,
-    // and the key is activatable when that plugin says so.
+    // activation offered, and so is a key no certificate offers.
     CredentialListing listing;
     listing.entries = view.pins();
     if (listing.entries.empty()) {

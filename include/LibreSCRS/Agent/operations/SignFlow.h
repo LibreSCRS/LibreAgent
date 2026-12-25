@@ -7,11 +7,9 @@
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h>
 #include <LibreSCRS/Agent/backend/PrompterClientBase.h>
 #include <LibreSCRS/Agent/operations/Seams.h>
-#include <LibreSCRS/Agent/value/CredentialRecord.h>
 #include <LibreSCRS/CancelToken.h>
 #include <cstdint>
 #include <functional>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -61,9 +59,6 @@ struct SignFlowDeps
     // Called once a step before the PIN reached the card: what the agent
     // keeps of the card's lists is stale. Unwired: nothing is kept.
     std::function<void()> cardChanged;
-    // The card's latest listing, for the PIN dialog under the rules of secure
-    // messaging (KeyUsePreparationDeps::listing). Unwired: none.
-    std::function<std::optional<CredentialSnapshot>()> listing;
 };
 
 // Pure orchestration mirroring CertReadFlow, specialised for signing: open the

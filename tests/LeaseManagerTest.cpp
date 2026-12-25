@@ -243,3 +243,29 @@ TEST(LeaseManager, GrantClearsEveryPinId)
     EXPECT_FALSE(m.anyPinVerified(k("app", 1)));
     EXPECT_TRUE(m.isActive(k("app", 1), now + minutes(1))) << "the lease itself stays";
 }
+
+TEST(LeaseManager, RenewStartsTheIdleClockAgainAndKeepsWhatWasVerified)
+{
+    steady_clock::time_point now{};
+    LeaseManager m{cfg()};
+    m.grant(k("app", 1), now);
+    m.markPinVerified(k("app", 1), kUserPin);
+    // Past the idle bound, and nobody asked meanwhile: the operation was the use.
+    m.renew(k("app", 1), now + minutes(12));
+    EXPECT_TRUE(m.isActive(k("app", 1), now + minutes(21)));
+    EXPECT_TRUE(m.isPinVerified(k("app", 1), kUserPin));
+    EXPECT_FALSE(m.isActive(k("app", 1), now + minutes(22)));
+}
+
+TEST(LeaseManager, RenewMakesNoLeaseAndExtendsNoLifetime)
+{
+    steady_clock::time_point now{};
+    LeaseManager m{cfg()};
+    m.renew(k("app", 1), now);
+    EXPECT_FALSE(m.isActive(k("app", 1), now)) << "no lease, none made";
+
+    const auto end = now + LibreSCRS::Agent::Pkcs11::LeaseConfig{}.maxLifetime;
+    m.grant(k("app", 2), now);
+    m.renew(k("app", 2), end);
+    EXPECT_FALSE(m.isActive(k("app", 2), end));
+}

@@ -198,25 +198,27 @@ TEST(CredentialSeamRouting, ListSkipsNullAndThrowingCandidates)
     EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::GetPinList), 1u) << "the throwing candidate was asked";
 }
 
-// Under the rules of secure messaging a listing of PINs reads no
-// certificate, so no key is offered; the key a PIN protects is activatable as
-// the plugin that decides for it says -- the one the activation then goes to.
-TEST(CredentialSeamRouting, UnderSecureMessagingTheKeyIsActivatableAsItsDecidingPluginSays)
+// Over a channel too a listing of PINs reads the certificates: the key one of
+// them offers is on offer, and one no certificate offers is not.
+TEST(CredentialSeamRouting, OverAChannelAKeyIsOnOfferWhenACertificateOffersIt)
 {
-    for (const bool activatable : {true, false}) {
-        Scenarios::CardScenario s = Scenarios::firstReadRaisesLiveChannelAnnounced();
-        Scenarios::Detail::keyWaitsForActivation(s, activatable);
+    for (const bool certified : {true, false}) {
+        for (const bool activatable : {true, false}) {
+            Scenarios::CardScenario s = Scenarios::firstReadRaisesLiveChannelAnnounced();
+            Scenarios::Detail::keyWaitsForActivation(s, activatable);
+            if (!certified) {
+                s.card->certificates.clear();
+            }
 
-        auto listing = listOf(*s.session, s.candidates());
-        ASSERT_EQ(listing.keys.size(), 1u);
-        EXPECT_EQ(listing.keys[0].record.id, s.key);
-        EXPECT_TRUE(listing.keys[0].offered) << "the plugin that decides for the key offers it";
-        EXPECT_FALSE(listing.keys[0].pluginId.empty());
-        const auto keys = LibreSCRS::Agent::toCredentialKeys(listing.keys);
-        ASSERT_EQ(keys.size(), 1u);
-        EXPECT_EQ(keys[0].activatable, activatable);
-        EXPECT_EQ(s.card->log.count(CardEntry::ReadCertificates), 0u) << "a listing of PINs reads no certificate";
-        EXPECT_TRUE(s.card->log.calls("scripted-second").empty());
+            auto listing = listOf(*s.session, s.candidates());
+            ASSERT_EQ(listing.keys.size(), 1u);
+            EXPECT_EQ(listing.keys[0].record.id, s.key);
+            EXPECT_EQ(listing.keys[0].offered, certified);
+            const auto keys = LibreSCRS::Agent::toCredentialKeys(listing.keys);
+            ASSERT_EQ(keys.size(), 1u);
+            EXPECT_EQ(keys[0].activatable, certified && activatable);
+            EXPECT_EQ(s.card->log.count("scripted-first", CardEntry::ReadCertificates), 1u);
+        }
     }
 }
 

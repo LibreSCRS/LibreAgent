@@ -14,7 +14,6 @@
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include "operations/KeyActivationFlow.h"
 #include "operations/CardView.h"
-#include "operations/CredentialListFlow.h" // recordDecisions
 #include <LibreSCRS/Agent/operations/PromptSerializer.h>
 #include <LibreSCRS/Agent/value/CardReadSnapshot.h> // seed the read cache for residency assertions
 #include <LibreSCRS/Agent/value/CredentialRecord.h>
@@ -104,7 +103,7 @@ CredentialSnapshot makeSignSnapshot(const CardScenarios::CardScenario& card, boo
     r.protects = {key.bytes};
     CredentialSnapshot snapshot;
     snapshot.records.push_back(std::move(r));
-    snapshot.keys.push_back(CredentialKey{.id = key, .activatable = keyActivatable, .pluginId = {}, .pin = card.pin});
+    snapshot.keys.push_back(CredentialKey{.id = key, .activatable = keyActivatable, .pin = card.pin});
     snapshot.version = 1;
     return snapshot;
 }
@@ -437,11 +436,10 @@ TEST(KeyActivationFlow, ActivationGoesOnlyToThePluginThatDecidesForTheKey)
     EXPECT_TRUE(key->activationPending) << "nothing was activated";
 }
 
-// --- the activation under the rules of secure messaging ----------------------
+// --- the activation with a channel up ----------------------------------------
 //
-// Once a channel is up, the card gets the activation and nothing else: no
-// list is read again, and the activation goes to the plugin that decided the
-// key when the PINs were listed.
+// Secure messaging wraps the commands and changes nothing else: the card is
+// read before the activation and after it, as it is without a channel.
 
 namespace {
 
@@ -473,7 +471,6 @@ CredentialSnapshot listingOf(const Scenarios::CardScenario& card)
     CredentialSnapshot snapshot;
     snapshot.records = toCredentialRecords(listing.entries, listing.keys);
     snapshot.keys = toCredentialKeys(listing.keys);
-    recordDecisions(snapshot.records, *view);
     snapshot.version = 1;
     return snapshot;
 }
@@ -505,7 +502,7 @@ class KeyActivationUnderSecureMessaging : public ::testing::TestWithParam<CardSc
 
 } // namespace
 
-TEST_P(KeyActivationUnderSecureMessaging, TheActivationIsTheOnlyCommandAndGoesToThePluginThatListedTheKey)
+TEST_P(KeyActivationUnderSecureMessaging, TheCardIsReadThenActivatedThenRead)
 {
     Harness h;
     h.card = GetParam().make();
@@ -530,18 +527,13 @@ TEST_P(KeyActivationUnderSecureMessaging, TheActivationIsTheOnlyCommandAndGoesTo
     const auto result = h.run();
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok);
-    EXPECT_TRUE(h.cardViews.reads.empty()) << "no read of the card's lists";
-    for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}) {
-        EXPECT_EQ(h.card.card->log.count(entry), 0U) << describe(h.card.card->log.calls());
-    }
-    EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1U);
     // The whole of what the deciding plugin is asked: a new call -- a PIN
-    // verified first, a state read, a second step -- fails here.
-    std::vector<CardEntry> deciding;
-    for (const CardCall& call : h.card.card->log.calls("scripted-first")) {
-        deciding.push_back(call.entry);
-    }
-    EXPECT_EQ(deciding, std::vector{CardEntry::ActivateSigningKey}) << describe(h.card.card->log.calls());
+    // verified first, a second step -- fails here.
+    EXPECT_EQ(h.card.card->log.entries("scripted-first"),
+              (std::vector{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList,
+                           CardEntry::ActivateSigningKey, CardEntry::ReadCertificates, CardEntry::ReadKeys,
+                           CardEntry::GetPinList}))
+        << describe(h.card.card->log.calls());
     EXPECT_TRUE(h.card.card->log.calls("scripted-second").empty())
         << describe(h.card.card->log.calls("scripted-second"));
     const auto published = h.card.publishedKey(h.card.key);
@@ -627,48 +619,6 @@ TEST(KeyActivationFlow, UnderSecureMessagingTwoRecordsOfTheKeysPinOfferNoActivat
     EXPECT_TRUE(h.prompter.calls.empty()) << "no dialog of any kind";
     EXPECT_TRUE(h.cardViews.reads.empty());
     EXPECT_TRUE(h.card.card->log.calls().empty()) << describe(h.card.card->log.calls());
-}
-
-// A channel that comes up after a plain listing puts the activation under the
-// rules of secure messaging all the same: the session carries it, or a
-// plugin now says the card asks for one. No list is read, and the activation
-// goes to the plugin the listing recorded.
-TEST(KeyActivationFlow, SecureMessagingThatCameUpAfterThePlainListingReadsNoList)
-{
-    for (const bool standIn : {true, false}) {
-        Harness h;
-        h.card = Scenarios::Detail::twoPluginCard();
-        Scenarios::Detail::keyWaitsForActivation(h.card, true);
-        h.candidates = h.card.candidates();
-        h.snapshot = listingOf(h.card);
-        h.key = h.card.key;
-        ASSERT_NE(listedPin(*h.snapshot, h.card), nullptr);
-        ASSERT_FALSE(listedPin(*h.snapshot, h.card)->listedUnderSecureMessaging) << "the listing ran in plain";
-        ASSERT_NE(listedKey(*h.snapshot, h.card), nullptr);
-        ASSERT_TRUE(listedKey(*h.snapshot, h.card)->activatable);
-        if (standIn) {
-            LibreSCRS::SmartCard::Testing::installStandInChannel(
-                *h.card.session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
-        } else {
-            h.card.plugin(0).script.preReadAuth = LibreSCRS::Auth::PreReadAuthMethod::Can;
-        }
-        h.prompter.pinResult =
-            PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{std::string{Scenarios::kPinValue}}, ""};
-        LmCredentialManager realSeam;
-        h.seamOverride = &realSeam;
-        h.holderSession = h.card.session;
-        h.card.card->log.clear();
-
-        const auto result = h.run();
-
-        EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << "standIn=" << standIn;
-        EXPECT_TRUE(h.cardViews.reads.empty()) << "standIn=" << standIn;
-        for (const auto entry : {CardEntry::GetPinList, CardEntry::ReadCertificates, CardEntry::ReadKeys}) {
-            EXPECT_EQ(h.card.card->log.count(entry), 0U) << "standIn=" << standIn << describe(h.card.card->log.calls());
-        }
-        EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateSigningKey), 1U) << "standIn=" << standIn;
-        EXPECT_EQ(h.card.card->log.count("scripted-first", CardEntry::ActivateSigningKey), 1U) << "standIn=" << standIn;
-    }
 }
 
 // --- before the activation: the state of the PIN ------------------------------
@@ -859,9 +809,9 @@ private:
 
 } // namespace
 
-// The change the PIN needed raised the card's channel: nothing is read under
-// it, and the activation follows with no count of tries in its dialog.
-TEST(KeyActivationFlow, AChannelThatRisesInTheChangeReadsNothingAfterIt)
+// The change the PIN needed raised the card's channel: the card is read after
+// it as ever, and the activation follows with the count of tries it read.
+TEST(KeyActivationFlow, AChannelThatRisesInTheChangeLeavesTheReadsAfterIt)
 {
     Harness h;
     auto card = Scenarios::pinNeedsChangeChangeable();
@@ -879,9 +829,9 @@ TEST(KeyActivationFlow, AChannelThatRisesInTheChangeReadsNothingAfterIt)
 
     EXPECT_EQ(result.outcome, CredentialOutcome::Ok) << describe(h.card.card->log.calls());
     EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::PinChange, FakePrompter::Kind::Pin}));
-    EXPECT_EQ(h.cardViews.reads.size(), 1U) << "only the read before the step";
+    EXPECT_EQ(h.cardViews.reads.size(), 3U) << "before the change, after it, and after the activation";
     EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateSigningKey), 1U);
-    EXPECT_EQ(h.prompter.lastPinPromptOptions.retriesLeft, std::nullopt);
+    EXPECT_EQ(h.prompter.lastPinPromptOptions.retriesLeft, std::optional<std::uint32_t>{3});
 }
 
 // The transport PIN taken into use raised the card's channel. What the read
@@ -904,8 +854,8 @@ TEST(KeyActivationFlow, AChannelThatRisesInTheTransportStepStillActivatesTheKey)
     (void)h.run();
 
     EXPECT_EQ(h.prompter.calls, (std::vector{FakePrompter::Kind::PinChange, FakePrompter::Kind::Pin}));
-    EXPECT_EQ(h.cardViews.reads.size(), 1U) << "only the read before the step";
+    EXPECT_EQ(h.cardViews.reads.size(), 3U) << "before the step, after it, and after the activation";
     EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateTransportPin), 1U);
     EXPECT_EQ(h.card.card->log.count(CardEntry::ActivateSigningKey), 1U) << describe(h.card.card->log.calls());
-    EXPECT_EQ(h.prompter.lastPinPromptOptions.retriesLeft, std::nullopt);
+    EXPECT_EQ(h.prompter.lastPinPromptOptions.retriesLeft, std::optional<std::uint32_t>{3});
 }

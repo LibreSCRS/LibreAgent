@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -43,6 +44,7 @@ using LibreSCRS::Plugin::PINResultOutcome;
 using LibreSCRS::Plugin::PinScope;
 using LibreSCRS::Plugin::PinState;
 using LibreSCRS::Plugin::PinStatusEntry;
+using LibreSCRS::Plugin::UnblockStyle;
 
 namespace {
 
@@ -67,7 +69,7 @@ PinStatusEntry entryNamed(PinId id)
 // The record of an entry that has a name and protects no described key.
 CredentialRecord toCredentialRecord(const PinStatusEntry& e)
 {
-    auto record = LibreSCRS::Agent::toCredentialRecord(e, {});
+    auto record = LibreSCRS::Agent::toCredentialRecord(e, {}, nullptr);
     if (!record) {
         ADD_FAILURE() << "the entry has no name";
         return {};
@@ -95,7 +97,7 @@ KeyData keyUnder(const PinId& pin, std::uint8_t fill)
 // A key of the listing, on offer or not.
 ListingKey listed(KeyData key, bool offered = true)
 {
-    return ListingKey{.record = std::move(key), .offered = offered, .pluginId = {}};
+    return ListingKey{.record = std::move(key), .offered = offered};
 }
 
 // The PUK that unblocks the PINs below, and the key they protect.
@@ -108,12 +110,42 @@ constexpr std::uint8_t kProtectedFill = 0x77;
 PinStatusEntry offeringEverything(PinId id)
 {
     PinStatusEntry e = entryNamed(std::move(id));
+    e.state = PinState::Blocked;
+    e.recovery = PinRecovery::HolderViaPuk;
+    e.unblockStyle = UnblockStyle::ResetOnly;
     e.canChange = true;
     e.unblockable = true;
     e.unblockedBy = kPuk;
     e.activatable = true;
     e.protects = {keyId(kProtectedFill)};
     return e;
+}
+
+// A blocked PIN the holder can unblock now, and the PUK that does it.
+PinStatusEntry blockedPin()
+{
+    PinStatusEntry e = entryNamed({0x92, PinScope::Application, {}});
+    e.state = PinState::Blocked;
+    e.recovery = PinRecovery::HolderViaPuk;
+    e.unblockStyle = UnblockStyle::ResetOnly;
+    e.unblockable = true;
+    e.unblockedBy = kPuk;
+    return e;
+}
+
+PinStatusEntry usablePuk()
+{
+    PinStatusEntry e = entryNamed(kPuk);
+    e.kind = PinKind::Puk;
+    e.state = PinState::Operational;
+    e.usesLeft = 3;
+    return e;
+}
+
+// The record of the first of @p entries, listed together.
+CredentialRecord firstOf(const std::vector<PinStatusEntry>& entries)
+{
+    return toCredentialRecords(entries, {}).at(0);
 }
 
 std::vector<ListingKey> offeredKeys()
@@ -223,7 +255,7 @@ TEST(CredentialRecordMap, IdIsStableForEqualInputs)
 
 TEST(CredentialRecordMap, PinWithoutANameIsNoRecord)
 {
-    EXPECT_FALSE(LibreSCRS::Agent::toCredentialRecord(entryNamed({0x92, PinScope::Df, {}}), {}).has_value());
+    EXPECT_FALSE(LibreSCRS::Agent::toCredentialRecord(entryNamed({0x92, PinScope::Df, {}}), {}, nullptr).has_value());
 }
 
 TEST(CredentialRecordList, PinWithoutANameIsLeftOutAndTheRestStay)
@@ -250,9 +282,10 @@ TEST(CredentialRecordList, TwoEntriesWithTheSamePinIdAreOfferedForNoMutation)
         offeringEverything(shared),
         offeringEverything(alone),
         offeringEverything(shared),
+        usablePuk(),
     };
     const auto records = toCredentialRecords(entries, offeredKeys());
-    ASSERT_EQ(records.size(), 3u) << "both are still listed";
+    ASSERT_EQ(records.size(), 4u) << "both are still listed";
     for (const std::size_t i : {std::size_t{0}, std::size_t{2}}) {
         EXPECT_EQ(records[i].id, "0x92@app") << "index " << i;
         EXPECT_FALSE(records[i].canChange) << "index " << i;
@@ -271,13 +304,14 @@ TEST(CredentialRecordList, SameReferenceUnderTwoScopesIsTwoPinsAndBothStayOffere
         offeringEverything({0x92, PinScope::Df, {0x0D, 0xF5}}),
         offeringEverything({0x92, PinScope::Df, {0x0D, 0xF6}}),
         offeringEverything({0x92, PinScope::Application, {}}),
+        usablePuk(),
     };
     const auto records = toCredentialRecords(entries, offeredKeys());
-    ASSERT_EQ(records.size(), 3u);
+    ASSERT_EQ(records.size(), 4u);
     EXPECT_EQ(records[0].id, "0x92@0df5");
     EXPECT_EQ(records[1].id, "0x92@0df6");
     EXPECT_EQ(records[2].id, "0x92@app");
-    for (const auto& record : records) {
+    for (const auto& record : std::span{records}.first(3)) {
         EXPECT_TRUE(record.canChange) << record.id;
         EXPECT_TRUE(record.unblockable) << record.id;
         EXPECT_TRUE(record.activatable) << record.id;
@@ -309,7 +343,7 @@ TEST(CredentialRecordMap, ProtectsNamesTheListedKeysByIdentityInThePluginsOrder)
     entry.protects = {keyId(0x22), keyId(0x11), keyId(0x33), keyId(0x22)};
     const std::vector<ListingKey> keys{listed(keyUnder(pin, 0x11)), listed(keyUnder(pin, 0x22), /*offered=*/false)};
 
-    const auto r = LibreSCRS::Agent::toCredentialRecord(entry, keys);
+    const auto r = LibreSCRS::Agent::toCredentialRecord(entry, keys, nullptr);
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->protects, (std::vector<KeyIdentityBytes>{keyId(0x22).bytes, keyId(0x11).bytes}))
         << "a key the listing does not describe is left out, a repeat is named once, and a key not on offer "
@@ -325,7 +359,7 @@ TEST(CredentialRecordMap, ActivatableNeedsThePluginAndAProtectedKeyOnOffer)
     const auto activatable = [&](bool lmActivatable, std::vector<ListingKey> keys) {
         PinStatusEntry e = entry;
         e.activatable = lmActivatable;
-        const auto r = LibreSCRS::Agent::toCredentialRecord(e, keys);
+        const auto r = LibreSCRS::Agent::toCredentialRecord(e, keys, nullptr);
         EXPECT_TRUE(r.has_value());
         return r && r->activatable;
     };
@@ -336,36 +370,57 @@ TEST(CredentialRecordMap, ActivatableNeedsThePluginAndAProtectedKeyOnOffer)
     EXPECT_FALSE(activatable(true, {})) << "no key at all";
 }
 
-TEST(CredentialRecordMap, UnblockedByIsTheTextOfTheUnblockingPin)
+TEST(CredentialRecordList, ABlockedPinItsUsablePukUnblocksIsUnblockable)
 {
-    PinStatusEntry entry = entryNamed({0x92, PinScope::Application, {}});
-    entry.unblockable = true;
-    entry.unblockedBy = kPuk;
-    const auto r = toCredentialRecord(entry);
-    EXPECT_TRUE(r.unblockable);
-    EXPECT_EQ(r.unblockedBy, std::optional<std::string>{"0x81"});
+    for (const auto style : {UnblockStyle::ResetOnly, UnblockStyle::UnblockAndChange, UnblockStyle::SetsNewPin}) {
+        PinStatusEntry pin = blockedPin();
+        pin.unblockStyle = style;
+        const auto r = firstOf({pin, usablePuk()});
+        EXPECT_TRUE(r.unblockable);
+        EXPECT_EQ(r.unblockedBy, std::optional<std::string>{"0x81"});
+    }
+    PinStatusEntry countless = usablePuk();
+    countless.usesLeft.reset();
+    countless.state = PinState::Unknown;
+    EXPECT_TRUE(firstOf({blockedPin(), countless}).unblockable) << "a card that counts no uses sets no limit";
 }
 
-// Unblockable without a PIN the wire can name -- none at all, or one whose
-// PinId has no text -- is not offered for an unblock; a PIN that unblocks
-// one the plugin calls not unblockable names nothing.
-TEST(CredentialRecordMap, UnblockablePresentIffUnblockedByIs)
+// `unblockable` says the step can be taken now, not that a way exists: what
+// the step would refuse is not offered. `unblockedBy` goes with it.
+TEST(CredentialRecordList, AnUnblockTheStepWouldRefuseIsNotOffered)
 {
-    PinStatusEntry none = entryNamed({0x92, PinScope::Application, {}});
-    none.unblockable = true;
-    EXPECT_FALSE(toCredentialRecord(none).unblockable);
-    EXPECT_FALSE(toCredentialRecord(none).unblockedBy.has_value());
-
-    PinStatusEntry nameless = none;
-    nameless.unblockedBy = PinId{0x81, PinScope::Df, {}};
-    EXPECT_FALSE(toCredentialRecord(nameless).unblockable);
-    EXPECT_FALSE(toCredentialRecord(nameless).unblockedBy.has_value());
-
-    PinStatusEntry notUnblockable = none;
-    notUnblockable.unblockable = false;
-    notUnblockable.unblockedBy = kPuk;
-    EXPECT_FALSE(toCredentialRecord(notUnblockable).unblockable);
-    EXPECT_FALSE(toCredentialRecord(notUnblockable).unblockedBy.has_value());
+    using Change = void (*)(PinStatusEntry& pin, PinStatusEntry& puk);
+    const std::pair<const char*, Change> refused[] = {
+        {"operational", [](PinStatusEntry& pin, PinStatusEntry&) { pin.state = PinState::Operational; }},
+        {"needs a change", [](PinStatusEntry& pin, PinStatusEntry&) { pin.state = PinState::NeedsChange; }},
+        {"in transport", [](PinStatusEntry& pin, PinStatusEntry&) { pin.state = PinState::Transport; }},
+        {"state not known", [](PinStatusEntry& pin, PinStatusEntry&) { pin.state = PinState::Unknown; }},
+        {"by the issuer", [](PinStatusEntry& pin, PinStatusEntry&) { pin.recovery = PinRecovery::IssuerProcess; }},
+        {"no recovery", [](PinStatusEntry& pin, PinStatusEntry&) { pin.recovery = PinRecovery::None; }},
+        {"recovery not known", [](PinStatusEntry& pin, PinStatusEntry&) { pin.recovery = PinRecovery::Unknown; }},
+        {"style not known", [](PinStatusEntry& pin, PinStatusEntry&) { pin.unblockStyle = UnblockStyle::Unknown; }},
+        {"the plugin offers none", [](PinStatusEntry& pin, PinStatusEntry&) { pin.unblockable = false; }},
+        {"no PUK named", [](PinStatusEntry& pin, PinStatusEntry&) { pin.unblockedBy.reset(); }},
+        {"PUK not listed", [](PinStatusEntry&, PinStatusEntry& puk) { puk.id.reference = 0x82; }},
+        {"PUK without a name",
+         [](PinStatusEntry& pin, PinStatusEntry& puk) {
+             puk.id = PinId{0x81, PinScope::Df, {}};
+             pin.unblockedBy = puk.id;
+         }},
+        {"PUK blocked", [](PinStatusEntry&, PinStatusEntry& puk) { puk.state = PinState::Blocked; }},
+        {"PUK used up", [](PinStatusEntry&, PinStatusEntry& puk) { puk.usesLeft = 0; }},
+    };
+    for (const auto& [why, change] : refused) {
+        PinStatusEntry pin = blockedPin();
+        PinStatusEntry puk = usablePuk();
+        change(pin, puk);
+        const auto r = firstOf({pin, puk});
+        EXPECT_FALSE(r.unblockable) << why;
+        EXPECT_FALSE(r.unblockedBy.has_value()) << why;
+    }
+    const auto twice = firstOf({blockedPin(), usablePuk(), usablePuk()});
+    EXPECT_FALSE(twice.unblockable) << "a PUK listed twice names neither";
+    EXPECT_FALSE(twice.unblockedBy.has_value());
 }
 
 // The snapshot's keys: one per key of the listing, in its order, activatable
@@ -379,13 +434,11 @@ TEST(CredentialKeys, EachKeyIsActivatableByTheSameRule)
     notOffered.activatable = true;
     KeyData cannot = keyUnder(pin, 0x33);
     std::vector<ListingKey> keys{listed(canActivate), listed(notOffered, /*offered=*/false), listed(cannot)};
-    keys[0].pluginId = "plugin-a";
 
     const auto out = LibreSCRS::Agent::toCredentialKeys(keys);
     ASSERT_EQ(out.size(), 3u);
     EXPECT_EQ(out[0].id, canActivate.id);
     EXPECT_TRUE(out[0].activatable);
-    EXPECT_EQ(out[0].pluginId, "plugin-a");
     EXPECT_FALSE(out[1].activatable);
     EXPECT_FALSE(out[2].activatable);
 }
@@ -449,8 +502,8 @@ TEST(CredentialRecordMap, FullyPopulatedEntryMapsFieldForField)
     e.label = "Signature PIN";
     e.id = PinId{.reference = 0x92, .scope = PinScope::Application, .dfPath = {}};
     e.kind = PinKind::SignPin;
-    e.state = PinState::Operational;
-    e.retriesLeft = 3;
+    e.state = PinState::Blocked;
+    e.retriesLeft = 0;
     e.retriesMax = 5;
     e.usesLeft = 7;
     e.usesMax = 20;
@@ -460,20 +513,22 @@ TEST(CredentialRecordMap, FullyPopulatedEntryMapsFieldForField)
     e.canChange = true;
     e.unblockable = true;
     e.unblockedBy = kPuk;
+    e.unblockStyle = UnblockStyle::ResetOnly;
     e.activatable = true;
     e.recovery = PinRecovery::HolderViaPuk;
     KeyData key = keyUnder(e.id, 0x11);
     e.protects = {key.id};
 
-    const auto mapped = LibreSCRS::Agent::toCredentialRecord(e, std::vector<ListingKey>{listed(key)});
+    const PinStatusEntry puk = usablePuk();
+    const auto mapped = LibreSCRS::Agent::toCredentialRecord(e, std::vector<ListingKey>{listed(key)}, &puk);
     ASSERT_TRUE(mapped.has_value());
     const auto& r = *mapped;
     EXPECT_EQ(r.id, "0x92@app");
     EXPECT_EQ(r.pin, e.id);
     EXPECT_EQ(r.label, "Signature PIN");
     EXPECT_EQ(r.kind, "sign");
-    EXPECT_EQ(r.state, "operational");
-    EXPECT_EQ(r.retriesLeft, std::optional<int>{3});
+    EXPECT_EQ(r.state, "blocked");
+    EXPECT_EQ(r.retriesLeft, std::optional<int>{0});
     EXPECT_EQ(r.retriesMax, std::optional<int>{5});
     EXPECT_EQ(r.usesLeft, std::optional<int>{7});
     EXPECT_EQ(r.usesMax, std::optional<int>{20});

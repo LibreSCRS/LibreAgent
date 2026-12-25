@@ -199,17 +199,9 @@ struct CertKeyClass
 // The same rule over a public key on its own (a key record's KeyData::keyInfo).
 [[nodiscard]] CertKeyClass classifyPublicKey(const LibreSCRS::Certificate::PublicKeyInfo& key);
 
-// The keys @p view lists for a listing of PINs, each with whether the listing
-// offers it and the plugin that decides for it. Outside secure messaging a
-// key is on offer when a certificate of the view offers it; under those rules
-// a listing of PINs reads no certificate, and a key is on offer when a plugin
-// of the card decides for it.
+// The keys @p view lists, each with whether it is on offer: a certificate of
+// the same view offers it.
 [[nodiscard]] std::vector<ListingKey> listingKeysOf(const CardView& view);
-
-// The keys @p view lists for a listing of certificates: a key is on offer
-// when a certificate of the same listing offers it, under the rules of
-// secure messaging too.
-[[nodiscard]] std::vector<ListingKey> certificateListingKeysOf(const CardView& view);
 
 // The key records of a listing, in its order: what the wire's key-info
 // carries. activatable follows activatableOnListing.

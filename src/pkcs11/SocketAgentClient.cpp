@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <expected>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -264,25 +265,33 @@ struct SocketAgentClient::Impl
     /// Events that land in the middle belong to nobody here -- this client
     /// keeps no subscription -- and are discarded. An unrecognised reply arm or
     /// event is not an error: append tolerance is the wire's contract.
-    [[nodiscard]] std::optional<W::ReplyVariant> call(const W::Request& request, int timeoutSecs)
+    ///
+    /// The error is what the caller answers with: InvalidInput for a request no
+    /// frame carries -- nothing was sent, and the connection stays --
+    /// DeviceRemoved for a connection that could not serve the call, closed.
+    [[nodiscard]] std::expected<W::ReplyVariant, Status> call(const W::Request& request, int timeoutSecs)
     {
         if (fd < 0)
-            return std::nullopt;
+            return std::unexpected(Status::DeviceRemoved);
         if (!setTimeout(timeoutSecs))
-            return std::nullopt;
+            return std::unexpected(Status::DeviceRemoved);
 
         const std::uint64_t id = nextRequestId++;
         const auto body = W::encodeRequest(request, id);
-        if (!W::sendFrame(fd, body).has_value()) {
+        if (const auto sent = W::sendFrame(fd, body); !sent.has_value()) {
+            // Refused by its length before a byte went out. The login the agent
+            // keeps belongs to this connection, so it is not given up for that.
+            if (sent.error() == W::FrameError::Oversize)
+                return std::unexpected(Status::InvalidInput);
             closeSocket();
-            return std::nullopt;
+            return std::unexpected(Status::DeviceRemoved);
         }
 
         for (;;) {
             auto frame = W::recvFrame(fd);
             if (!frame.has_value()) {
                 closeSocket();
-                return std::nullopt;
+                return std::unexpected(Status::DeviceRemoved);
             }
             // A frame may carry a secret (a derived Z, a plaintext), and so may
             // one that is not ours: whatever happens to it, its bytes are wiped
@@ -294,7 +303,7 @@ struct SocketAgentClient::Impl
             // are closed rather than dropped, which UniqueFd does on scope exit.
             if (!frame->fds.empty()) {
                 closeSocket();
-                return std::nullopt;
+                return std::unexpected(Status::DeviceRemoved);
             }
             if (auto decoded = W::parseReply(frame->body, {})) {
                 if (decoded->requestId != id) {
@@ -312,7 +321,7 @@ struct SocketAgentClient::Impl
             // Neither a reply nor an event: the peer is not speaking this
             // contract any more.
             closeSocket();
-            return std::nullopt;
+            return std::unexpected(Status::DeviceRemoved);
         }
     }
 };
@@ -406,6 +415,7 @@ AgentSnapshot SocketAgentClient::snapshot()
                     cert.key = NeutralKey{.identity = record->keyIdentity,
                                           .activationPending = record->activationPending,
                                           .activatable = record->activatable,
+                                          .canDecipher = record->canDecipher,
                                           .canSignPss = record->canSignPss,
                                           .canDerive = record->canDerive,
                                           .alwaysAuthenticate = record->alwaysAuthenticate};
@@ -451,7 +461,7 @@ BytesResult SocketAgentClient::certDer(const std::string& reader, const std::str
     }
     const auto reply = m_impl->call(W::GetCertDer{reader, certId}, m_impl->budgets.publicDataSecs);
     if (!reply.has_value()) {
-        out.status = Status::DeviceRemoved;
+        out.status = reply.error();
         return out;
     }
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply)) {
@@ -490,7 +500,7 @@ PublicKeyResult SocketAgentClient::publicKey(const std::string& reader, const Li
         return std::unexpected(Status::DeviceRemoved);
     const auto reply = m_impl->call(W::PkPublicKey{reader, {key.begin(), key.end()}}, m_impl->budgets.publicDataSecs);
     if (!reply.has_value())
-        return std::unexpected(Status::DeviceRemoved);
+        return std::unexpected(reply.error());
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply))
         return std::unexpected(statusOf(*err));
     const auto* pk = std::get_if<W::PublicKeyReply>(&*reply);
@@ -520,7 +530,7 @@ LoginResult SocketAgentClient::login(const std::string& reader)
     }
     const auto reply = m_impl->call(W::PkLogin{reader}, m_impl->budgets.interactiveSecs);
     if (!reply.has_value()) {
-        out.status = Status::DeviceRemoved;
+        out.status = reply.error();
         return out;
     }
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply)) {
@@ -543,7 +553,7 @@ Status SocketAgentClient::logout(const std::string& reader)
         return Status::DeviceRemoved;
     const auto reply = m_impl->call(W::PkLogout{reader}, m_impl->budgets.interactiveSecs);
     if (!reply.has_value())
-        return Status::DeviceRemoved;
+        return reply.error();
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply))
         return statusOf(*err);
     return std::holds_alternative<W::AckReply>(*reply) ? Status::Ok : Status::GeneralError;
@@ -589,7 +599,7 @@ BytesResult SocketAgentClient::signRaw(const std::string& reader, const LibreSCR
     auto reply = m_impl->call(W::PkSignRaw{reader, keyBytes, std::string{token}, {input.begin(), input.end()}},
                               m_impl->budgets.interactiveSecs);
     if (!reply.has_value()) {
-        out.status = Status::DeviceRemoved;
+        out.status = reply.error();
         return out;
     }
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply)) {
@@ -631,7 +641,7 @@ BytesResult SocketAgentClient::decrypt(const std::string& reader, const LibreSCR
                      {ciphertext.begin(), ciphertext.end()}},
         m_impl->budgets.interactiveSecs);
     if (!reply.has_value()) {
-        out.status = Status::DeviceRemoved;
+        out.status = reply.error();
         return out;
     }
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply)) {
@@ -670,7 +680,7 @@ BytesResult SocketAgentClient::derive(const std::string& reader, const LibreSCRS
     auto reply = m_impl->call(W::PkDerive{reader, keyBytes, {peerPoint.begin(), peerPoint.end()}},
                               m_impl->budgets.interactiveSecs);
     if (!reply.has_value()) {
-        out.status = Status::DeviceRemoved;
+        out.status = reply.error();
         return out;
     }
     if (const auto* err = std::get_if<W::ErrInfo>(&*reply)) {

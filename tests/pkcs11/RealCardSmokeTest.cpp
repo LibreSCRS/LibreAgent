@@ -24,9 +24,8 @@
 //   LIBRESCRS_HW_SMOKE=1 \
 //   LIBRESCRS_SMOKE_MODULE=$PREFIX/lib/pkcs11/librescrs-pkcs11-agent.so \
 //   ctest --test-dir build -R RealCardSmoke --output-on-failure
-// (A hash-on-card NAM token advertises CKM_SHA256_RSA_PKCS, not the DigestInfo
-//  CKM_RSA_PKCS — see RealCardSmoke.NamHashOnCardAdvertisesSha256RsaPkcsSignOnly;
-//  a PKS token advertises CKM_RSA_PKCS.)
+// (A card that signs only the message, not a caller's block, is not told apart
+//  by the mechanism list: set LIBRESCRS_SMOKE_RSA_FORM=message for one.)
 //
 // SIGNATURE VERIFICATION: this TU is libcrypto-free by policy, so it asserts the
 // signature is well-formed (present, modulus-length) rather than verifying it
@@ -167,9 +166,10 @@ TEST(RealCardSmoke, PksLoginAndSign)
     CK_OBJECT_HANDLE key = findPrivateKey(m.fn, session);
     ASSERT_NE(key, CK_INVALID_HANDLE);
 
-    // A hash-on-card NAM token advertises CKM_SHA256_RSA_PKCS, not raw
-    // CKM_RSA_PKCS — only run this PKS DigestInfo sign where the token
-    // advertises raw CKM_RSA_PKCS. Skip gracefully otherwise.
+    // This signs a caller's block: only on a token with an RSA key, and only
+    // for a card that takes one, which the environment says.
+    if (const char* form = std::getenv("LIBRESCRS_SMOKE_RSA_FORM"); form && std::string(form) != "block")
+        GTEST_SKIP() << "LIBRESCRS_SMOKE_RSA_FORM names the other form";
     CK_MECHANISM_TYPE mechs[32];
     CK_ULONG mn = 32;
     ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &mn), CKR_OK);
@@ -178,8 +178,7 @@ TEST(RealCardSmoke, PksLoginAndSign)
         if (mechs[i] == CKM_RSA_PKCS)
             canRsa = true;
     if (!canRsa)
-        GTEST_SKIP() << "present token advertises no CKM_RSA_PKCS (e.g. a hash-on-card NAM token offers "
-                        "CKM_SHA256_RSA_PKCS instead)";
+        GTEST_SKIP() << "the token has no RSA key";
 
     // C_Login(NULL pin): the agent prompter is the auth path. A non-OK return is
     // a (possibly wrong-PIN) auth failure -> latch and never retry.
@@ -207,11 +206,9 @@ TEST(RealCardSmoke, PksLoginAndSign)
     EXPECT_GE(sigLen, 128u) << "RSA-1024+ signature should be >= 128 bytes";
 }
 
-// NAM (hash-on-card IAS-ECC SSCD): the token advertises CKM_SHA256_RSA_PKCS
-// (sign-only — the card hashes the raw message) and NOT the DigestInfo
-// CKM_RSA_PKCS. Mechanism-advertisement check only: no PIN, no card counter
-// touched. Skips for a PKS token (which advertises CKM_RSA_PKCS).
-TEST(RealCardSmoke, NamHashOnCardAdvertisesSha256RsaPkcsSignOnly)
+// A token with an RSA key that signs offers both PKCS#1 v1.5 forms, on either
+// reader interface. The list alone: no PIN, no card counter touched.
+TEST(RealCardSmoke, AnRsaTokenAdvertisesBothPkcs1Forms)
 {
     SKIP_IF_NO_HW();
     LoadedModule m;
@@ -221,21 +218,10 @@ TEST(RealCardSmoke, NamHashOnCardAdvertisesSha256RsaPkcsSignOnly)
     CK_SLOT_ID slot = firstPresentSlot(m.fn, &found);
     ASSERT_TRUE(found);
 
-    CK_MECHANISM_TYPE mechs[32];
-    CK_ULONG mn = 32;
-    ASSERT_EQ(m.fn->C_GetMechanismList(slot, mechs, &mn), CKR_OK);
-    bool hasSha256 = false, hasRaw = false;
-    for (CK_ULONG i = 0; i < mn; ++i) {
-        if (mechs[i] == CKM_SHA256_RSA_PKCS)
-            hasSha256 = true;
-        if (mechs[i] == CKM_RSA_PKCS)
-            hasRaw = true;
-    }
-    if (!hasSha256)
-        GTEST_SKIP() << "present token does not advertise CKM_SHA256_RSA_PKCS (e.g. a PKS DigestInfo token)";
-    // Hash-on-card: SHA256-RSA only, never the DigestInfo CKM_RSA_PKCS.
-    EXPECT_FALSE(hasRaw) << "a hash-on-card NAM token must not advertise CKM_RSA_PKCS";
-    CK_MECHANISM_INFO info{};
-    EXPECT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_SHA256_RSA_PKCS, &info), CKR_OK);
-    EXPECT_TRUE(info.flags & CKF_SIGN) << "the advertised mechanism must permit sign";
+    CK_MECHANISM_INFO block{};
+    if (m.fn->C_GetMechanismInfo(slot, CKM_RSA_PKCS, &block) != CKR_OK || !(block.flags & CKF_SIGN))
+        GTEST_SKIP() << "the token has no RSA key that signs";
+    CK_MECHANISM_INFO message{};
+    ASSERT_EQ(m.fn->C_GetMechanismInfo(slot, CKM_SHA256_RSA_PKCS, &message), CKR_OK);
+    EXPECT_EQ(message.flags, CKF_HW | CKF_SIGN);
 }

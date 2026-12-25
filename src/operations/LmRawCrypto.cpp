@@ -9,7 +9,6 @@
 #include "util/KeyIdentityPrefix.h"
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h> // ecPeerPointOnCertCurve
 
-#include <LibreSCRS/Auth/AuthRequirement.h> // PreReadAuthMethod
 #include <LibreSCRS/Certificate/ParsedCertificate.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/KeyData.h>    // CanonicalPublicKey
@@ -267,8 +266,7 @@ std::optional<LibreSCRS::Plugin::SignMechanism> ecdsaMechanismForDigest(std::siz
     }
 }
 
-RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std::span<const std::uint8_t> input,
-                          LibreSCRS::SmartCard::CardSession& session)
+RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std::span<const std::uint8_t> input)
 {
     const auto refuse = [](RawCryptoStatus s) { return s; };
     // The key is the one the flow resolved off the card present NOW, with the
@@ -289,19 +287,11 @@ RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std:
         if (key.type != KeyType::Rsa || input.empty() || input.size() + 11 > k) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
-        // A PACE card's RSA key hashes the message on the card and takes no
-        // caller-built block; the PKCS#11 module offers it the hash-on-card
-        // mechanism only. Refused here, before the PIN, for every client.
-        if (resolved.plugin->preReadAuth(session) == LibreSCRS::Auth::PreReadAuthMethod::Can) {
-            return refuse(RawCryptoStatus::InvalidInput);
-        }
         break;
     case Mechanism::Sha256RsaPkcs1Sign:
-        // The raw message; the frame bound caps it from above. Only a PACE
-        // card's RSA key hashes it on the card; any other takes a caller-built
-        // block and is never handed a message to hash.
-        if (key.type != KeyType::Rsa || input.empty() ||
-            resolved.plugin->preReadAuth(session) != LibreSCRS::Auth::PreReadAuthMethod::Can) {
+        // The message, of any length: over D-Bus the bus's message limit bounds
+        // it, over the socket the frame's.
+        if (key.type != KeyType::Rsa || input.empty()) {
             return refuse(RawCryptoStatus::InvalidInput);
         }
         break;
@@ -314,9 +304,8 @@ RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std:
     case Mechanism::RsaPssSha384Sign:
     case Mechanism::RsaPssSha512Sign: {
         // The caller's digest, whole: the plugin pads it and the card signs the
-        // block. Only an RSA key whose plugin says it does that -- a card that
-        // hashes the message itself never does, so it needs no rule of its own
-        // here -- and only a modulus that holds digest + salt + 2 bytes.
+        // block. Only an RSA key whose plugin says it does that, and only a
+        // modulus that holds digest + salt + 2 bytes.
         const auto digestLength = rsaPssDigestLength(mechanism);
         if (!digestLength || key.type != KeyType::Rsa || !resolved.record.canSignPss || input.size() != *digestLength ||
             k < 2 * *digestLength + 2) {
@@ -333,6 +322,10 @@ RawCryptoStatus preflight(const ResolvedKey& resolved, Mechanism mechanism, std:
         // decryption never asks for a PIN.
         if (!certKeyUsagePermitsDecrypt(resolved.certificate.derBytes)) {
             log::warn("rawcrypto: a decryption with a key whose certificate keyUsage forbids it");
+            return refuse(RawCryptoStatus::NotSupported);
+        }
+        if (!resolved.record.canDecipher) {
+            log::warn("rawcrypto: a decryption with a key the card does not decipher with");
             return refuse(RawCryptoStatus::NotSupported);
         }
         if (input.size() != k) {

@@ -14,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -45,8 +44,7 @@ enum class CardViewPurpose : std::uint8_t {
     KeyUse,
     // A listing of certificates. Read as for KeyUse, but no PIN is read.
     CertificateListing,
-    // A listing of PINs, or -- outside secure messaging -- a change the holder
-    // asked for by naming a PIN.
+    // A listing of PINs, or a change the holder asked for by naming a PIN.
     PinManagement,
 };
 
@@ -141,15 +139,12 @@ public:
     // What a read found out beside the lists.
     struct ReadFacts
     {
-        // The decision the read made; kept, not derived from the lists.
-        bool underSecureMessagingRules = false;
         // Whether any plugin of the card reads keys, and whether any manages
         // PINs -- whether or not it then listed anything.
         bool readsKeys = true;
         bool managesPins = true;
         // The plugin after the card's view that manages PINs: the one asked
-        // for an unblock the view has not judged. None under the rules of
-        // secure messaging.
+        // for an unblock the view has not judged.
         std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> supplementSource;
     };
 
@@ -157,15 +152,6 @@ public:
     // The others are kept only as what the read touched (readViews).
     CardView(std::vector<PluginView> views, ReadFacts facts);
 
-    // Whether the card was read under the rules of secure messaging. A
-    // decision of the read, not a property of the session: it holds for a card
-    // that asks for a channel that never came up, and after a channel that
-    // failed is gone. Whoever asks whether a step may be offered or a state
-    // shown asks this.
-    [[nodiscard]] bool underSecureMessagingRules() const noexcept
-    {
-        return m_facts.underSecureMessagingRules;
-    }
     // Whether the card has a plugin that reads certificates and keys at all;
     // without one there is nothing to list, as opposed to an empty list.
     [[nodiscard]] bool readsKeys() const noexcept
@@ -223,10 +209,8 @@ public:
     // with this view on its state and offers the unblock with a known way to
     // recover the PIN, that unblock is taken from it and carried out by it;
     // the rest of the record stays this view's. None when nothing is read:
-    // under the rules of secure messaging, without a source, for a PIN this
-    // view does not resolve or has judged, or one asked before. A read that
-    // raises a channel gives this view under the rules of secure messaging
-    // and adds nothing.
+    // without a source, for a PIN this view does not resolve or has judged,
+    // or one asked before.
     [[nodiscard]] std::shared_ptr<const CardView> supplementFor(const LibreSCRS::Plugin::PinId& pin,
                                                                 LibreSCRS::SmartCard::CardSession& session,
                                                                 const LibreSCRS::CancelToken& token) const;
@@ -239,9 +223,6 @@ private:
         std::set<LibreSCRS::Plugin::PinId> pinIds;
     };
     CardView(std::vector<PluginView> views, ReadFacts facts, Supplement supplement);
-    // This view with @p supplement, read on @p session.
-    [[nodiscard]] std::shared_ptr<const CardView> supplemented(Supplement supplement,
-                                                               LibreSCRS::SmartCard::CardSession& session) const;
 
     struct PinEntry
     {
@@ -320,63 +301,14 @@ private:
 // plugin after it is read only for an unblock it has not judged
 // (supplementFor).
 //
-// The rules of secure messaging apply when one of those plugins says the card
-// asks for a channel before a read (asked before the first read), or when the
-// session carries secure messaging after any plugin call (asked after each;
-// once true it stays). Under them the read sends what a read sent before and
-// no more:
-//   KeyUse and CertificateListing
-//                  a plugin that reads no keys is passed over without a call;
-//                  certificates are read plugin by plugin until one has some;
-//                  that plugin's keys are read, and the read ends. No PIN is
-//                  listed.
-//   PinManagement  a plugin that manages no PINs is passed over without a
-//                  call; PINs are listed plugin by plugin until one has some;
-//                  that plugin's keys are read if it reads keys, and the read
-//                  ends. No certificate is read.
-// No plugin after the first with data is touched: a second plugin's command
-// can end the channel the first one raised. Nothing is added to such a view.
+// The read is the same whether or not the session carries secure messaging:
+// wrapping the commands is the session's work, and a channel that comes up or
+// fails in a read changes nothing about what is asked after it.
 //
 // A cancelled @p token ends the read between two plugin calls; the view then
 // holds what was read, and the caller asks the token before it uses it.
 [[nodiscard]] std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSession& session,
                                                               const CandidateList& candidates, CardViewPurpose purpose,
                                                               const LibreSCRS::CancelToken& token);
-
-// What a visit to one plugin found: whether the list that decides for the
-// plugin had data, and whether the walk is over.
-struct PluginVisit
-{
-    bool primaryHasData = false;
-    bool done = false;
-};
-
-// The walk every read of the card's plugins takes, resolveCardView's and the
-// certificate exports' alike. Only a plugin that handles a key or a PIN is
-// visited. Under the rules of secure messaging -- decided before the first
-// visit (startsUnderSecureMessaging), asked again after every visit and kept
-// once they hold -- a plugin without @p primary is passed over without a
-// call, and the first plugin whose primary list has data is the last one
-// visited. @p visit is handed whether the rules hold, and sets it when a call
-// it makes raises a channel. A cancelled @p token ends the walk between two
-// plugins. Returns whether the rules held at the end.
-using PluginVisitor = std::function<PluginVisit(const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& plugin,
-                                                bool& underSecureMessaging)>;
-bool walkCardPlugins(LibreSCRS::SmartCard::CardSession& session, const CandidateList& candidates,
-                     LibreSCRS::Plugin::CardCapabilities primary, const LibreSCRS::CancelToken& token,
-                     const PluginVisitor& visit);
-
-// Whether a read of the card would start under the rules of secure messaging,
-// decided without reading any list: one of the plugins resolveCardView asks
-// says the card asks for a channel, or the session carries secure messaging
-// already. A change the holder asked for runs under those rules with no read
-// of its own.
-[[nodiscard]] bool startsUnderSecureMessaging(LibreSCRS::SmartCard::CardSession& session,
-                                              const CandidateList& candidates);
-
-// The candidate whose plugin id is @p pluginId; none for an empty id or a
-// plugin the card no longer has.
-[[nodiscard]] std::shared_ptr<const LibreSCRS::Plugin::CardPlugin> candidateNamed(const CandidateList& candidates,
-                                                                                  std::string_view pluginId);
 
 } // namespace LibreSCRS::Agent::Operations

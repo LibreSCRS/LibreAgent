@@ -19,19 +19,18 @@
 // certificates stay, alone), and a certificate without a key under an exposed
 // key's CKA_ID is not exposed at all. The private key's CKA_SIGN /
 // CKA_DECRYPT / CKA_DERIVE and the token's mechanism set are derived ENTIRELY
-// from the agent-reported capabilities (canSign / canDecrypt / canDerive /
-// signsHashOnCard / canSignPss), never from the card type: a
-// hash-on-card token (canSign + signsHashOnCard) advertises CKM_SHA256_RSA_PKCS
-// sign-only, a DigestInfo token advertises CKM_RSA_PKCS, and a card the agent
-// cannot drive (canSign == canDecrypt == false) advertises no mechanisms and a
-// key with neither CKA_SIGN nor CKA_DECRYPT.
+// from the agent-reported capabilities of the keys (canSign / canDecrypt /
+// canDerive / canSignPss), never from the card type or from how the card is
+// read. A card the agent cannot drive (canSign == canDecrypt == false)
+// advertises no mechanisms and a key with neither CKA_SIGN nor CKA_DECRYPT.
 //
-// The key's family decides its attributes and mechanisms: RSA keys as
-// described, EC keys CKM_ECDSA (and CKM_ECDH1_DERIVE where the agent derives);
-// the hash-on-card choice applies to RSA keys only. A DigestInfo token one of
-// whose RSA keys the agent signs RSA-PSS with (canSignPss) advertises
-// CKM_RSA_PKCS_PSS next to CKM_RSA_PKCS: the caller's digest in, the padding
-// made for the card by the agent.
+// The key's family decides its mechanisms. An RSA key that signs offers
+// CKM_RSA_PKCS (the caller's complete block) and CKM_SHA256_RSA_PKCS (the
+// message); which of the two its card signs is the card's answer. An RSA key
+// that decrypts offers CKM_RSA_PKCS, one the agent signs RSA-PSS with
+// CKM_RSA_PKCS_PSS: the caller's digest in, the padding made for the card by
+// the agent. EC keys offer CKM_ECDSA, and CKM_ECDH1_DERIVE where the agent
+// derives.
 
 #pragma once
 
@@ -65,15 +64,11 @@ struct CertEntry
     bool signingCapable = false;     ///< Paired on-card key + signing-suitable keyUsage.
     bool canSign = false;            ///< Agent can drive an on-card signature with this key.
     bool canDecrypt = false;         ///< Agent can drive on-card RSA decryption with this key.
-    bool signsHashOnCard = false;    ///< Card hashes on-card (NAM/IAS-ECC): advertise
-                                     ///< CKM_SHA256_RSA_PKCS (raw message in), not
-                                     ///< CKM_RSA_PKCS (caller-built DigestInfo).
     bool alwaysAuthenticate = false; ///< The card's per-operation PIN rule for this key
                                      ///< (PKCS#15 userConsent, PIV PIN-always).
     bool canDerive = false;          ///< Agent can drive ECDH with this key (EC keys only).
     bool canSignPss = false;         ///< Agent signs RSA-PSS over a caller's digest with this key
-                                     ///< (RSA keys only, never one that hashes on the card):
-                                     ///< advertise CKM_RSA_PKCS_PSS.
+                                     ///< (RSA keys only): advertise CKM_RSA_PKCS_PSS.
     /// The key's family, from the agent; an Other key is its certificate only.
     LibreSCRS::Agent::KeyType keyType = LibreSCRS::Agent::KeyType::Other;
     std::uint32_t keyBits = 0; ///< RSA modulus bits, or 256/384/521.
@@ -156,6 +151,7 @@ struct NeutralKey
     LibreSCRS::Agent::KeyIdentityBytes identity{};
     bool activationPending = false;  ///< The card reports the key is not yet usable.
     bool activatable = false;        ///< The agent can make it usable, and it is on offer.
+    bool canDecipher = false;        ///< The card deciphers with the key (meaningful for RSA only).
     bool canSignPss = false;         ///< The agent signs RSA-PSS with the key (meaningful for RSA only).
     bool canDerive = false;          ///< From the key record: the agent derives with the key (EC only).
     bool alwaysAuthenticate = false; ///< From the key record: the card asks the PIN before every use.
@@ -191,18 +187,18 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
 ///   signs or is an EC key the agent derives with (nullopt otherwise, and the
 ///   transport keeps it with certObjectFrom()): a raw call names the key, so a
 ///   certificate without one is no pair.
-/// - Signing is driveable for a card that needs no secret before reading or
-///   asks for its CAN (@p preAuth None or Can), and for a key the card reports
-///   as not yet usable only when the agent can activate it.
-/// - Decryption: an RSA key, on a card needing no pre-read secret (the family
-///   whose plugins decipher), whose KeyUsage permits key or data encipherment.
-/// - A card that asks for its CAN hashes on the card: its RSA key signs the
-///   message, not a caller-built DigestInfo.
+/// - The agent drives the keys of a card that needs no secret before reading
+///   or asks for its CAN (@p preAuth None or Can), and of no other. Nothing
+///   else is read off @p preAuth: the secret opens the channel to the card and
+///   says nothing of a key.
+/// - Signing: a key the certificate signs with; one the card reports as not
+///   yet usable only when the agent can activate it.
+/// - Decryption: an RSA key whose record says the card deciphers with it and
+///   whose KeyUsage permits key or data encipherment.
 /// - Derivation: an EC key whose record says the agent derives with it.
 /// - The card's per-operation PIN rule: the key record's.
-/// - RSA-PSS: an RSA key whose record reports the capability, that signs here
-///   and whose card does not hash the message itself -- the agent pads a block
-///   only for a card that signs a caller-built one.
+/// - RSA-PSS: an RSA key whose record reports the capability and that signs
+///   here.
 /// - The label is the subject CN, the certificate id when there is none.
 [[nodiscard]] inline std::optional<CertEntry> certEntryFrom(const NeutralCert& cert,
                                                             LibreSCRS::Agent::Wire::PreReadAuth preAuth)
@@ -217,8 +213,7 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
     // A key that is not usable yet signs only if the agent can activate it
     // first; otherwise C_SignInit refuses it before any PIN is asked for.
     const bool usable = !key.activationPending || key.activatable;
-    const bool canDriveSigning = (preAuth == PreReadAuth::None || preAuth == PreReadAuth::Can) && usable;
-    const bool canDriveDecrypt = preAuth == PreReadAuth::None;
+    const bool canDrive = preAuth == PreReadAuth::None || preAuth == PreReadAuth::Can;
     const bool isRsa = cert.keyType == KeyType::Rsa;
     const bool keyUsagePermitsDecrypt = (cert.keyUsageBits & (kKeyEnciphermentBit | kDataEnciphermentBit)) != 0;
 
@@ -231,14 +226,10 @@ inline constexpr std::uint32_t kDataEnciphermentBit = 1U << 3;
     entry.keyBits = cert.keyBits;
     entry.holderName = cert.subjectCn;
     entry.label = cert.subjectCn.empty() ? cert.certId : cert.subjectCn;
-    entry.canSign = cert.signingCapable && canDriveSigning;
-    entry.canDecrypt = isRsa && canDriveDecrypt && keyUsagePermitsDecrypt;
+    entry.canSign = cert.signingCapable && canDrive && usable;
+    entry.canDecrypt = isRsa && canDrive && key.canDecipher && keyUsagePermitsDecrypt;
     entry.canDerive = derives;
-    entry.signsHashOnCard = isRsa && preAuth == PreReadAuth::Can;
-    // canSign also holds for a card that hashes the message itself, which
-    // signs no caller-built block: without the last term such a key would
-    // offer RSA-PSS on the agent's word alone.
-    entry.canSignPss = isRsa && key.canSignPss && entry.canSign && !entry.signsHashOnCard;
+    entry.canSignPss = isRsa && key.canSignPss && entry.canSign;
     entry.alwaysAuthenticate = key.alwaysAuthenticate;
     return entry;
 }

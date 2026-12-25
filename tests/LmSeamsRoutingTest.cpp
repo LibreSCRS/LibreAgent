@@ -340,9 +340,8 @@ TEST(LmCertReaderRouting, ThrowingCandidateIsSkippedThenNextOwnerWins)
 }
 
 // The certificate listing tells a key activatable only when a certificate of
-// the same listing offers it -- under the rules of secure messaging too,
-// where a plugin decides for the key: a key that only a certificate with
-// another public key names is not on offer, so not activatable.
+// the same listing offers it, over a channel too: a key that only a certificate
+// with another public key names is not on offer, so not activatable.
 TEST(LmCertReaderRouting, UnderSecureMessagingAKeyOnlyAMismatchedCertificateNamesIsNotActivatable)
 {
     namespace Scenarios = LibreSCRS::Agent::Operations::CardScenarios;
@@ -355,7 +354,6 @@ TEST(LmCertReaderRouting, UnderSecureMessagingAKeyOnlyAMismatchedCertificateName
 
         const auto view =
             resolveCardView(*s.session, s.candidates(), CardViewPurpose::KeyUse, LibreSCRS::CancelToken{});
-        ASSERT_TRUE(view->underSecureMessagingRules());
         const auto outcome = LmCertificateReader{}.read(*view);
         ASSERT_EQ(outcome.status, CertReadOutcome::Status::Ok);
         const auto key = std::ranges::find(outcome.keys, s.key.bytes, &KeyRecord::keyIdentity);

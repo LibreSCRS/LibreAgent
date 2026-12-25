@@ -53,10 +53,10 @@ struct FakeCredentialManager final : CredentialManager
     [[nodiscard]] CredentialListing list(const CardView&) override
     {
         calls.push_back(Call::List);
-        // Every scripted key is on offer, decided by no plugin.
+        // Every scripted key is on offer.
         std::vector<ListingKey> keys;
         for (const auto& key : listKeys) {
-            keys.push_back(ListingKey{.record = key, .offered = true, .pluginId = {}});
+            keys.push_back(ListingKey{.record = key, .offered = true});
         }
         return {listResult, std::move(keys)};
     }

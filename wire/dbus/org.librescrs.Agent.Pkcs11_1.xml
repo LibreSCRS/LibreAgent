@@ -124,7 +124,7 @@
 
     <!-- Raw sign with the key, by the mechanism the caller names. mech:
          "rsa-pkcs" (a complete PKCS#1 v1.5 block the caller built, CKM_RSA_PKCS),
-         "sha256-rsa-pkcs" (the raw message, hashed on the card,
+         "sha256-rsa-pkcs" (the raw message, hashed by the agent or the card,
          CKM_SHA256_RSA_PKCS), "ecdsa" (the digest, answered r||s,
          CKM_ECDSA) or "rsa-pss-sha256" / "rsa-pss-sha384" / "rsa-pss-sha512"
          (RSASSA-PSS over a digest the caller computed with that hash: the
@@ -150,8 +150,9 @@
          "rsa-pkcs" only (PKCS#1 v1.5, CKM_RSA_PKCS); 'ciphertext' is the RSA
          block; returns the recovered plaintext. An unknown token, a mechanism
          of the other family for the key, an input of the wrong length ->
-         Error.InvalidRequest, before any PIN prompt. Requires a live lease.
-         Every call audited. -->
+         Error.InvalidRequest, before any PIN prompt; a key whose record says
+         can_decipher false -> Error.NotSupported, before any PIN prompt too.
+         Requires a live lease. Every call audited. -->
     <method name="Decrypt">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
       <arg name="reader"      type="o"  direction="in"/>

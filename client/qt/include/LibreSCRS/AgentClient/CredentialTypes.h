@@ -46,7 +46,7 @@ enum class RecoveryPath {
     Unknown,       ///< An unrecognised wire token.
     HolderViaPuk,  ///< The holder can self-recover with the card's PUK via `managePin(Unblock)`.
     IssuerProcess, ///< Recovery requires an out-of-band issuer process; this library cannot perform it.
-    None,          ///< No recovery path exists (or none applicable while unblockable == false).
+    None,          ///< No recovery path exists.
 };
 
 /// @brief Per-attempt outcome of a `managePin()` / `activateSigningKey()`
@@ -82,7 +82,10 @@ struct LIBRESCRS_AGENTCLIENT_EXPORT CredentialRecord
     std::optional<int> usesMax;      ///< Use ceiling for a use-limited credential, if applicable.
     std::optional<int> unblocksLeft; ///< Remaining unblock attempts, if the card reports it.
     bool canChange = false;          ///< Whether `managePin(Change)` is available for this credential.
-    bool unblockable = false;        ///< Whether a `RecoveryPath` exists for this credential.
+    /// Whether `managePin(Unblock)` can be taken now: the credential is
+    /// blocked, and the one that unblocks it is listed and still usable. That a
+    /// way exists at all is what `recovery` says.
+    bool unblockable = false;
     /// Whether `managePin(ActivatePin)` applies to this credential: the agent
     /// can activate the PIN and at least one key it protects is on offer.
     bool activatable = false;
