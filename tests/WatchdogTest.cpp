@@ -9,6 +9,8 @@
 #include <LibreSCRS/Agent/operations/OperationBase.h>
 #include <LibreSCRS/CancelToken.h>
 
+#include "fakes/FakeOperationChannel.h"
+
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
@@ -724,4 +726,42 @@ TEST(Watchdog, AStopThatTheWaitReportsAsExpiryIsNeverATimeout)
 
     EXPECT_EQ(slot.status.load(std::memory_order_acquire), static_cast<std::uint32_t>(OperationStatus::Ok));
     EXPECT_EQ(slot.errorCode.load(std::memory_order_acquire), static_cast<std::uint32_t>(ErrorCode::None));
+}
+
+// A worker the teardown gave up on comes back later, over a channel that may be
+// gone: it still moves its own phase, and tells nobody.
+TEST(Watchdog, NoPhaseIsReportedOnceTheAgentShutsDown)
+{
+    class LateOp final : public OperationBase
+    {
+    public:
+        LateOp(std::unique_ptr<OperationChannel> channel, std::shared_ptr<OperationState> state,
+               LibreSCRS::CancelSource& shutdown)
+            : OperationBase(std::move(channel), std::move(state)), m_shutdown(shutdown)
+        {}
+
+    protected:
+        void doWork() override
+        {
+            setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
+            m_shutdown.requestCancel();
+            setPhase(static_cast<std::uint32_t>(OperationPhase::Authenticating));
+            restartMachineDeadline();
+        }
+
+    private:
+        LibreSCRS::CancelSource& m_shutdown;
+    };
+
+    auto channel = std::make_unique<FakeOperationChannel>();
+    const auto* reports = channel.get();
+    auto state = std::make_shared<OperationState>();
+    LibreSCRS::CancelSource shutdown;
+    LateOp op(std::move(channel), state, shutdown);
+    op.bindShutdownToken(shutdown.token());
+
+    op.runOnWorker();
+
+    EXPECT_EQ(reports->propsChanged, 1) << "only the phase set before the shutdown";
+    EXPECT_EQ(op.phase(), static_cast<std::uint32_t>(OperationPhase::Authenticating));
 }

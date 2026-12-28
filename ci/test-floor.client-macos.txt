@@ -21,7 +21,7 @@ ClientQtSecurityVocabularyTest 5
 ClientQtSocketIntegrationTest 61
 ClientQtSyncErrorTest 10
 ClientQtTokenMapTest 14
-ClientQtTypesTest 16
+ClientQtTypesTest 17
 FdHarvestTest 5
 FeatureTokensGuardTest 3
 FrameReassemblerTest 8

@@ -811,6 +811,25 @@ Three targets ship, each independently usable:
 
 ### Fixed
 
+- **A batch of documents no longer times out because of its length.** One
+  deadline, started when the PIN was entered, covered every document of a
+  batch, and the Qt client gave up on a batch it heard nothing from, so a long
+  batch, or one with a slow timestamp server, was cut off part-way. Each
+  document now has the deadline of a single signature and is reported to the
+  client when it starts; one that hangs still ends the batch.
+
+- **The Qt client no longer gives up before the agent does.** It cancelled an
+  operation after 35 s without a report, while the agent allows 60 s, so a
+  B-LT or B-LTA signature waiting for a slow timestamp or revocation server
+  was cut off although the agent was still working. The client now waits 75 s
+  (`kLongOperationTimeoutMs`), and an operation that takes too long ends with
+  the agent's own answer.
+
+- **A signature is timed after the CAN too.** Once the holder had entered the
+  CAN or the MRZ, opening the channel and reading the card ran with no deadline
+  until the PIN was entered, so a card that stopped answering there held its
+  reader.
+
 - **A reader no longer reads empty with a card in it.** The Qt client learns a
   new reader from one D-Bus signal and its card from the next. A card told
   before the client had subscribed to the reader was missed until the reader's

@@ -7,7 +7,7 @@ AgentCoreWiringTest 3
 AgentShutdownUnderLoadTest 1
 AttemptContextTest 9
 AuthorizerTest 3
-BatchSignFlowTest 24
+BatchSignFlowTest 30
 CacheScrubOnRemovalTest 5
 CallerLabelTest 12
 CardKeyTrackerTest 9
@@ -54,7 +54,7 @@ ClientQtSocketPathTest 2
 ClientQtSyncErrorTest 10
 ClientQtTokenMapTest 14
 ClientQtTransportParityTest 133
-ClientQtTypesTest 16
+ClientQtTypesTest 17
 ConfigStoreTest 32
 CredentialCacheRequestTest 46
 CredentialCacheTest 18
@@ -130,7 +130,7 @@ SecureMessagingTrafficTest 12
 Sha256HexTest 3
 SignBatchOperationTest 7
 SignFlowOrchestrationTest 20
-SignFlowPhaseTest 1
+SignFlowPhaseTest 2
 SignFlowTest 19
 SignGateTest 4
 SignSeamKeepAliveDrainTest 1
@@ -141,7 +141,7 @@ TempDirTest 3
 TestSupportHeaderClosure.cmake 1
 TokenInfoReadFlowTest 7
 VisualLayoutServiceTest 7
-WatchdogTest 14
+WatchdogTest 15
 WireBoundedFdReadTest 8
 WireContractGuardTest 23
 WireHeadersTest 7

@@ -6,6 +6,7 @@
 // checks for the plain aggregates in Types.h/SignOptions.h/CallError.h.
 // Token<->enum round-trips live in TokenMapTest.cpp -- TokenMap is an
 // internal TU, not part of the public value-type API this file covers.
+#include <LibreSCRS/Agent/OperationState.h>
 #include <LibreSCRS/AgentClient/CallError.h>
 #include <LibreSCRS/AgentClient/ClientTimeouts.h>
 
@@ -234,10 +235,20 @@ TEST(ClientTimeoutsValueType, HasTheDocumentedMillisecondBudgets)
 {
     EXPECT_EQ(kHandshakeTimeoutMs, 1000);
     EXPECT_EQ(kDefaultCallTimeoutMs, 3000);
-    EXPECT_EQ(kLongOperationTimeoutMs, 35000);
+    EXPECT_EQ(kLongOperationTimeoutMs, 75000);
     // Handshake budget must never exceed the ordinary call budget, which
     // must never exceed the long-operation budget -- catches the three
     // constants being edited out of their intended relative order.
     EXPECT_LT(kHandshakeTimeoutMs, kDefaultCallTimeoutMs);
     EXPECT_LT(kDefaultCallTimeoutMs, kLongOperationTimeoutMs);
+}
+
+// The agent ends an operation that takes too long and says why. A client that
+// gives up first cancels work the agent still allows, a signature waiting for a
+// slow timestamp server for one, and the holder is told less.
+TEST(ClientTimeoutsValueType, TheClientOutwaitsTheAgentsOwnDeadline)
+{
+    const LibreSCRS::Agent::Operations::OperationState agent;
+    const int agentDeadlineMs = static_cast<int>(agent.watchdogTimeoutSec.load()) * 1000;
+    EXPECT_GE(kLongOperationTimeoutMs, agentDeadlineMs + 10000) << "and leaves time for its answer to arrive";
 }

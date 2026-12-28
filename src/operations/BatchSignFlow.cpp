@@ -4,6 +4,7 @@
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include "operations/CardView.h"
+#include "operations/ConsentPhaseScope.h"
 #include "operations/FlowPrelude.h"
 #include "operations/KeyUsePreparation.h"
 #include "operations/LmRawCrypto.h" // eraseDepositedPin
@@ -317,7 +318,9 @@ BatchSignFlow::Result BatchSignFlow::run()
             }
 
             // Channel-establishment secret (CAN/MRZ): cacheable, no sign phases.
-            phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
+            // The phase is given back, so the channel opened with it and what
+            // the card does after that are timed.
+            const ConsentPhaseScope consent{phaseSink};
             PromptOptions chanOpts;
             chanOpts.requester = requester;
             chanOpts.artifact = Artifact::kSignatureBatch;
@@ -396,6 +399,14 @@ BatchSignFlow::Result BatchSignFlow::run()
                                         .code = haltCode});
             lastCode = haltCode;
             continue;
+        }
+
+        // Each document is timed on its own: a batch is not late because its
+        // documents together take longer than one may. The first one runs on
+        // the deadline the phases before it started. Ahead of the cancel check,
+        // which then sees a deadline that had already run out.
+        if (!rows.empty()) {
+            m_deps.phaseSink.restartMachineDeadline();
         }
 
         if (m_deps.token.isCancelled()) {

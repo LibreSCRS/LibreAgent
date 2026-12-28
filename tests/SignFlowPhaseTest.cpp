@@ -77,7 +77,7 @@ public:
     }
     PromptResult requestCan(const PromptOptions&) override
     {
-        return {};
+        return {PromptStatus::Ok, LibreSCRS::Secure::String{"123456"}, ""};
     }
     PromptResult requestMrz(const PromptOptions&) override
     {
@@ -105,6 +105,9 @@ public:
     const RecordingPhaseSink* sink = nullptr;
     std::string cardPin = "1234";
     std::vector<std::uint32_t> phasesAtEntry;
+    // The card asks for the CAN before the PIN; what the phase was once it had it.
+    bool asksForCan = false;
+    std::uint32_t phaseAfterCan = 0;
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
                      const ResolvedKey&, LibreSCRS::Auth::CredentialProvider credentials,
@@ -112,6 +115,11 @@ public:
     {
         if (sink != nullptr) {
             phasesAtEntry = sink->phases;
+        }
+        if (asksForCan) {
+            (void)credentials(LibreSCRS::Auth::AuthRequirement::forPaceSecret(LibreSCRS::Auth::PaceSecretKind::Can,
+                                                                              LibreSCRS::LocalizedText{}));
+            phaseAfterCan = sink->phases.back();
         }
         const auto req = LibreSCRS::Auth::AuthRequirement::forSigning();
         const auto result = credentials(req);
@@ -206,4 +214,15 @@ TEST(SignFlow, ReadingCoversThePreConsentWork)
         static_cast<std::uint32_t>(OperationPhase::Signing),
     };
     EXPECT_EQ(h.phaseSink.phases, expected);
+}
+
+// Opening the channel with the CAN is card work: it must not run in the phase
+// that belongs to the holder, where no deadline runs.
+TEST(SignFlow, TheCardWorkAfterTheCanIsTimed)
+{
+    Harness h;
+    h.signer.asksForCan = true;
+    const auto r = h.make().run();
+    EXPECT_EQ(r.outcome, SignFlow::Outcome::Ok);
+    EXPECT_EQ(h.signer.phaseAfterCan, static_cast<std::uint32_t>(OperationPhase::Authenticating));
 }

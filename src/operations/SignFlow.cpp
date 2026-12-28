@@ -4,6 +4,7 @@
 #include <LibreSCRS/Agent/cache/AttemptContext.h>
 #include <LibreSCRS/Agent/cache/CredentialCache.h>
 #include "operations/CardView.h"
+#include "operations/ConsentPhaseScope.h"
 #include "operations/FlowPrelude.h"
 #include "operations/KeyUsePreparation.h"
 #include "operations/LmRawCrypto.h" // eraseDepositedPin
@@ -221,7 +222,9 @@ SignFlow::Result SignFlow::run()
             }
 
             // Channel-establishment secret (CAN/MRZ): cacheable, no sign phases.
-            phaseSink.setPhase(static_cast<std::uint32_t>(OperationPhase::AwaitingConsent));
+            // The phase is given back, so the channel opened with it and what
+            // the card does after that are timed.
+            const ConsentPhaseScope consent{phaseSink};
             // The card's rejection signal -- the identical test the read flows'
             // shared provider applies, and defined once beside it so the two
             // cannot drift (FlowPrelude::isCardRejectionSignal). Evict + record

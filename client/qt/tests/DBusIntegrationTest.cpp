@@ -1449,22 +1449,13 @@ TEST(DBusIntegration, CancelStopsAnInFlightOperation)
     EXPECT_GT(h.cancelledOperationCount(), cancelledBefore) << "Cancel() must reach the agent-side operation";
 }
 
-// ---- op-stall: the library has no INTERNAL watchdog ------------------------
+// ---- op-stall: the card call budget does not end an operation ------------
 //
-// kLongOperationTimeoutMs (ClientTimeouts.h) is a documented BUDGET for a
-// caller's own watchdog — grep-verified nowhere in AgentOperation/DBusTransport
-// is it read to auto-fail a stalled op, and there is no public way to inject a
-// shorter budget without adding new surface. Driving the real 35s cap end to
-// end would make this suite needlessly slow for no additional coverage (the
-// constant's VALUE is already pinned by TypesTest.cpp). What IS this
-// integration suite's job: prove the actual contract a caller relies on — an
-// op the agent never completes stays un-finished indefinitely (no silent
-// auto-fail), and `cancel()` is the escape valve a caller's own watchdog would
-// invoke. The socket suite's OpStallHasNoInternalWatchdogCancelIsTheEscapeValve
-// pins the identical contract over that transport; TransportParityTest.cpp
-// deliberately excludes the literal 35 s wait (see its file header) since both
-// suites already independently pin the SAME transport-neutral behavior.
-TEST(DBusIntegration, OpStallHasNoInternalWatchdogCancelIsTheEscapeValve)
+// The bound itself, kLongOperationTimeoutMs, is driven with a short budget in
+// SeamMappingTest.cpp and its value is pinned by TypesTest.cpp. Here: an
+// operation the agent leaves open outlives the ordinary card call budget, and
+// cancel() still ends it. The socket suite pins the same over its transport.
+TEST(DBusIntegration, AnOpenOperationOutlivesTheCardCallBudgetAndCancelEndsIt)
 {
     FakeAgent::Config cfg;
     cfg.capabilities = Cap::Pki;
@@ -1478,19 +1469,18 @@ TEST(DBusIntegration, OpStallHasNoInternalWatchdogCancelIsTheEscapeValve)
     AgentOperation* op = card->readIdentity();
     ASSERT_NE(op, nullptr);
 
-    // Well past every OTHER budget in this library (kDefaultCallTimeoutMs,
-    // kHandshakeTimeoutMs) but nowhere near kLongOperationTimeoutMs: if any
-    // internal timeout auto-failed the op, it would have fired by now.
+    // Well past the budgets of a card call and of the handshake
+    // (kDefaultCallTimeoutMs, kHandshakeTimeoutMs) but nowhere near
+    // kLongOperationTimeoutMs: if either of them ended the op, it would have
+    // fired by now.
     QDeadlineTimer settle(kDefaultCallTimeoutMs * 2);
     while (!settle.hasExpired()) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(1);
     }
-    EXPECT_FALSE(op->isFinished())
-        << "no internal watchdog exists — a caller must enforce kLongOperationTimeoutMs itself";
+    EXPECT_FALSE(op->isFinished()) << "only the stall bound may end an open operation";
 
-    // A caller's own watchdog would call cancel() at its budget; prove it
-    // still works after the op has been sitting un-finished.
+    // And cancel() still works after the op has been sitting un-finished.
     op->cancel();
     ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
     EXPECT_EQ(op->status(), OperationStatus::Cancelled);

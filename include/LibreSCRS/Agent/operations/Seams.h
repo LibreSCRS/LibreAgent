@@ -395,6 +395,11 @@ public:
     virtual ~OperationPhaseSink() = default;
     // Phase values match the OperationBase Phase enum on the wire.
     virtual void setPhase(std::uint32_t phase) noexcept = 0;
+    // The next independent piece of machine work begins: it gets a full
+    // deadline of its own, whatever the piece before it used, and the client
+    // is told the current phase once more. Not a phase itself. A sink that
+    // times nothing has nothing to restart.
+    virtual void restartMachineDeadline() noexcept {}
 };
 
 // 6. GroupSink — receives each field group, in read order, as

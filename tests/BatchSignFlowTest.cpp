@@ -16,6 +16,7 @@
 #include <LibreSCRS/Agent/operations/BatchSignFlow.h>
 
 #include "fakes/FakeCardViewSource.h"
+#include "fakes/FakeOperationChannel.h"
 #include "fakes/SigningCardFixture.h"
 #include <LibreSCRS/Agent/operations/CardSessionHolder.h>
 #include <LibreSCRS/Agent/operations/OperationBase.h> // Phase enum, OperationPhaseSink
@@ -37,18 +38,25 @@
 #include <LibreSCRS/Agent/value/PinIdText.h>
 #include "fakes/CardScenarios.h"
 #include <gtest/gtest.h>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 using namespace LibreSCRS::Agent;
 using namespace LibreSCRS::Agent::Operations;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -94,9 +102,14 @@ public:
     // this to see whether the fourth request actually raised a dialog.
     int canCalls = 0;
     PromptResult canResult{PromptStatus::Error, std::nullopt, "uninitialised"};
+    // Runs while the holder is asked for the CAN.
+    std::function<void()> onCanPrompt;
     PromptResult requestCan(const PromptOptions&) override
     {
         ++canCalls;
+        if (onCanPrompt) {
+            onCanPrompt();
+        }
         return canResult;
     }
     PromptResult requestMrz(const PromptOptions&) override
@@ -112,7 +125,14 @@ public:
     {
         phases.push_back(phase);
     }
+    void restartMachineDeadline() noexcept override
+    {
+        signaturesAtRestart.push_back(signatures ? *signatures : -1);
+    }
     std::vector<std::uint32_t> phases;
+    // How many signatures had been asked for at each restart.
+    const int* signatures = nullptr;
+    std::vector<int> signaturesAtRestart;
 };
 
 // Models the terminal per-document signing op. Every call fetches the
@@ -131,7 +151,7 @@ public:
     std::string cardPin = "1234";
     std::map<int, SignOutcome::Status> scriptedStatus;
     std::vector<std::vector<std::uint8_t>> receivedDocs;
-    // When set (consulted only on the FIRST sign() call), drives this many
+    // When set (consulted only on sign() call `canOnCall`), drives this many
     // CAN requirement calls through the installed provider BEFORE requesting
     // the PIN -- the first cold (empty reason), every subsequent one carrying
     // the card's rejection signal (reasonForUser == preReadAuthFailed()),
@@ -139,7 +159,11 @@ public:
     // test drive the channel-establishment path directly and observe whether
     // the PACE cap actually refuses a request, not just whether it is wired.
     int canCallsToScript = 0;
+    int canOnCall = 1;
     std::vector<LibreSCRS::Auth::CredentialResult> canResults;
+    // Runs once the PIN matched, with the 1-based call index: the time the
+    // signature itself takes.
+    std::function<void(int)> onSigning;
 
     SignOutcome sign(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&, const SignParams& params,
                      const ResolvedKey&, LibreSCRS::Auth::CredentialProvider credentials,
@@ -148,7 +172,7 @@ public:
         ++calls;
         receivedDocs.push_back(params.inputDocument);
 
-        if (calls == 1 && canCallsToScript > 0) {
+        if (calls == canOnCall && canCallsToScript > 0) {
             using LibreSCRS::Auth::PaceSecretKind;
             for (int i = 0; i < canCallsToScript; ++i) {
                 const auto canReq = LibreSCRS::Auth::AuthRequirement::forPaceSecret(
@@ -175,6 +199,10 @@ public:
             SignOutcome out;
             out.status = SignOutcome::Status::AuthFailed;
             return out;
+        }
+
+        if (onSigning) {
+            onSigning(calls);
         }
 
         const auto it = scriptedStatus.find(calls);
@@ -220,6 +248,9 @@ struct Harness
     std::vector<BatchDocumentInput> documents{threeDocuments()};
     // Set: the card in the reader is this one, not the shared signing card.
     std::optional<CardScenarios::CardScenario> card;
+    // Set: the flow reports to this operation and takes its token.
+    OperationPhaseSink* operation = nullptr;
+    std::optional<LibreSCRS::CancelToken> operationToken;
 
     SignParams baseParams()
     {
@@ -242,13 +273,13 @@ struct Harness
             .prompter = prompter,
             .serializer = serializer,
             .cache = cache,
-            .phaseSink = phaseSink,
+            .phaseSink = operation ? *operation : phaseSink,
             .pinHolder = pinHolder,
             .cardKey = "card-A",
             .requester = "test-client",
             .params = baseParams(),
             .documents = documents,
-            .token = source.token(),
+            .token = operationToken.value_or(source.token()),
             // Read from the cache here, the way OperationLauncher::depsFor does at publish.
             .refusalGenerationAtPublish =
                 LibreSCRS::Agent::PublishedRefusalGeneration{cache.refusalGenerationFor("card-A")},
@@ -256,6 +287,86 @@ struct Harness
             .cardChanged = [this] { ++cardChanges; },
         }};
     }
+};
+
+// A clock the test moves by hand, and the watchdog wait that reads it. Only one
+// timer runs at a time, and a retired one is joined before the next starts, so
+// `m_running` always speaks of the timer in force.
+class HandClock
+{
+public:
+    // The time passes, and the timer in force has seen it: it fired, or it did not.
+    void advance(std::chrono::seconds by)
+    {
+        std::unique_lock lock(m_mutex);
+        ASSERT_TRUE(m_changed.wait_for(lock, 10s, [this] { return m_running; })) << "no deadline is running";
+        m_now += by;
+        ASSERT_TRUE(m_changed.wait_for(lock, 10s, [this] { return !m_running || m_seen == m_now; }));
+    }
+
+    bool wait(std::unique_lock<std::mutex>& operationLock, std::chrono::seconds budget,
+              const std::function<bool()>& stoppedOrFinished)
+    {
+        operationLock.unlock();
+        bool stopped = false;
+        {
+            std::unique_lock lock(m_mutex);
+            m_running = true;
+            const auto started = m_now;
+            while (!(stopped = stoppedOrFinished()) && m_now - started < budget) {
+                m_seen = m_now;
+                m_changed.notify_all();
+                m_changed.wait_for(lock, 1ms);
+            }
+            m_running = false;
+            m_changed.notify_all();
+        }
+        operationLock.lock();
+        return stopped;
+    }
+
+    [[nodiscard]] bool running()
+    {
+        std::lock_guard lock(m_mutex);
+        return m_running;
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    std::chrono::seconds m_now{0};
+    std::chrono::seconds m_seen{0};
+    bool m_running = false;
+};
+
+// The batch under the real operation and its real watchdog, on the hand clock.
+class ClockedBatchOp final : public OperationBase
+{
+public:
+    ClockedBatchOp(std::shared_ptr<OperationState> state, Harness& harness, HandClock& clock,
+                   std::unique_ptr<OperationChannel> channel = nullptr)
+        : OperationBase(std::move(channel), std::move(state)), m_harness(harness)
+    {
+        setWatchdogWaitForTest([&clock](std::unique_lock<std::mutex>& lock, std::stop_token,
+                                        std::chrono::seconds budget, const std::function<bool()>& stoppedOrFinished) {
+            return clock.wait(lock, budget, stoppedOrFinished);
+        });
+    }
+
+    std::optional<BatchSignFlow::Result> result;
+
+protected:
+    void doWork() override
+    {
+        m_harness.operation = this;
+        m_harness.operationToken = token();
+        result = m_harness.make().run();
+        const bool ok = result->outcome == BatchSignFlow::Outcome::Ok;
+        finish(ok ? OperationStatus::Ok : OperationStatus::Cancelled, ErrorCode::None, "op.end", "end");
+    }
+
+private:
+    Harness& m_harness;
 };
 
 } // namespace
@@ -641,4 +752,140 @@ TEST(BatchSignFlow, EachStateNoStepMendsEndsWithAMessageOfItsOwn)
         EXPECT_EQ(r.msgKey, msgKey);
         EXPECT_FALSE(r.msgFallback.empty()) << msgKey;
     }
+}
+
+// --- each document has a deadline of its own --------------------------------
+
+// Three documents of 40 s under a 60 s deadline: no document is late, and the
+// batch as a whole takes twice the deadline.
+TEST(BatchSignFlow, EachDocumentHasADeadlineOfItsOwn)
+{
+    Harness h;
+    HandClock clock;
+    h.signer.onSigning = [&clock](int) { clock.advance(40s); };
+    auto state = std::make_shared<OperationState>();
+    state->watchdogTimeoutSec.store(60u);
+    ClockedBatchOp op(state, h, clock);
+
+    op.runOnWorker();
+
+    ASSERT_TRUE(op.result.has_value());
+    EXPECT_EQ(op.result->outcome, BatchSignFlow::Outcome::Ok);
+    EXPECT_EQ(h.signer.calls, 3);
+    EXPECT_FALSE(op.watchdogFired());
+    EXPECT_EQ(state->terminalStatus.load(), static_cast<std::uint32_t>(OperationStatus::Ok));
+    op.quiesce();
+    EXPECT_FALSE(clock.running()) << "no timer outlives the operation";
+}
+
+TEST(BatchSignFlow, ADocumentThatHangsStillEndsTheBatch)
+{
+    Harness h;
+    HandClock clock;
+    // The signature that hangs answers only once the operation is cancelled.
+    h.signer.onSigning = [&](int call) {
+        clock.advance(call == 2 ? 60s : 40s);
+        const auto giveUp = std::chrono::steady_clock::now() + 10s;
+        while (call == 2 && !h.operationToken->isCancelled() && std::chrono::steady_clock::now() < giveUp) {
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    auto state = std::make_shared<OperationState>();
+    state->watchdogTimeoutSec.store(60u);
+    ClockedBatchOp op(state, h, clock);
+
+    op.runOnWorker();
+    op.quiesce();
+
+    EXPECT_TRUE(op.watchdogFired());
+    EXPECT_EQ(h.signer.calls, 2) << "the document after the one that hung is not signed";
+    EXPECT_EQ(state->terminalStatus.load(), static_cast<std::uint32_t>(OperationStatus::Error));
+    EXPECT_EQ(state->terminalErrorCode.load(), static_cast<std::uint32_t>(ErrorCode::WatchdogTimeout));
+    EXPECT_FALSE(clock.running());
+}
+
+TEST(BatchSignFlow, TheDeadlineRestartsBetweenDocumentsThatAreAttempted)
+{
+    {
+        Harness h;
+        h.phaseSink.signatures = &h.signer.calls;
+        EXPECT_EQ(h.make().run().outcome, BatchSignFlow::Outcome::Ok);
+        EXPECT_EQ(h.phaseSink.signaturesAtRestart, (std::vector<int>{1, 2}));
+    }
+    {
+        // The first document halts the batch: nothing is left to time.
+        Harness h;
+        h.phaseSink.signatures = &h.signer.calls;
+        h.signer.scriptedStatus[1] = SignOutcome::Status::CardBlocked;
+        (void)h.make().run();
+        EXPECT_TRUE(h.phaseSink.signaturesAtRestart.empty());
+    }
+}
+
+TEST(BatchSignFlow, TheHoldersCancelEndsTheBatchAndItsTimer)
+{
+    Harness h;
+    HandClock clock;
+    auto state = std::make_shared<OperationState>();
+    state->watchdogTimeoutSec.store(60u);
+    ClockedBatchOp op(state, h, clock);
+    h.signer.onSigning = [&op](int call) {
+        if (call == 2) {
+            op.requestCancel();
+        }
+    };
+
+    op.runOnWorker();
+    op.quiesce();
+
+    EXPECT_EQ(h.signer.calls, 2);
+    EXPECT_FALSE(op.watchdogFired());
+    EXPECT_EQ(state->terminalStatus.load(), static_cast<std::uint32_t>(OperationStatus::Cancelled));
+    EXPECT_FALSE(clock.running());
+}
+
+// A client gives up an operation it hears nothing from. The PIN of a later
+// document comes from memory and no phase changes, so the start of the
+// document is the report.
+TEST(BatchSignFlow, EachDocumentIsReportedToTheClient)
+{
+    Harness h;
+    HandClock clock;
+    auto channel = std::make_unique<FakeOperationChannel>();
+    std::vector<int> reportsAtSignature;
+    h.signer.onSigning = [&, reports = channel.get()](int) { reportsAtSignature.push_back(reports->propsChanged); };
+    auto state = std::make_shared<OperationState>();
+    state->watchdogTimeoutSec.store(60u);
+    ClockedBatchOp op(state, h, clock, std::move(channel));
+
+    op.runOnWorker();
+
+    ASSERT_EQ(reportsAtSignature.size(), 3u);
+    EXPECT_LT(reportsAtSignature[0], reportsAtSignature[1]);
+    EXPECT_LT(reportsAtSignature[1], reportsAtSignature[2]);
+}
+
+// The channel is lost and the card asks for the CAN again, with the PIN already
+// in memory: the holder is not timed, and the signature after the CAN is.
+TEST(BatchSignFlow, ACanAskedForInALaterDocumentStopsTheDeadlineAndGivesItBack)
+{
+    Harness h;
+    HandClock clock;
+    h.prompter.canResult = PromptResult{PromptStatus::Ok, LibreSCRS::Secure::String{"123456"}, ""};
+    h.signer.canCallsToScript = 1;
+    h.signer.canOnCall = 2;
+    bool timedTheHolder = false;
+    h.prompter.onCanPrompt = [&] { timedTheHolder = clock.running(); };
+    h.signer.onSigning = [&clock](int) { clock.advance(40s); };
+    auto state = std::make_shared<OperationState>();
+    state->watchdogTimeoutSec.store(60u);
+    ClockedBatchOp op(state, h, clock);
+
+    op.runOnWorker();
+
+    EXPECT_EQ(h.prompter.canCalls, 1);
+    EXPECT_FALSE(timedTheHolder);
+    ASSERT_TRUE(op.result.has_value());
+    EXPECT_EQ(op.result->outcome, BatchSignFlow::Outcome::Ok);
+    EXPECT_EQ(h.signer.calls, 3);
 }

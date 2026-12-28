@@ -465,10 +465,11 @@ TEST(SignFlow, CanPathIsCachedAndAddsNoSignPhases)
     EXPECT_EQ(h.prompter.canCalls, 1);
     EXPECT_EQ(h.prompter.pinCalls, 0);
     EXPECT_TRUE(h.cache.getCan("card-A").has_value()) << "CAN cached for reuse (PIN never is)";
-    // Reading (armed before the channel-establishment prompt) then
-    // AwaitingConsent only -- channel establishment never surfaces the sign
-    // phases. Asserted as the full sequence, not just its length.
-    EXPECT_EQ(h.phaseSink.phases, (std::vector<std::uint32_t>{kReading, kAwaiting}));
+    // Reading (armed before the channel-establishment prompt), then
+    // AwaitingConsent for the holder and Authenticating for the card work the
+    // CAN unlocks -- channel establishment never surfaces Signing. Asserted as
+    // the full sequence, not just its length.
+    EXPECT_EQ(h.phaseSink.phases, (std::vector<std::uint32_t>{kReading, kAwaiting, kAuth}));
 }
 
 TEST(SignFlow, ChainCompleteIsAlwaysFalseReservedThisRelease)

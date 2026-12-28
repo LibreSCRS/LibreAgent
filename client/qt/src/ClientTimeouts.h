@@ -48,9 +48,8 @@ inline constexpr int kAgentStartTimeoutMs = 15000;
 /// This is its own budget rather than a reach for kDefaultCallTimeoutMs or
 /// kLongOperationTimeoutMs because it measures something neither of those does.
 /// The card budget assumes the only wait is a chip; the long-operation budget
-/// is a CALLER-ENFORCED advisory with no transport enforcement behind it. An
-/// authorization ceremony is enforced here, in the transport, and its length is
-/// set by a person's hands.
+/// bounds an operation's silence, not a call. An authorization ceremony is
+/// enforced here, in the transport, and its length is set by a person's hands.
 ///
 /// The cost is accepted deliberately: a caller cannot know which config keys
 /// the agent gates (the tiers are the agent's, not the client's), so every

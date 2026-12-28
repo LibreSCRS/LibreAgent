@@ -35,7 +35,7 @@ ClientQtSocketPathTest 2
 ClientQtSyncErrorTest 10
 ClientQtTokenMapTest 14
 ClientQtTransportParityTest 133
-ClientQtTypesTest 16
+ClientQtTypesTest 17
 FakeAgentWireShapeTest 9
 FdHarvestTest 5
 FeatureTokensGuardTest 3

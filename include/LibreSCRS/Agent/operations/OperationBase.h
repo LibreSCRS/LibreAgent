@@ -208,6 +208,11 @@ public:
     // are forwarded to the same internal setPhase the worker uses.
     void setPhase(std::uint32_t phase) noexcept override;
 
+    // OperationPhaseSink override: retires the running watchdog, starts one
+    // with the full budget and reports the current phase to the client again.
+    // Worker thread only, like setPhase.
+    void restartMachineDeadline() noexcept override;
+
     // GroupSink override -- public surface so IdentityReadFlow (which holds a
     // GroupSink&) can push each field group from outside this class, exactly
     // like setPhase above. Forwarded one hop to the channel's emitGroup.
@@ -315,12 +320,16 @@ private:
     // firing the timeout finish.
     void armWatchdogIfNeeded(std::uint32_t newPhase);
 
+    // Starts the timer with the full budget unless one is already running.
+    void startWatchdog();
+
     // Stop and JOIN the running watchdog, clearing the armed flag so a later
     // machine phase can arm a fresh one. Joining is not optional: the arm was
     // one-shot precisely so timer threads could not stack (see the comment on
     // armWatchdogIfNeeded), and a re-armable watchdog that did not join would
     // reintroduce that hazard once per retry rather than once per operation.
-    // Called on the worker thread only, from setPhase(AwaitingConsent).
+    // Called on the worker thread only, from setPhase(AwaitingConsent) and
+    // restartMachineDeadline().
     void disarmWatchdog() noexcept;
 
     // Shutdown-cancel of THIS op's token only: trip the cancel source + the
@@ -360,10 +369,11 @@ private:
 
     // Watchdog: armed on a Connecting/Authenticating/Reading entry, disarmed
     // on entry to AwaitingConsent, so it measures MACHINE time only and never
-    // the holder. m_watchdogArmed gates the arm path (one live timer at a
-    // time). m_watchdogCv (condition_variable_any so it supports stop_token
-    // wait) wakes the timer thread early when finish() runs to completion,
-    // and when disarmWatchdog() retires it.
+    // the holder; restartMachineDeadline() replaces it with a fresh one.
+    // m_watchdogArmed gates the arm path (one live timer at a time).
+    // m_watchdogCv (condition_variable_any so it supports stop_token wait)
+    // wakes the timer thread early when finish() runs to completion, and when
+    // disarmWatchdog() retires it.
     std::atomic<bool> m_watchdogArmed{false};
     // Latched by finishWatchdogTimeout() BEFORE it trips cancel, and read by
     // finish() to force the terminal outcome. Without it the timeout is a race

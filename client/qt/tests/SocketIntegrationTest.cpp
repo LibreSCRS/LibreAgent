@@ -1658,9 +1658,9 @@ TEST(SocketIntegration, CancelStopsAnInFlightOperation)
     EXPECT_GT(h.cancelledOperationCount(), cancelledBefore) << "CancelOp must reach the agent-side operation";
 }
 
-// ---- op-stall: no internal watchdog (the same contract the D-Bus suite pins) -------------
+// ---- op-stall: the card call budget does not end an operation (as in the D-Bus suite) ----
 
-TEST(SocketIntegration, OpStallHasNoInternalWatchdogCancelIsTheEscapeValve)
+TEST(SocketIntegration, AnOpenOperationOutlivesTheCardCallBudgetAndCancelEndsIt)
 {
     FakeSocketAgent::Config cfg;
     cfg.capabilities = Cap::Pki;
@@ -1674,15 +1674,14 @@ TEST(SocketIntegration, OpStallHasNoInternalWatchdogCancelIsTheEscapeValve)
     AgentOperation* op = card->readIdentity();
     ASSERT_NE(op, nullptr);
 
-    // Well past every call-level budget but nowhere near
+    // Well past the ordinary card call budget but nowhere near
     // kLongOperationTimeoutMs: nothing may auto-fail the op.
     QDeadlineTimer settle(kDefaultCallTimeoutMs * 2);
     while (!settle.hasExpired()) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(1);
     }
-    EXPECT_FALSE(op->isFinished())
-        << "no internal watchdog exists — a caller must enforce kLongOperationTimeoutMs itself";
+    EXPECT_FALSE(op->isFinished()) << "only the stall bound may end an open operation";
 
     op->cancel();
     ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));

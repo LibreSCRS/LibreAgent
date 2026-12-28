@@ -161,8 +161,9 @@ void OperationBase::setPhase(std::uint32_t phase) noexcept
         return;
     }
     const auto previous = m_state->phase.exchange(phase, std::memory_order_acq_rel);
-    if (previous != phase && m_channel) {
-        // Phase transitions emit immediately.
+    if (previous != phase && m_channel && !shutdownRequested()) {
+        // Phase transitions emit immediately; at shutdown the channel is being
+        // torn down, as in finish().
         m_channel->emitPropertiesChanged();
     }
     // Watchdog production: the timer covers MACHINE time only. Entry into
@@ -194,6 +195,24 @@ void OperationBase::setPhase(std::uint32_t phase) noexcept
     }
 }
 
+void OperationBase::restartMachineDeadline() noexcept
+{
+    // A timer that expired meanwhile is joined here with the operation already
+    // finished as timed out; the one started after it then ends at once.
+    disarmWatchdog();
+    try {
+        startWatchdog();
+    } catch (...) {
+        // As in setPhase: a missing watchdog falls back to the worker's own
+        // cooperation contract.
+    }
+    // A client gives up an operation it hears nothing from. Not after the end,
+    // and not at shutdown, when the channel is being torn down.
+    if (m_channel && !isFinished() && !shutdownRequested()) {
+        m_channel->emitPropertiesChanged();
+    }
+}
+
 void OperationBase::groupReady(const GroupSnapshot& group) noexcept
 {
     // One hop to the channel, exactly like setPhase's emitPropertiesChanged
@@ -217,6 +236,11 @@ void OperationBase::armWatchdogIfNeeded(std::uint32_t newPhase)
     // (test-only, see watchdogArmAttempts()) would exceed that if a non-arming
     // phase such as Timestamping were ever added to the filter above.
     m_watchdogArmAttempts.fetch_add(1, std::memory_order_acq_rel);
+    startWatchdog();
+}
+
+void OperationBase::startWatchdog()
+{
     // Only one timer runs at a time: the CAS refuses a second arm while one is
     // live. It is no longer once per OPERATION -- disarmWatchdog() clears the
     // flag on entry to AwaitingConsent, so an op that prompts more than once
@@ -273,8 +297,9 @@ void OperationBase::disarmWatchdog() noexcept
         // op can still be in flight, so the next arm starts from a clean slate
         // instead of stacking a second thread onto a live one. Safe against
         // self-join -- only the worker thread reaches here, via
-        // setPhase(AwaitingConsent), and the timer thread's own path into
-        // setPhase (finish() -> Done) never takes this branch.
+        // setPhase(AwaitingConsent) or restartMachineDeadline(), and the timer
+        // thread's own path into setPhase (finish() -> Done) never takes this
+        // branch.
         m_watchdog.join();
     }
 }

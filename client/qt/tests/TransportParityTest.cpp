@@ -204,15 +204,12 @@
 //       there is no existing D-Bus FakeAgent integration coverage to
 //       parametrize against, so adding it here would be new coverage, not
 //       parity — left for a follow-up increment.
-//     - op-stall / kLongOperationTimeoutMs "no internal watchdog" contract
-//       (OpStallHasNoInternalWatchdogCancelIsTheEscapeValve on both suites) —
-//       the contract is already identical and independently pinned on both
-//       transports through the SAME transport-neutral AgentOperation code
-//       path (no per-transport special-casing exists to diverge). The
-//       constant itself is a caller-side budget grep-verified nowhere read by
-//       library code, so exercising the literal 35 s wait here would only
-//       cost wall-clock time against the <60 s suite budget for zero
-//       additional coverage.
+//     - op-stall / kLongOperationTimeoutMs
+//       (AnOpenOperationOutlivesTheCardCallBudgetAndCancelEndsIt on both suites) —
+//       identical and independently pinned on both transports through the SAME
+//       transport-neutral AgentOperation code path (no per-transport
+//       special-casing exists to diverge), which SeamMappingTest.cpp drives
+//       with a short budget.
 //     - Bare discovery (initial reader/card listing, live card insert) — not
 //       a standalone scenario here because every scenario below already
 //       proves it as setup (`env.card()` resolving non-null on construction);
