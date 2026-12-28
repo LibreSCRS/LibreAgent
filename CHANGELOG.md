@@ -55,6 +55,18 @@ Notable user-visible changes per release. Format follows
     take one; `anyPinVerified` is new): a PIN verified in a lease never stands
     for another PIN of the card.
 
+- **A refused B-LT or B-LTA signature says why.** It ended with
+  `SigningEngineError`. Two codes are new: `RevocationUnavailable` (22), a
+  certificate of the signer's chain is revoked or its status could not be
+  obtained, and `TsaRevocationUnavailable` (23), the same for the time-stamping
+  service. An issuer in no Trusted List that could be loaded ends with
+  `ChainIncomplete` (14). A batch ends only the document's row with it. A
+  rejected trust configuration, which fails a signature at every level, no
+  longer ends with `ChainIncomplete` but with `SigningEngineError`.
+  - `errorCodeSentence()` of the Qt client has a sentence for each of the
+    three, with what the user can do. `describeFailure()` drops an agent message
+    that only repeats that sentence.
+
 - **An operation with a key judges its PIN and key before the PIN dialog.**
   A signature, a batch, a raw PKCS#11 operation and a key activation read the
   state of the key's PIN and of the key first, and the first of these that

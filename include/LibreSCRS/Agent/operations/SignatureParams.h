@@ -122,10 +122,11 @@ template <std::size_t N>
 
 // Signature levels this release actually produces: the whole baseline family.
 // b-b and b-t are self-contained; b-lt/b-lta have the LM complete the chain from
-// the configured Trusted List and embed revocation, failing closed (ChainIncomplete
-// / RevocationFetchFailed, surfaced on the Operation) when the issuing CA or fresh
-// revocation cannot be obtained. The Card1.Sign scope gate admits all four;
-// anything outside the closed vocabulary is never implemented.
+// the configured Trusted List and embed revocation, failing closed
+// (ChainIncomplete / RevocationUnavailable / TsaRevocationUnavailable, surfaced
+// on the Operation) when the issuing CA or fresh revocation cannot be obtained.
+// The Card1.Sign scope gate admits all four; anything outside the closed
+// vocabulary is never implemented.
 //
 // SINGLE SOURCE: the gate predicate isImplementedSignLevel and the human
 // rejection message implementedSignLevelsDisplay both derive from this list, so

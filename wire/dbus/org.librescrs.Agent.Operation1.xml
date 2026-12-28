@@ -46,7 +46,7 @@
       11  KeyNotFound          chosen cert not resolvable / certId mismatch (Sign)
       12  KeyAmbiguous         more than one key matched the discriminator (Sign)
       13  CertExpiredBlocked   expired signer blocked by the per-level policy (Sign)
-      14  ChainIncomplete      chain could not be completed/validated (Sign, LT family)
+      14  ChainIncomplete      signer's chain could not be completed/validated (Sign, SignBatch, LT family)
       15  TsaUnreachable       timestamp authority unreachable/unconfigured (Sign)
       16  SigningEngineError   signing engine failure not otherwise classified (Sign)
       17  RateLimited          too many sign requests from the caller (Sign)
@@ -54,6 +54,8 @@
       19  InvalidDocument      document to sign is invalid/unreadable — client input (Sign)
       20  EntryExpired         the credential entry window closed before a secret was entered
       21  KeyNotActive         the key needs a step this software does not offer first (Sign, SignBatch)
+      22  RevocationUnavailable     a certificate of the signer is revoked or its status unknown (Sign, SignBatch, LT family)
+      23  TsaRevocationUnavailable  the same for the time-stamping service (Sign, SignBatch, LT family)
 
   Typed results ride on a per-operation sub-interface exported on the
   SAME object path. Strict ordering: the sub-interface Result signal

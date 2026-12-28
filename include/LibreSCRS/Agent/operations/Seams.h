@@ -286,6 +286,11 @@ struct SignOutcome
         // The key cannot be used until a step this request does not take has
         // been completed: its PIN or the key itself waits for one.
         KeyNotActive,
+        // A certificate of the signer's chain is revoked, or its status could
+        // not be obtained (LT family).
+        RevocationUnavailable,
+        // The same for a certificate of the time-stamping service.
+        TsaRevocationUnavailable,
     };
     Status status{Status::CommunicationError};
     std::vector<std::uint8_t> signedDocumentBytes; // the finished AdES artifact (empty unless Ok)

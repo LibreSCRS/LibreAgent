@@ -7,7 +7,7 @@ AgentCoreWiringTest 3
 AgentShutdownUnderLoadTest 1
 AttemptContextTest 9
 AuthorizerTest 3
-BatchSignFlowTest 30
+BatchSignFlowTest 31
 CacheScrubOnRemovalTest 5
 CallerLabelTest 12
 CardKeyTrackerTest 9
@@ -37,7 +37,7 @@ ClientQtDBusContractTest 3
 ClientQtDBusIntegrationTest 52
 ClientQtDerListenerRegistryTest 6
 ClientQtErrorNameMapTest 11
-ClientQtFailureCopyTest 2
+ClientQtFailureCopyTest 3
 ClientQtFieldOrderTest 5
 ClientQtIdentityRowsTest 5
 ClientQtPrivateBusDefaultTest 3
@@ -84,7 +84,7 @@ LeaseManagerTest 22
 LmCertReaderKatTest 25
 LmRawCryptoTest 51
 LmSeamsCompileTest 1
-LmSeamsRoutingTest 15
+LmSeamsRoutingTest 18
 LmSigningRequestBuilderTest 8
 LmTrustVerifierTest 1
 MessagesRoundTripTest 32

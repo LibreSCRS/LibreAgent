@@ -471,6 +471,46 @@ TEST(LmSeamsResultMapping, CardBlockedMapsToTheStatusBatchSignFlowHaltsOn)
     EXPECT_EQ(mapSigningResultStatus(result), SignOutcome::Status::CardBlocked);
 }
 
+// A refused long-term signature keeps its reason, by the engine's status.
+TEST(LmSeamsResultMapping, LongTermRefusalsKeepTheirReason)
+{
+    namespace EK = LibreSCRS::Auth::ErrorKeys;
+    EXPECT_EQ(mapSigningResultStatus(sign::SigningResult::certificateChainIncomplete(EK::certificateChainIncomplete())),
+              SignOutcome::Status::ChainIncomplete);
+    EXPECT_EQ(mapSigningResultStatus(sign::SigningResult::revocationUnavailable(EK::revocationFetchFailed())),
+              SignOutcome::Status::RevocationUnavailable);
+    EXPECT_EQ(mapSigningResultStatus(sign::SigningResult::tsaRevocationUnavailable(EK::tsaRevocationFetchFailed())),
+              SignOutcome::Status::TsaRevocationUnavailable);
+}
+
+// The engine rejects the trust configuration at every level, before it looks at
+// the signer: ChainIncomplete would tell the user about an issuer nobody looked
+// for and advise a level that fails the same way. Both flows take this status.
+TEST(LmSeamsResultMapping, ARejectedTrustConfigurationIsNotAnUnknownIssuer)
+{
+    EXPECT_EQ(mapSigningResultStatus(sign::SigningResult::trustStoreUnavailableDiagnosticOnly("no eager list")),
+              SignOutcome::Status::SigningEngineError);
+}
+
+// The engine's English lines for these refusals are the client library's own
+// sentences (FailureCopyTest pins the same words). A client then recognises
+// the line as its headline and does not repeat it under the translation.
+TEST(LmSeamsResultMapping, LongTermRefusalsAreWordedAsTheClientsWordThem)
+{
+    namespace EK = LibreSCRS::Auth::ErrorKeys;
+    EXPECT_EQ(EK::certificateChainIncomplete().defaultText,
+              "The document was not signed: the issuer of the signing certificate was not found in the Trusted Lists "
+              "that could be loaded. Check the internet connection and the Trusted Lists in the settings, then try "
+              "again, or choose level B-T.");
+    EXPECT_EQ(EK::revocationFetchFailed().defaultText,
+              "The document was not signed: the signing certificate could not be confirmed as valid. It may be "
+              "revoked, or its status is not available right now. Check the internet connection and try again; if it "
+              "keeps happening, contact the certificate's issuer.");
+    EXPECT_EQ(EK::tsaRevocationFetchFailed().defaultText,
+              "The document was not signed: the certificate of the timestamp server (TSA) could not be confirmed as "
+              "valid. Choose level B-T or another TSA server.");
+}
+
 TEST(LmSeamsResultMapping, OkMapsToOk)
 {
     const auto result = sign::SigningResult::okWithBytes({0x01, 0x02});

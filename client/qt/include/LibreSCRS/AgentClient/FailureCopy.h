@@ -62,7 +62,8 @@ struct FailureCopy
 ///   1. a key in `kLocalizedMessageKeys` -- the most specific report, in the
 ///      user's language;
 ///   2. an error code the agent named -- the client's sentence for it as the
-///      headline, the agent's message (if any) as the detail;
+///      headline, the agent's message (if any) as the detail, unless it only
+///      repeats `errorCodeSentence()`;
 ///   3. a refusal the agent answered (`InvalidArguments`, `AccessDenied`,
 ///      `ProtocolError`) that carries a message -- the agent's prose is the
 ///      only precise record of why;
@@ -89,6 +90,12 @@ struct FailureCopy
 /// sentence names none of them. The cause is what the agent's notice told the
 /// holder before the operation ended. A client translates the sentence; it
 /// does not make it more specific.
+///
+/// So have the three refusals of a B-LT or B-LTA signature:
+/// `ErrorCode::ChainIncomplete`, `ErrorCode::RevocationUnavailable` and
+/// `ErrorCode::TsaRevocationUnavailable`. Each says what happened and what the
+/// user can do. The last two cover a revoked certificate and one whose status
+/// could not be obtained, so a translation must not claim a revocation.
 [[nodiscard]] LIBRESCRS_AGENTCLIENT_EXPORT QString errorCodeSentence(ErrorCode code);
 
 } // namespace LibreSCRS::AgentClient

@@ -18,7 +18,7 @@ ClientQtDBusContractTest 3
 ClientQtDBusIntegrationTest 52
 ClientQtDerListenerRegistryTest 6
 ClientQtErrorNameMapTest 11
-ClientQtFailureCopyTest 2
+ClientQtFailureCopyTest 3
 ClientQtFieldOrderTest 5
 ClientQtIdentityRowsTest 5
 ClientQtPrivateBusDefaultTest 3

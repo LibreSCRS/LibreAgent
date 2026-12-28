@@ -51,15 +51,20 @@ pre-read-auth  = &( None: 0, Mrz: 1, Can: 2 )
 op-phase  = &( Created: 0, Connecting: 1, AwaitingConsent: 2, Authenticating: 3,
                Reading: 4, Signing: 5, Timestamping: 6, Done: 7, Queued: 8 )
 op-status = &( Ok: 0, Cancelled: 1, Error: 2 )
-; 22 stable, append-only values — MUST match LibreAgent's
+; 24 stable, append-only values — MUST match LibreAgent's
 ; include/LibreSCRS/Agent/wire/ErrorCode.h.
 ; KeyNotActive: the key cannot be used until a step this software does not
 ; offer for it is completed. It is only the outcome of an asynchronous
 ; operation (Sign, SignBatch), decided before any prompt; the synchronous raw
 ; operations name their errors in sync-error instead.
-; Tolerance (client decode): a value past KeyNotActive=21 -- a code a newer
-; agent appended -- decodes through raw (the ORIGINAL tolerance this wire
-; shipped with; every other numeric enum above/below now follows the same
+; RevocationUnavailable, TsaRevocationUnavailable: a B-LT or B-LTA signature
+; was refused because a certificate of the signer's chain, or of the
+; time-stamping service, is revoked or its status could not be obtained. For
+; the service the signer's key has been used by then. An issuer in no Trusted
+; List that could be loaded is ChainIncomplete.
+; Tolerance (client decode): a value past TsaRevocationUnavailable=23 -- a code
+; a newer agent appended -- decodes through raw (the ORIGINAL tolerance this
+; wire shipped with; every other numeric enum above/below now follows the same
 ; rule). The client treats it as opaque display/log data and never branches
 ; on it.
 error-code = &( None: 0, CardRemoved: 1, CredentialWrong: 2, CredentialBlocked: 3,
@@ -67,7 +72,8 @@ error-code = &( None: 0, CardRemoved: 1, CredentialWrong: 2, CredentialBlocked: 
   PrompterError: 8, CapabilityMissing: 9, WatchdogTimeout: 10, KeyNotFound: 11,
   KeyAmbiguous: 12, CertExpiredBlocked: 13, ChainIncomplete: 14, TsaUnreachable: 15,
   SigningEngineError: 16, RateLimited: 17, EngineUnavailable: 18, InvalidDocument: 19,
-  EntryExpired: 20, KeyNotActive: 21 )
+  EntryExpired: 20, KeyNotActive: 21, RevocationUnavailable: 22,
+  TsaRevocationUnavailable: 23 )
 
 ; ---- requests (client -> agent) ----
 request  = { req: uint, req-body }
@@ -183,9 +189,11 @@ pk-decrypt        = ( t: "Pkcs11.Decrypt",   reader: handle, key: key-identity, 
 ; prompt; a refusal is InvalidRequest and asks for no PIN. Every RSA key takes
 ; both rsa-pkcs and sha256-rsa-pkcs here; whether its card signs the form named
 ; is the card's answer, NotSupported or a card failure after the PIN. A
-; decryption with a key whose key-info canDecipher is false is NotSupported,
-; before any prompt. (On a cold lease the prompt budget is charged when the
-; request arrives, before the card is touched.)
+; decryption is NotSupported, before any prompt, with a key whose key-info
+; canDecipher is false, and with one whose certificate has a key usage that
+; permits no decryption (neither keyEncipherment nor dataEncipherment). (On a
+; cold lease the prompt budget is charged when the request arrives, before the
+; card is touched.)
 ; rsa-pss-sha256, rsa-pss-sha384, rsa-pss-sha512: RSASSA-PSS over a digest the
 ; caller computed with that hash -- the input is the digest itself, exactly 32,
 ; 48 or 64 bytes -- with MGF1 over the same hash and a salt as long as the

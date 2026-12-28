@@ -22,7 +22,9 @@ FailureCopy describeFailure(ErrorCode code, CallError call, const QString& messa
     if (code != ErrorCode::None) {
         copy.source = FailureSource::ErrorCode;
         copy.errorCode = code;
-        copy.detail = message;
+        // The shared sentence sent as the message adds nothing to its own
+        // translation in the headline.
+        copy.detail = message == errorCodeSentence(code) ? QString() : message;
         return copy;
     }
     const bool answered =
@@ -47,11 +49,24 @@ FailureCopy describeFailure(ErrorCode code, CallError call, const QString& messa
 
 QString errorCodeSentence(ErrorCode code)
 {
-    if (code == ErrorCode::KeyNotActive) {
+    switch (code) {
+    case ErrorCode::KeyNotActive:
         return QStringLiteral("The key cannot be used until a step that this software does not offer for it has "
                               "been completed.");
+    case ErrorCode::ChainIncomplete:
+        return QStringLiteral("The document was not signed: the issuer of the signing certificate was not found in the "
+                              "Trusted Lists that could be loaded. Check the internet connection and the Trusted Lists "
+                              "in the settings, then try again, or choose level B-T.");
+    case ErrorCode::RevocationUnavailable:
+        return QStringLiteral("The document was not signed: the signing certificate could not be confirmed as valid. "
+                              "It may be revoked, or its status is not available right now. Check the internet "
+                              "connection and try again; if it keeps happening, contact the certificate's issuer.");
+    case ErrorCode::TsaRevocationUnavailable:
+        return QStringLiteral("The document was not signed: the certificate of the timestamp server (TSA) could not be "
+                              "confirmed as valid. Choose level B-T or another TSA server.");
+    default:
+        return {};
     }
-    return {};
 }
 
 } // namespace LibreSCRS::AgentClient

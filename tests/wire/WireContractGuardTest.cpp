@@ -392,6 +392,10 @@ constexpr const char* wireNameFor(ErrorCode code) noexcept
         return "EntryExpired";
     case ErrorCode::KeyNotActive:
         return "KeyNotActive";
+    case ErrorCode::RevocationUnavailable:
+        return "RevocationUnavailable";
+    case ErrorCode::TsaRevocationUnavailable:
+        return "TsaRevocationUnavailable";
     }
     return nullptr; // not a taxonomy value (used to probe past the end)
 }
@@ -795,7 +799,9 @@ TEST(WireContractGuard, CddlErrorCodeIsTheExactContractSet)
                                             "EngineUnavailable",
                                             "InvalidDocument",
                                             "EntryExpired",
-                                            "KeyNotActive"};
+                                            "KeyNotActive",
+                                            "RevocationUnavailable",
+                                            "TsaRevocationUnavailable"};
     const auto entries = parseCddlErrorCode(cddl);
     std::vector<std::string> names;
     for (std::size_t i = 0; i < entries.size(); ++i) {

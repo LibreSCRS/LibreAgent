@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 using namespace LibreSCRS::AgentClient;
 
 namespace {
@@ -87,6 +89,39 @@ TEST(FailureCopy, KeyNotActiveHasItsGeneralSentence)
     EXPECT_TRUE(errorCodeSentence(ErrorCode::CommunicationError).isEmpty());
     EXPECT_TRUE(errorCodeSentence(static_cast<ErrorCode>(200)).isEmpty());
     EXPECT_TRUE(errorCodeSentence(ErrorCode::EntryExpired).isEmpty());
+}
+
+// A refused long-term signature has one sentence every client translates: what
+// happened and what the user can do. None claims a revocation, which may only
+// be a status nobody could obtain.
+TEST(FailureCopy, LongTermRefusalsHaveTheirSentences)
+{
+    const std::pair<ErrorCode, QString> cases[] = {
+        {ErrorCode::ChainIncomplete,
+         QStringLiteral("The document was not signed: the issuer of the signing certificate was not found in the "
+                        "Trusted Lists that could be loaded. Check the internet connection and the Trusted Lists in "
+                        "the settings, then try again, or choose level B-T.")},
+        {ErrorCode::RevocationUnavailable,
+         QStringLiteral("The document was not signed: the signing certificate could not be confirmed as valid. It may "
+                        "be revoked, or its status is not available right now. Check the internet connection and try "
+                        "again; if it keeps happening, contact the certificate's issuer.")},
+        {ErrorCode::TsaRevocationUnavailable,
+         QStringLiteral("The document was not signed: the certificate of the timestamp server (TSA) could not be "
+                        "confirmed as valid. Choose level B-T or another TSA server.")},
+    };
+    for (const auto& [code, sentence] : cases) {
+        EXPECT_EQ(errorCodeSentence(code), sentence);
+
+        // The agent sends the same sentence in English. It says nothing a
+        // translated headline does not, so it is no detail; other words are.
+        const FailureCopy same = describeFailure(code, CallError::None, QStringLiteral("op.sign_failed"), sentence);
+        EXPECT_EQ(same.source, FailureSource::ErrorCode);
+        EXPECT_EQ(same.errorCode, code);
+        EXPECT_TRUE(same.detail.isEmpty()) << same.detail.toStdString();
+        const FailureCopy other =
+            describeFailure(code, CallError::None, QStringLiteral("op.sign_failed"), QStringLiteral("trust store"));
+        EXPECT_EQ(other.detail, QStringLiteral("trust store"));
+    }
 }
 
 } // namespace

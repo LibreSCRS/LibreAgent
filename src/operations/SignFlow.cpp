@@ -56,8 +56,8 @@ SignFlow::Result makeCancelled()
     };
 }
 
-// SignOutcome status -> wire ErrorCode (the new sign codes 11-17 plus the
-// shared auth/card/comm codes). Kept local to SignFlow per the append-only
+// SignOutcome status -> wire ErrorCode (the sign codes plus the shared
+// auth/card/comm codes). Kept local to SignFlow per the append-only
 // ErrorTaxonomy discipline (the existing typed overloads stay untouched).
 ErrorCode mapSignStatus(SignOutcome::Status s) noexcept
 {
@@ -90,6 +90,10 @@ ErrorCode mapSignStatus(SignOutcome::Status s) noexcept
         return ErrorCode::InvalidDocument;
     case SignOutcome::Status::KeyNotActive:
         return ErrorCode::KeyNotActive;
+    case SignOutcome::Status::RevocationUnavailable:
+        return ErrorCode::RevocationUnavailable;
+    case SignOutcome::Status::TsaRevocationUnavailable:
+        return ErrorCode::TsaRevocationUnavailable;
     }
     return ErrorCode::SigningEngineError;
 }

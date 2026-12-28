@@ -120,6 +120,10 @@ ErrorCode mapRowStatus(SignOutcome::Status s) noexcept
         return ErrorCode::InvalidDocument;
     case SignOutcome::Status::KeyNotActive:
         return ErrorCode::KeyNotActive;
+    case SignOutcome::Status::RevocationUnavailable:
+        return ErrorCode::RevocationUnavailable;
+    case SignOutcome::Status::TsaRevocationUnavailable:
+        return ErrorCode::TsaRevocationUnavailable;
     }
     return ErrorCode::SigningEngineError;
 }

@@ -1049,14 +1049,22 @@ SignOutcome::Status mapSigningResultStatus(const sign::SigningResult& r) noexcep
         return SignOutcome::Status::CardBlocked;
     case S::TsaUnreachable:
         return SignOutcome::Status::TsaUnreachable;
+    // The trust configuration was rejected before the signer was looked at, at
+    // any level: not an issuer that is missing.
     case S::TrustStoreUnavailable:
-        return SignOutcome::Status::ChainIncomplete;
+        return SignOutcome::Status::SigningEngineError;
     case S::InvalidRequest:
         return SignOutcome::Status::SigningEngineError;
     case S::SigningEngineError:
         return SignOutcome::Status::SigningEngineError;
     case S::InvalidDocument:
         return SignOutcome::Status::InvalidDocument;
+    case S::CertificateChainIncomplete:
+        return SignOutcome::Status::ChainIncomplete;
+    case S::RevocationUnavailable:
+        return SignOutcome::Status::RevocationUnavailable;
+    case S::TsaRevocationUnavailable:
+        return SignOutcome::Status::TsaRevocationUnavailable;
     }
     return SignOutcome::Status::SigningEngineError;
 }

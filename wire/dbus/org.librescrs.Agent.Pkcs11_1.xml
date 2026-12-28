@@ -151,8 +151,10 @@
          block; returns the recovered plaintext. An unknown token, a mechanism
          of the other family for the key, an input of the wrong length ->
          Error.InvalidRequest, before any PIN prompt; a key whose record says
-         can_decipher false -> Error.NotSupported, before any PIN prompt too.
-         Requires a live lease. Every call audited. -->
+         can_decipher false, and one whose certificate has a key usage that
+         permits no decryption (neither keyEncipherment nor dataEncipherment)
+         -> Error.NotSupported, before any PIN prompt too. Requires a live
+         lease. Every call audited. -->
     <method name="Decrypt">
       <annotation name="org.freedesktop.DBus.Method.Async" value="server"/>
       <arg name="reader"      type="o"  direction="in"/>

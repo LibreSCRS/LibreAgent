@@ -67,7 +67,7 @@ enum class ErrorCode : std::uint32_t {
     KeyNotFound = 11,        ///< Chosen cert not resolvable / certId mismatch.
     KeyAmbiguous = 12,       ///< More than one key matches the discriminator.
     CertExpiredBlocked = 13, ///< Expired signer blocked (per-level policy).
-    ChainIncomplete = 14,    ///< Chain cannot be completed/validated (LT family).
+    ChainIncomplete = 14,    ///< The signer's chain cannot be completed/validated (LT family).
     TsaUnreachable = 15,     ///< Timestamp authority unreachable/unconfigured.
     SigningEngineError = 16, ///< Engine failure not otherwise classified.
     RateLimited = 17,        ///< Too many sign requests from the caller.
@@ -83,6 +83,12 @@ enum class ErrorCode : std::uint32_t {
     /// it is completed. Only the outcome of an asynchronous operation (Sign,
     /// SignBatch), decided before any prompt.
     KeyNotActive = 21,
+    /// A B-LT or B-LTA signature was refused: a certificate of the signer's
+    /// chain is revoked, or its status could not be obtained.
+    RevocationUnavailable = 22,
+    /// The same for a certificate of the time-stamping service. Another
+    /// service or a B-T signature is the way out.
+    TsaRevocationUnavailable = 23,
 };
 
 } // namespace LibreSCRS::Agent

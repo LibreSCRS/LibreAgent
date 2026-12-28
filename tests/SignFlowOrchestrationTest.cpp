@@ -279,6 +279,8 @@ TEST(SignFlow, StatusMapping)
         {SignOutcome::Status::SigningEngineError, ErrorCode::SigningEngineError},
         {SignOutcome::Status::EngineUnavailable, ErrorCode::EngineUnavailable},
         {SignOutcome::Status::InvalidDocument, ErrorCode::InvalidDocument},
+        {SignOutcome::Status::RevocationUnavailable, ErrorCode::RevocationUnavailable},
+        {SignOutcome::Status::TsaRevocationUnavailable, ErrorCode::TsaRevocationUnavailable},
     };
     for (const auto& [status, code] : cases) {
         Harness h;

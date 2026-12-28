@@ -734,6 +734,31 @@ TEST(BatchSignFlow, SeamKeyNotActiveFailsTheRow)
     EXPECT_EQ(r.rows[1].code, ErrorCode::KeyNotActive);
 }
 
+// Each document is judged by itself: a refused long-term signature fails its
+// row with its reason and the batch goes on.
+TEST(BatchSignFlow, ALongTermRefusalFailsItsRowWithItsReason)
+{
+    const std::pair<SignOutcome::Status, ErrorCode> cases[] = {
+        {SignOutcome::Status::ChainIncomplete, ErrorCode::ChainIncomplete},
+        {SignOutcome::Status::RevocationUnavailable, ErrorCode::RevocationUnavailable},
+        {SignOutcome::Status::TsaRevocationUnavailable, ErrorCode::TsaRevocationUnavailable},
+        // What a rejected trust configuration ends as; never the unknown issuer.
+        {SignOutcome::Status::SigningEngineError, ErrorCode::SigningEngineError},
+    };
+    for (const auto& [status, code] : cases) {
+        SCOPED_TRACE(static_cast<int>(code));
+        Harness h;
+        h.signer.scriptedStatus[2] = status;
+
+        const auto r = h.make().run();
+
+        ASSERT_EQ(r.rows.size(), 3U);
+        EXPECT_EQ(r.rows[0].code, ErrorCode::None);
+        EXPECT_EQ(r.rows[1].code, code);
+        EXPECT_EQ(r.rows[2].code, ErrorCode::None);
+    }
+}
+
 TEST(BatchSignFlow, EachStateNoStepMendsEndsWithAMessageOfItsOwn)
 {
     const std::vector<std::pair<CardScenarios::CardScenario (*)(), std::string>> cases{
