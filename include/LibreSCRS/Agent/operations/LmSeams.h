@@ -45,6 +45,10 @@ public:
                                          const CandidateList& candidates,
                                          LibreSCRS::Auth::CredentialProvider credentials,
                                          LibreSCRS::CancelToken token) override;
+    std::shared_ptr<const CardView> readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                                  const CandidateList& candidates,
+                                                  LibreSCRS::Auth::CredentialProvider credentials,
+                                                  LibreSCRS::CancelToken token, const KeySelector& key) override;
     std::shared_ptr<const CardView>
     readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                               const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,

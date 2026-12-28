@@ -297,7 +297,8 @@ inline std::vector<std::uint8_t> publicKeyOf(const TestKey& key)
 }
 
 // A self-signed certificate over the key, DER. keyUsage is the X.509v3
-// extension as OpenSSL's configuration syntax writes it.
+// extension as OpenSSL's configuration syntax writes it. An empty commonName
+// makes a certificate that names no holder.
 inline std::vector<std::uint8_t> certificateOver(const TestKey& key, const std::string& commonName,
                                                  const char* keyUsage = "critical,digitalSignature,nonRepudiation")
 {
@@ -315,8 +316,10 @@ inline std::vector<std::uint8_t> certificateOver(const TestKey& key, const std::
               X509_set_serialNumber(cert.get(), number.get()) == 1 &&
               X509_gmtime_adj(X509_getm_notBefore(cert.get()), -86400L) != nullptr &&
               X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3650L * 86400L) != nullptr &&
-              X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_UTF8,
-                                         reinterpret_cast<const unsigned char*>(commonName.c_str()), -1, -1, 0) == 1 &&
+              X509_NAME_add_entry_by_txt(
+                  name.get(), commonName.empty() ? "O" : "CN", MBSTRING_UTF8,
+                  reinterpret_cast<const unsigned char*>(commonName.empty() ? "Scripted" : commonName.c_str()), -1, -1,
+                  0) == 1 &&
               X509_set_subject_name(cert.get(), name.get()) == 1 && X509_set_issuer_name(cert.get(), name.get()) == 1 &&
               X509_set_pubkey(cert.get(), key.pkey.get()) == 1;
     if (ok) {
@@ -342,6 +345,7 @@ enum class CardEntry : std::uint8_t {
     ReadTokenInfo,
     ReadCertificates,
     ReadKeys,
+    ReadKeyUse,
     GetPinList,
     ChangePin,
     UnblockPin,
@@ -365,6 +369,8 @@ enum class CardEntry : std::uint8_t {
         return "readCertificates";
     case CardEntry::ReadKeys:
         return "readKeys";
+    case CardEntry::ReadKeyUse:
+        return "readKeyUse";
     case CardEntry::GetPinList:
         return "getPINList";
     case CardEntry::ChangePin:
@@ -709,6 +715,10 @@ struct PluginScript
     std::function<bool(LibreSCRS::Plugin::KeyData&)> keyView;
     std::function<bool(LibreSCRS::Plugin::CertificateData&)> certificateView;
 
+    // What this plugin's read of one key and its PIN makes of its answer: edit
+    // it in place, return false to give none.
+    std::function<bool(LibreSCRS::Plugin::KeyUse&)> keyUseView;
+
     // Entries whose implementation throws, after the call is logged and
     // before anything else happens.
     std::set<CardEntry> throwing;
@@ -811,6 +821,7 @@ protected:
         record(CardEntry::ReadCertificates);
         failIfScripted(CardEntry::ReadCertificates); // a read that fails does so before the channel is up
         called(CardEntry::ReadCertificates, session);
+        m_listed.insert(&session);
         using LibreSCRS::SmartCard::Testing::installStandInChannel;
         using LibreSCRS::SmartCard::Testing::StandInChannel;
         if (script.channel == ChannelOnCertificateRead::Live && !session.hasLiveSecureChannel()) {
@@ -833,11 +844,58 @@ protected:
         record(CardEntry::ReadKeys);
         failIfScripted(CardEntry::ReadKeys);
         called(CardEntry::ReadKeys, session);
+        m_listed.insert(&session);
         std::vector<KeyData> out;
         for (auto& [index, key] : viewOfKeys()) {
             out.push_back(std::move(key));
         }
         return out;
+    }
+
+    // One key and its PIN as they stand, from what the plugin would list. No
+    // answer before a list was read on the session, for a key that waits for
+    // activation, and for a state this plugin does not read.
+    std::optional<LibreSCRS::Plugin::KeyUse> doReadKeyUse(CardSession& session, const KeyId& key) const override
+    {
+        using LibreSCRS::Plugin::KeyProtection;
+        const std::lock_guard lock{m_card->mutex};
+        CardCall call = callOf(CardEntry::ReadKeyUse);
+        call.key = key;
+        m_card->log.add(std::move(call));
+        failIfScripted(CardEntry::ReadKeyUse);
+        called(CardEntry::ReadKeyUse, session);
+        const auto target = oneKey(key);
+        if (!m_listed.contains(&session) || !target || target->second.activationPending ||
+            target->second.protection == KeyProtection::Unknown) {
+            return std::nullopt;
+        }
+        LibreSCRS::Plugin::KeyUse use{.key = target->second, .pin = std::nullopt};
+        if (use.key.protection == KeyProtection::Pin) {
+            const auto keyPin = use.key.pin ? onePin(*use.key.pin) : std::nullopt;
+            if (!keyPin || keyPin->second.state == PinState::Unknown) {
+                return std::nullopt;
+            }
+            // Only the fields the read answers for: a caller that goes by
+            // another one goes by its default here.
+            const PinStatusEntry& read = keyPin->second;
+            PinStatusEntry& pin = use.pin.emplace();
+            pin.id = read.id;
+            pin.label = read.label;
+            pin.kind = read.kind;
+            pin.state = read.state;
+            pin.retriesLeft = read.retriesLeft;
+            pin.retriesMax = read.retriesMax;
+            pin.usesLeft = read.usesLeft;
+            pin.usesMax = read.usesMax;
+            pin.unblocksLeft = read.unblocksLeft;
+            pin.minLength = read.minLength;
+            pin.maxLength = read.maxLength;
+            pin.protects = read.protects;
+        }
+        if (script.keyUseView && !script.keyUseView(use)) {
+            return std::nullopt;
+        }
+        return use;
     }
 
     std::vector<PinStatusEntry> doGetPINList(CardSession& session) const override
@@ -1324,6 +1382,8 @@ private:
     std::shared_ptr<ScriptedCard> m_card;
     // Keyed by the session and the PIN: one plugin serves every session.
     std::map<std::pair<const CardSession*, PinId>, Secret> m_deposits;
+    // The sessions whose keys this plugin has listed.
+    mutable std::set<const CardSession*> m_listed;
     mutable std::size_t m_preReadAuthQueries{0};
 };
 

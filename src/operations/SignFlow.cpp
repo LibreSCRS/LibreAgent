@@ -265,7 +265,8 @@ SignFlow::Result SignFlow::run()
     // torn down with the session, not across a process boundary.
     // The card is read and the key resolved once, here, against the card in
     // the reader now; the signer is handed that key and reads no list again.
-    const auto view = m_deps.cardViews.read(session, candidates, provider, m_deps.token);
+    const auto view =
+        m_deps.cardViews.readForKeyUse(session, candidates, provider, m_deps.token, CertId{m_deps.params.certId});
     SignOutcome outcome;
     if (m_deps.token.isCancelled()) {
         outcome.status = SignOutcome::Status::Cancelled;

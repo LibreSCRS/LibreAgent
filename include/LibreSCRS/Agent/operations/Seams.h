@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace LibreSCRS::Agent::Operations {
@@ -83,6 +84,16 @@ public:
                                                       LibreSCRS::CancelToken token) = 0;
 };
 
+// A certificate by its name on the wire: the lower-case hex SHA-256 of its DER.
+struct CertId
+{
+    std::string hex;
+    [[nodiscard]] bool operator==(const CertId&) const = default;
+};
+// How an operation names its key: by the certificate that offers it, or by its
+// own identity.
+using KeySelector = std::variant<CertId, LibreSCRS::Plugin::KeyId>;
+
 // 3a. CardViewSource — the one entry through which a flow reads the card for
 //     the sake of a key or a PIN. Production: LmCardViewSource. The test
 //     double resolves with the same function over scripted plugins, so a flow
@@ -91,15 +102,26 @@ class CardViewSource
 {
 public:
     virtual ~CardViewSource() = default;
-    // For an operation with a key. candidates: EVERY plugin that serves the
-    // card, in priority order; which of them is asked what is decided by the
-    // resolution, nowhere else. credentials: the provider the flow answers a
-    // card's request for an access number with. Never null.
+    // The card's certificates, keys and PINs, whole: for the activation of a
+    // key, and after a step in an operation with a key. candidates: EVERY
+    // plugin that serves the card, in priority order; which of them is asked
+    // what is decided by the resolution, nowhere else. credentials: the
+    // provider the flow answers a card's request for an access number with.
+    // Never null.
     [[nodiscard]] virtual std::shared_ptr<const CardView>
     read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
          LibreSCRS::Auth::CredentialProvider credentials, LibreSCRS::CancelToken token) = 0;
-    // For a listing of certificates. The same read, but that no PIN is read:
-    // nothing of the listing comes from them.
+    // The first read of an operation with the one key @p key, before anything
+    // is asked of the holder. When the card shows that key and its PIN ready
+    // for use, the view holds no other key and no other PIN; in every other
+    // case it is the view read() gives, from the same pass over the card.
+    // After a step the card is read whole, with read().
+    [[nodiscard]] virtual std::shared_ptr<const CardView>
+    readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
+                  LibreSCRS::Auth::CredentialProvider credentials, LibreSCRS::CancelToken token,
+                  const KeySelector& key) = 0;
+    // For a listing of certificates. The same read as read(), but that no PIN
+    // is read: nothing of the listing comes from them.
     [[nodiscard]] virtual std::shared_ptr<const CardView>
     readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                               const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,

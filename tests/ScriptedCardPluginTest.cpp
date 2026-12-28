@@ -461,6 +461,7 @@ TEST(BareCardPlugin, EveryOptionalEntryAnswersWithTheDefaultOfTheBaseClass)
     EXPECT_EQ(plugin.capabilities(), CardCapabilities::PKI);
     EXPECT_TRUE(plugin.readCertificates(*session).empty());
     EXPECT_TRUE(plugin.readKeys(*session).empty());
+    EXPECT_FALSE(plugin.readKeyUse(*session, key).has_value());
     EXPECT_TRUE(plugin.getPINList(*session).empty());
     EXPECT_EQ(plugin.changePIN(*session, pin, Secret{"1"}, Secret{"2"}).outcome, PINResultOutcome::Unsupported);
     EXPECT_EQ(plugin.unblockPIN(*session, pin, pin, Secret{"1"}, Secret{}).outcome, PINResultOutcome::Unsupported);
@@ -786,6 +787,49 @@ TEST(ScriptedCardPlugin, DecipherWithAKeyThatDoesNotDecipherIsRefusedBeforeThePi
     EXPECT_EQ(s.card->counters(), before);
 }
 
+// --- one key and its PIN ----------------------------------------------------------
+
+TEST(ScriptedCardPlugin, OneKeyIsReadOnlyOnceTheKeysOfTheSessionWereListed)
+{
+    auto s = Scenarios::operationalPinActiveKey();
+    EXPECT_FALSE(s.plugin().readKeyUse(*s.session, s.key).has_value());
+
+    (void)s.plugin().readCertificates(*s.session);
+    const auto use = s.plugin().readKeyUse(*s.session, s.key);
+
+    ASSERT_TRUE(use.has_value());
+    EXPECT_EQ(use->key, s.publishedKey(s.key));
+    ASSERT_TRUE(use->pin.has_value());
+    const auto listed = s.publishedPin(s.pin);
+    ASSERT_TRUE(listed.has_value());
+    EXPECT_EQ(use->pin->id, listed->id);
+    EXPECT_EQ(use->pin->state, listed->state);
+    EXPECT_EQ(use->pin->retriesLeft, listed->retriesLeft);
+    EXPECT_EQ(use->pin->protects, listed->protects);
+    EXPECT_FALSE(use->pin->canChange) << "a field the read does not answer for stays at its default";
+    EXPECT_FALSE(use->pin->unblockable);
+}
+
+TEST(ScriptedCardPlugin, OneKeyReadAnswersForABlockedAndATransportPinAndNotForWhatItDidNotRead)
+{
+    const std::pair<Scenarios::CardScenario (*)(), std::optional<PinState>> cases[] = {
+        {&Scenarios::blockedPinNoRecovery, PinState::Blocked},
+        {&Scenarios::transportPinNotActivatable, PinState::Transport},
+        {&Scenarios::pinStateUnread, std::nullopt},
+        {&Scenarios::operationalPinKeyPendingActivatable, std::nullopt},
+        {&Scenarios::keyWithUnknownProtection, std::nullopt},
+    };
+    for (const auto& [make, state] : cases) {
+        auto s = make();
+        (void)s.plugin().readKeys(*s.session);
+        const auto use = s.plugin().readKeyUse(*s.session, s.key);
+        ASSERT_EQ(use.has_value(), state.has_value());
+        if (use) {
+            EXPECT_EQ(use->pin->state, *state);
+        }
+    }
+}
+
 // --- every scenario is a card a plugin could publish -------------------------
 
 class ScriptedCardScenario : public ::testing::TestWithParam<Scenarios::NamedScenario>
@@ -845,6 +889,7 @@ TEST_P(ScriptedCardScenario, ReadingTheCardSpendsNothing)
     for (std::size_t i = 0; i < s.plugins.size(); ++i) {
         (void)s.plugin(i).readCertificates(*s.session);
         (void)s.plugin(i).readKeys(*s.session);
+        (void)s.plugin(i).readKeyUse(*s.session, s.key);
         (void)s.plugin(i).getPINList(*s.session);
     }
 

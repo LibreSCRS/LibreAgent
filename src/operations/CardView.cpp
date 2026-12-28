@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include "operations/CardView.h"
 
+#include "operations/PinMutationSteps.h" // holderNameOf
 #include "util/Sha256Hex.h"
 
 #include <LibreSCRS/Agent/value/PinIdText.h>
@@ -14,6 +15,7 @@
 #include <set>
 #include <tuple>
 #include <utility>
+#include <variant>
 
 namespace LibreSCRS::Agent::Operations {
 
@@ -23,6 +25,7 @@ using LibreSCRS::Plugin::CertificateData;
 using LibreSCRS::Plugin::KeyData;
 using LibreSCRS::Plugin::KeyId;
 using LibreSCRS::Plugin::KeyProtection;
+using LibreSCRS::Plugin::KeyUse;
 using LibreSCRS::Plugin::PinId;
 using LibreSCRS::Plugin::PinRecovery;
 using LibreSCRS::Plugin::PinState;
@@ -114,11 +117,84 @@ namespace {
     return set;
 }
 
+// The key @p certificates name for the certificate @p der. Two keys named for
+// it are no answer.
+[[nodiscard]] std::expected<KeyId, KeyRefusal> keyNamedFor(const std::vector<CertificateData>& certificates,
+                                                           const std::vector<std::uint8_t>& der)
+{
+    std::expected<KeyId, KeyRefusal> named = std::unexpected(KeyRefusal::NotFound);
+    for (const auto& certificate : certificates) {
+        if (certificate.derBytes != der || !LibreSCRS::Plugin::offersKey(certificate.pairing) || !certificate.key) {
+            continue;
+        }
+        if (named && *named != *certificate.key) {
+            return std::unexpected(KeyRefusal::Ambiguous);
+        }
+        named = *certificate.key;
+    }
+    return named;
+}
+
+// The key of @p selector, when @p certificates offer it and it can be judged
+// without the others.
+[[nodiscard]] std::optional<KeyId> keyToReadAlone(const std::vector<CertificateData>& certificates,
+                                                  const KeySelector& selector)
+{
+    std::optional<KeyId> key;
+    if (const auto* certId = std::get_if<CertId>(&selector)) {
+        const auto asked = std::ranges::find(certificates, certId->hex, [](const CertificateData& certificate) {
+            return sha256Hex(certificate.derBytes);
+        });
+        if (asked != certificates.end()) {
+            if (const auto named = keyNamedFor(certificates, asked->derBytes)) {
+                key = *named;
+            }
+        }
+    } else {
+        key = std::get<KeyId>(selector);
+    }
+    if (!key) {
+        return std::nullopt;
+    }
+    // A dialog names the holder by the first certificate that offers the key,
+    // whichever one the operation named. Without a name there it takes one from
+    // another key under the same PIN, which only the listings give.
+    const auto offering = std::ranges::find_if(certificates, [&](const CertificateData& certificate) {
+        const auto named = keyNamedFor(certificates, certificate.derBytes);
+        return named && *named == *key;
+    });
+    if (offering == certificates.end() || holderNameOf(*offering).empty()) {
+        return std::nullopt;
+    }
+    return key;
+}
+
+// Whether @p use shows the key @p asked ready: nothing stands between the
+// holder and the operation but the PIN. Every other state is judged on the
+// listings, which carry what a step or a notice needs.
+[[nodiscard]] bool showsReady(const KeyUse& use, const KeyId& asked)
+{
+    if (use.key.id != asked || use.key.activationPending) {
+        return false;
+    }
+    switch (use.key.protection) {
+    case KeyProtection::None:
+        return true;
+    case KeyProtection::Pin:
+        return use.pin && use.key.pin == use.pin->id && use.pin->state == PinState::Operational &&
+               use.pin->retriesLeft.has_value();
+    case KeyProtection::Unknown:
+        break;
+    }
+    return false;
+}
+
 } // namespace
 
 std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSession& session,
                                                 const CandidateList& candidates, CardViewPurpose purpose,
-                                                const LibreSCRS::CancelToken& token)
+                                                const LibreSCRS::CancelToken& token,
+                                                const std::optional<KeySelector>& onlyKey)
 {
     const CandidateList set = askedSet(candidates);
 
@@ -175,6 +251,21 @@ std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSessio
             }
             if (list == primary) {
                 primaryHasData = !empty;
+                // An answer that does not show the key ready is dropped, and
+                // the lists follow for the certificates read above: a second
+                // read of those could raise a second window for the channel.
+                const auto alone = onlyKey ? keyToReadAlone(view.certificates, *onlyKey) : std::nullopt;
+                if (alone && !token.isCancelled()) {
+                    auto use =
+                        guarded(*candidate, "readKeyUse", [&] { return candidate->readKeyUse(session, *alone); });
+                    if (use && showsReady(*use, *alone)) {
+                        view.keys.push_back(std::move(use->key));
+                        if (use->pin) {
+                            view.pins.push_back(std::move(*use->pin));
+                        }
+                        break;
+                    }
+                }
             }
         }
         const bool hasData = !view.certificates.empty() || !view.keys.empty() || !view.pins.empty();
@@ -424,27 +515,11 @@ void CardView::resolveCertificates()
             entry.certId = sha256Hex(certificate.derBytes);
             entry.listIndex = m_certificates.size();
 
-            // The key the view names for the certificate; two keys named for
-            // it are no answer.
-            std::optional<KeyId> key;
-            bool twoKeys = false;
-            for (const auto& other : listView->certificates) {
-                if (other.derBytes != certificate.derBytes || !LibreSCRS::Plugin::offersKey(other.pairing) ||
-                    !other.key) {
-                    continue;
-                }
-                if (key && *key != *other.key) {
-                    twoKeys = true;
-                }
-                key = key ? key : other.key;
-            }
-            if (twoKeys) {
-                key.reset();
-            }
+            const auto key = keyNamedFor(listView->certificates, certificate.derBytes);
             const auto described = key ? m_keyTable.find(*key) : m_keyTable.end();
-            if (twoKeys) {
-                entry.key = std::unexpected(KeyRefusal::Ambiguous);
-            } else if (!key || described == m_keyTable.end()) {
+            if (!key) {
+                entry.key = std::unexpected(key.error());
+            } else if (described == m_keyTable.end()) {
                 entry.key = std::unexpected(KeyRefusal::NotFound);
             } else if (!described->second.agreed) {
                 entry.key = std::unexpected(KeyRefusal::Ambiguous);

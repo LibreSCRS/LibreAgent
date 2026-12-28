@@ -242,6 +242,27 @@ TEST(RawSignSecondDefence, FailedVerificationOnALeaseIsNotRetried)
     EXPECT_EQ(run.s.card->pin(run.s.pin).retriesLeft, run.s.card->pin(run.s.pin).retriesMax);
 }
 
+// Another application blocks the PIN between two signatures of one lease. The
+// lease saves the holder a prompt, never the card a question: the second
+// signature is refused with nothing presented.
+TEST(RawSignSecondDefence, APinBlockedBetweenTwoSignaturesOfALeaseIsSeen)
+{
+    SigningRun run{S::blockedPinNoRecovery()};
+    run.s.card->pin(run.s.pin).retriesLeft = run.s.card->pin(run.s.pin).retriesMax;
+    ASSERT_EQ(run.sign(Mechanism::EcdsaSign, kDigest).outcome, RawCryptoFlow::Outcome::Ok);
+    ASSERT_EQ(run.sign(Mechanism::EcdsaSign, kDigest).outcome, RawCryptoFlow::Outcome::Ok);
+    ASSERT_TRUE(run.lease.contains(run.keyPinId()));
+    ASSERT_EQ(run.s.card->log.count(CardEntry::ReadKeyUse), 2U) << "read before each, the lease notwithstanding";
+    ASSERT_EQ(run.s.card->log.count(CardEntry::GetPinList), 0U);
+
+    run.s.card->pin(run.s.pin).retriesLeft = 0;
+    const auto result = run.sign(Mechanism::EcdsaSign, kDigest);
+
+    EXPECT_EQ(result.outcome, RawCryptoFlow::Outcome::AuthFailed);
+    EXPECT_EQ(run.signCalls(), 2U);
+    EXPECT_EQ(run.prompter.pinCalls, 1) << "asked once, before the first";
+}
+
 // The key the signature is checked with is the key the request named: a
 // record whose public key is another key's is refused even when the
 // signature verifies under that public key.

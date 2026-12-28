@@ -131,12 +131,6 @@ bool protects(const StepPin& pin, const StepKey& key)
            std::ranges::find(pin.record.protects, key.record.id) != pin.record.protects.end();
 }
 
-std::string holderNameOf(const LibreSCRS::Plugin::CertificateData& certificate)
-{
-    const auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(certificate.derBytes);
-    return parsed ? parsed->subject().commonName() : std::string{};
-}
-
 std::string labelOf(const LibreSCRS::Plugin::KeyData& key, const LibreSCRS::Plugin::CertificateData* certificate)
 {
     if (!key.label.empty()) {
@@ -149,6 +143,12 @@ std::string labelOf(const LibreSCRS::Plugin::KeyData& key, const LibreSCRS::Plug
 }
 
 } // namespace
+
+std::string holderNameOf(const LibreSCRS::Plugin::CertificateData& certificate)
+{
+    const auto parsed = LibreSCRS::Certificate::ParsedCertificate::fromDer(certificate.derBytes);
+    return parsed ? parsed->subject().commonName() : std::string{};
+}
 
 std::optional<std::uint32_t> promptCount(const std::optional<int>& value)
 {

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
 #include <LibreSCRS/Agent/operations/CardPluginRouting.h> // CandidateList
-#include <LibreSCRS/Agent/operations/Seams.h>             // SignOutcome
+#include <LibreSCRS/Agent/operations/Seams.h>             // SignOutcome, KeySelector
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/KeyData.h>
@@ -305,10 +305,19 @@ private:
 // wrapping the commands is the session's work, and a channel that comes up or
 // fails in a read changes nothing about what is asked after it.
 //
+// @p onlyKey, given for KeyUse, is the key of the operation. Once the card's
+// view has listed its certificates, it is asked for that key and its PIN alone
+// (CardPlugin::readKeyUse), and its keys and PINs are listed only when that
+// does not show the key ready for use: the key active, and its PIN operational
+// with its tries read or no PIN at all. A state that calls for a step or a
+// notice is judged on the listings. So is a key whose certificate names no
+// holder: the dialog then takes the name from another key under the same PIN.
+//
 // A cancelled @p token ends the read between two plugin calls; the view then
 // holds what was read, and the caller asks the token before it uses it.
 [[nodiscard]] std::shared_ptr<const CardView> resolveCardView(LibreSCRS::SmartCard::CardSession& session,
                                                               const CandidateList& candidates, CardViewPurpose purpose,
-                                                              const LibreSCRS::CancelToken& token);
+                                                              const LibreSCRS::CancelToken& token,
+                                                              const std::optional<KeySelector>& onlyKey = {});
 
 } // namespace LibreSCRS::Agent::Operations

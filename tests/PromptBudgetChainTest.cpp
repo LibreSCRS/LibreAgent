@@ -367,13 +367,16 @@ public:
                                          LibreSCRS::Auth::CredentialProvider credentials,
                                          LibreSCRS::CancelToken token) override
     {
-        if (session && !session->carriesSecureMessaging()) {
-            (void)credentials(channelKind == LibreSCRS::Auth::PaceSecretKind::Mrz ? mrzRequirement()
-                                                                                  : canRequirement());
-            LibreSCRS::SmartCard::Testing::installStandInChannel(
-                *session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
-        }
+        raiseTheChannel(session, credentials);
         return resolved.read(session, candidates, std::move(credentials), std::move(token));
+    }
+    std::shared_ptr<const CardView> readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                                  const CandidateList& candidates,
+                                                  LibreSCRS::Auth::CredentialProvider credentials,
+                                                  LibreSCRS::CancelToken token, const KeySelector& key) override
+    {
+        raiseTheChannel(session, credentials);
+        return resolved.readForKeyUse(session, candidates, std::move(credentials), std::move(token), key);
     }
     std::shared_ptr<const CardView> readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
                                                               const CandidateList&, LibreSCRS::Auth::CredentialProvider,
@@ -388,6 +391,18 @@ public:
                          LibreSCRS::CancelToken token) override
     {
         return resolved.readForPinManagement(session, candidates, std::move(credentials), std::move(token));
+    }
+
+private:
+    void raiseTheChannel(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                         const LibreSCRS::Auth::CredentialProvider& credentials) const
+    {
+        if (session && !session->carriesSecureMessaging()) {
+            (void)credentials(channelKind == LibreSCRS::Auth::PaceSecretKind::Mrz ? mrzRequirement()
+                                                                                  : canRequirement());
+            LibreSCRS::SmartCard::Testing::installStandInChannel(
+                *session, LibreSCRS::SmartCard::Testing::StandInChannel::LiveSecureMessaging);
+        }
     }
 };
 
@@ -511,6 +526,13 @@ public:
                                          LibreSCRS::CancelToken token) override
     {
         return resolved.read(session, candidates, std::move(credentials), std::move(token));
+    }
+    std::shared_ptr<const CardView> readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                                  const CandidateList& candidates,
+                                                  LibreSCRS::Auth::CredentialProvider credentials,
+                                                  LibreSCRS::CancelToken token, const KeySelector& key) override
+    {
+        return resolved.readForKeyUse(session, candidates, std::move(credentials), std::move(token), key);
     }
     std::shared_ptr<const CardView> readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&,
                                                               const CandidateList&, LibreSCRS::Auth::CredentialProvider,

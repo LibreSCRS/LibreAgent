@@ -762,6 +762,16 @@ Three targets ship, each independently usable:
   them unpublished. A certificate the read did not return still goes to the
   card as before.
 
+- **Before a signature the card is asked about one key, not about all.** A
+  signature, a batch and a raw PKCS#11 operation read the state of every key
+  and every PIN of the card first, before each signature and under a login as
+  well. They now read the key they use and its PIN
+  (`CardPlugin::readKeyUse`), as fresh as before, which makes the wait before
+  the PIN dialog and each signature of a login shorter on a card whose plugin
+  offers that read. When it does not show the key ready for use, the whole
+  card is read as before, in the same pass, so every step and every notice
+  stays what it was.
+
 - **Raw signature and decryption requests carry a required `mech`**; the agent
   runs exactly that mechanism, and checks it against the key, the input's
   length and a key agreement's peer point. A mismatch is refused with

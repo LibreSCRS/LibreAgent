@@ -419,7 +419,8 @@ BatchSignFlow::Result BatchSignFlow::run()
 
         // Each signature is resolved against the card in the reader now, as
         // each was before; the signer is handed the key and reads no list.
-        const auto view = m_deps.cardViews.read(session, candidates, provider, m_deps.token);
+        const auto view =
+            m_deps.cardViews.readForKeyUse(session, candidates, provider, m_deps.token, CertId{m_deps.params.certId});
         SignOutcome outcome;
         // Set: the state of the PIN or of the key ended the batch before
         // this document's signature, with this code.

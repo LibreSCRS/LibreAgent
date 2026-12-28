@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace LibreSCRS::Agent::Operations {
@@ -22,6 +23,8 @@ class FakeCardViewSource final : public CardViewSource
 public:
     // One entry per read, in the order the flow asked for them.
     std::vector<CardViewPurpose> reads;
+    // A key named for its use is not taken up: every read lists the whole card.
+    bool alwaysListsEverything = false;
     // Called after each read with the view it gave.
     std::function<void(const CardView&)> onRead;
 
@@ -31,6 +34,15 @@ public:
                                          LibreSCRS::CancelToken token) override
     {
         return resolve(session, candidates, CardViewPurpose::KeyUse, token);
+    }
+
+    std::shared_ptr<const CardView> readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                                  const CandidateList& candidates,
+                                                  LibreSCRS::Auth::CredentialProvider /*credentials*/,
+                                                  LibreSCRS::CancelToken token, const KeySelector& key) override
+    {
+        return resolve(session, candidates, CardViewPurpose::KeyUse, token,
+                       alwaysListsEverything ? std::nullopt : std::optional{key});
     }
 
     std::shared_ptr<const CardView>
@@ -61,11 +73,12 @@ public:
 private:
     std::shared_ptr<const CardView> resolve(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                                             const CandidateList& candidates, CardViewPurpose purpose,
-                                            const LibreSCRS::CancelToken& token)
+                                            const LibreSCRS::CancelToken& token,
+                                            const std::optional<KeySelector>& onlyKey = {})
     {
         reads.push_back(purpose);
         auto view = session
-                        ? resolveCardView(*session, candidates, purpose, token)
+                        ? resolveCardView(*session, candidates, purpose, token, onlyKey)
                         : std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
         if (onRead) {
             onRead(*view);

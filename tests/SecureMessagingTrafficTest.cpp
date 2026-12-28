@@ -10,7 +10,11 @@
 // what the card is left with have to be the same.
 //
 // A fault that spoils both runs alike would pass that comparison, so the calls
-// of each flow are also held to a written list (the last part of this file).
+// of each flow are also held to a written list.
+//
+// The last part holds the operations with a key to the same standard for the
+// short read of that key: the client and the holder are told what they would
+// be told were the whole card listed.
 //
 // Every flow runs through production code: the card view, the preparation
 // before the PIN, the steps, the signer and its engine, the raw operations.
@@ -49,9 +53,13 @@
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Secure/String.h>
+#include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include <gtest/gtest.h>
+
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -89,6 +97,7 @@ enum class Flow : std::uint8_t {
     Batch,
     RawSign,
     RawDerive,
+    RawDecrypt,
     PinList,
     ChangePin,
     UnblockPin,
@@ -114,6 +123,7 @@ constexpr NamedFlow kEveryFlow[] = {
     {"batch", Flow::Batch},
     {"rawSign", Flow::RawSign},
     {"rawDerive", Flow::RawDerive},
+    {"rawDecrypt", Flow::RawDecrypt},
     {"pinList", Flow::PinList},
     {"changePin", Flow::ChangePin},
     {"unblockPin", Flow::UnblockPin},
@@ -152,6 +162,9 @@ std::string told(std::string_view form, const PromptOptions& o)
 class Holder final : public PrompterClientBase
 {
 public:
+    // What a window for a channel secret ends with.
+    PromptStatus channelWindow = PromptStatus::Error;
+    int channelWindows = 0;
     std::vector<std::string> log;
     std::string pin{Scenarios::kPinValue};
 
@@ -181,12 +194,14 @@ public:
     PromptResult requestCan(const PromptOptions& options) override
     {
         log.push_back(told("can", options));
-        return {PromptStatus::Error, std::nullopt, "no access number here"};
+        ++channelWindows;
+        return {channelWindow, std::nullopt, "no access number here"};
     }
     PromptResult requestMrz(const PromptOptions& options) override
     {
         log.push_back(told("mrz", options));
-        return {PromptStatus::Error, std::nullopt, "no MRZ here"};
+        ++channelWindows;
+        return {channelWindow, std::nullopt, "no MRZ here"};
     }
 };
 
@@ -220,6 +235,61 @@ std::unique_ptr<CardSessionHolder> holderOver(const CardScenario& card)
 std::vector<std::uint8_t> peerPoint()
 {
     return LibreSCRS::Agent::Test::encodedPublicPoint(LibreSCRS::Agent::Test::ecKey("P-256").get());
+}
+
+// A block the RSA key decrypts; a block of no meaning for a key of the other
+// family, which refuses it before the card.
+std::vector<std::uint8_t> encryptedTo(const TestKey& key)
+{
+    const std::vector<std::uint8_t> message{'s', 'e', 'c', 'r', 'e', 't'};
+    std::vector<std::uint8_t> block(256);
+    if (key.algorithm != TestKeyAlgorithm::Rsa2048) {
+        return block;
+    }
+    const std::unique_ptr<EVP_PKEY_CTX, void (*)(EVP_PKEY_CTX*)> ctx{EVP_PKEY_CTX_new(key.pkey.get(), nullptr),
+                                                                     &EVP_PKEY_CTX_free};
+    std::size_t length = block.size();
+    EXPECT_TRUE(ctx && EVP_PKEY_encrypt_init(ctx.get()) > 0 &&
+                EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING) > 0 &&
+                EVP_PKEY_encrypt(ctx.get(), block.data(), &length, message.data(), message.size()) > 0);
+    return block;
+}
+
+// --- cards the shared table does not have ----------------------------------------
+
+// A decryption needs a certificate whose key usage permits it.
+CardScenario rsaKeyThatDecrypts()
+{
+    CardScenario s = Scenarios::operationalPinActiveRsaKey();
+    auto& certificate = s.card->certificates.front();
+    certificate.derBytes =
+        certificateOver(s.card->key(s.key).material, "Signature key", "critical,digitalSignature,keyEncipherment");
+    s.certificate = certificate.derBytes;
+    return s;
+}
+
+// The key's certificate names no holder; the certificate of another key under
+// the same PIN does, and the dialog shows that name.
+CardScenario anotherKeysCertificateNamesTheHolder()
+{
+    CardScenario s = Scenarios::Detail::signingCard();
+    Scenarios::Detail::addSecondKey(s, {0x02}, s.pin);
+    auto& certificate = s.card->certificates.front();
+    certificate.derBytes = certificateOver(s.card->key(s.key).material, "");
+    s.certificate = certificate.derBytes;
+    return s;
+}
+
+// Two certificates of one key; the operation names the second. A dialog goes
+// by the first, which names no holder.
+CardScenario secondCertificateOfTheKeyNamesTheHolder()
+{
+    CardScenario s = anotherKeysCertificateNamesTheHolder();
+    auto second = s.card->certificates.front();
+    second.derBytes = certificateOver(s.card->key(s.key).material, "Another holder");
+    s.certificate = second.derBytes;
+    s.card->certificates.push_back(std::move(second));
+    return s;
 }
 
 template <typename Result>
@@ -290,9 +360,11 @@ public:
         case Flow::Batch:
             return batch();
         case Flow::RawSign:
-            return raw(Mechanism::EcdsaSign, std::vector<std::uint8_t>(32, 0x5A));
+            return rawSign(std::vector<std::uint8_t>(32, 0x5A));
         case Flow::RawDerive:
             return raw(Mechanism::EcdhDerive, peerPoint());
+        case Flow::RawDecrypt:
+            return raw(Mechanism::RsaPkcs1Decrypt, encryptedTo(card.card->key(card.key).material));
         case Flow::PinList:
             return pinList();
         case Flow::ChangePin:
@@ -402,6 +474,14 @@ private:
         return told(flow.run());
     }
 
+    // By the mechanism of the key's family.
+    std::string rawSign(const std::vector<std::uint8_t>& digest)
+    {
+        return card.card->key(card.key).material.algorithm == TestKeyAlgorithm::Rsa2048
+                   ? raw(Mechanism::RsaPkcs1Sign, Scenarios::sha256DigestInfo(digest))
+                   : raw(Mechanism::EcdsaSign, digest);
+    }
+
     std::string raw(Mechanism mechanism, const std::vector<std::uint8_t>& input)
     {
         RawCryptoFlowDeps deps{
@@ -432,7 +512,7 @@ private:
         };
         bindLmRawCrypto(deps);
         RawCryptoFlow flow{std::move(deps)};
-        const auto result = mechanism == Mechanism::EcdhDerive ? flow.runDerive(input) : flow.runSign(mechanism, input);
+        const auto result = flow.run(mechanism, input);
         return "outcome " + std::to_string(static_cast<int>(result.outcome)) + " " + result.msgFallback;
     }
 
@@ -552,7 +632,8 @@ struct Way
 
 [[nodiscard]] bool isRead(CardEntry entry)
 {
-    return entry == CardEntry::ReadCertificates || entry == CardEntry::ReadKeys || entry == CardEntry::GetPinList;
+    return entry == CardEntry::ReadCertificates || entry == CardEntry::ReadKeys || entry == CardEntry::ReadKeyUse ||
+           entry == CardEntry::GetPinList;
 }
 
 // The first call of the kind @p in says raises the channel, whichever plugin
@@ -600,19 +681,15 @@ constexpr Way kEveryWay[] = {
 
 // --- what is compared ---------------------------------------------------------------
 
-// All a request left behind that anybody can see.
-std::string everythingAfter(Rig& rig, Flow flow)
+// What the client and the holder were told, and the card after it.
+std::string outcomeOf(Rig& rig, Flow flow)
 {
     std::ostringstream out;
-    out << "client: " << rig.run(flow) << "\ncalls:\n" << describe(rig.card.card->log.calls()) << "dialogs:\n";
+    out << "client: " << rig.run(flow) << "\ndialogs:\n";
     for (const auto& dialog : rig.prompter.log) {
         out << dialog << "\n";
     }
-    out << "reads:";
-    for (const auto purpose : rig.cardViews.reads) {
-        out << " " << static_cast<int>(purpose);
-    }
-    out << "\ncard:";
+    out << "card:";
     const auto counters = rig.card.card->counters();
     for (const auto& pin : counters.pins) {
         out << " [" << describe(pin.pin) << " state=" << static_cast<int>(pin.state) << " tries=" << pin.retriesLeft
@@ -622,6 +699,16 @@ std::string everythingAfter(Rig& rig, Flow flow)
         out << " pending=" << pending;
     }
     return out.str();
+}
+
+// All a request left behind that anybody can see.
+std::string everythingAfter(Rig& rig, Flow flow)
+{
+    std::string out = outcomeOf(rig, flow) + "\ncalls:\n" + describe(rig.card.card->log.calls()) + "reads:";
+    for (const auto purpose : rig.cardViews.reads) {
+        out += " " + std::to_string(static_cast<int>(purpose));
+    }
+    return out;
 }
 
 // Every card of the table that does not come with a channel of its own.
@@ -680,6 +767,8 @@ std::string written(const CardScenario& card)
             return 'C';
         case CardEntry::ReadKeys:
             return 'K';
+        case CardEntry::ReadKeyUse:
+            return 'Q';
         case CardEntry::GetPinList:
             return 'P';
         case CardEntry::ChangePin:
@@ -729,35 +818,41 @@ CardScenario oneActivePlugin()
     return Scenarios::operationalPinActiveKey();
 }
 
-// A use of a key reads certificates, keys, PINs; the management of a PIN reads
-// PINs, certificates, keys; a listing of certificates reads no PIN. A client
-// lists before it asks for a change, and every step is followed by one read. A
-// PIN a step changed is forgotten by every plugin of the card, and every
-// document of a batch is signed on a read of its own.
+// A use of a key reads the certificates and then that key with its PIN alone;
+// the keys and the PINs are listed when that does not show the key ready, and
+// after a step. The management of a PIN reads PINs, certificates, keys; a
+// listing of certificates reads no PIN. A client lists before it asks for a
+// change, and every step is followed by one read. A PIN a step changed is
+// forgotten by every plugin of the card, and every document of a batch is
+// signed on a read of its own.
 constexpr WrittenFlow kWritten[] = {
     {"one plugin, CertificateList", &oneActivePlugin, Flow::CertificateList, "1C 1K"},
-    {"one plugin, Sign", &oneActivePlugin, Flow::Sign, "1C 1K 1P 1D 1S"},
-    {"one plugin, Batch", &oneActivePlugin, Flow::Batch, "1C 1K 1P 1D 1S 1C 1K 1P 1D 1S"},
-    {"one plugin, RawSign", &oneActivePlugin, Flow::RawSign, "1C 1K 1P 1D 1S"},
-    {"one plugin, RawDerive", &oneActivePlugin, Flow::RawDerive, "1C 1K 1P 1D 1X"},
+    {"one plugin, Sign", &oneActivePlugin, Flow::Sign, "1C 1Q 1D 1S"},
+    {"one plugin, Batch", &oneActivePlugin, Flow::Batch, "1C 1Q 1D 1S 1C 1Q 1D 1S"},
+    {"one plugin, RawSign", &oneActivePlugin, Flow::RawSign, "1C 1Q 1D 1S"},
+    {"one plugin, RawDerive", &oneActivePlugin, Flow::RawDerive, "1C 1Q 1D 1X"},
+    {"one RSA key, Sign", &Scenarios::operationalPinActiveRsaKey, Flow::Sign, "1C 1Q 1D 1S"},
+    {"one RSA key, RawSign", &Scenarios::operationalPinActiveRsaKey, Flow::RawSign, "1C 1Q 1D 1S"},
+    {"one RSA key, RawDecrypt", &rsaKeyThatDecrypts, Flow::RawDecrypt, "1C 1Q 1D 1X"},
+    {"a key without a PIN, RawSign", &Scenarios::keyWithoutPin, Flow::RawSign, "1C 1Q 1S"},
     {"one plugin, PinList", &oneActivePlugin, Flow::PinList, "1P 1C 1K"},
     {"one plugin, ChangePin", &oneActivePlugin, Flow::ChangePin, "1P 1C 1K 1P 1C 1K 1H 1e 1P 1C 1K"},
     {"two plugins, CertificateList", &Scenarios::twoPluginsAgree, Flow::CertificateList, "1C 1K"},
-    {"two plugins, Sign", &Scenarios::twoPluginsAgree, Flow::Sign, "1C 1K 1P 1D 1S"},
-    {"two plugins, Batch", &Scenarios::twoPluginsAgree, Flow::Batch, "1C 1K 1P 1D 1S 1C 1K 1P 1D 1S"},
-    {"two plugins, RawSign", &Scenarios::twoPluginsAgree, Flow::RawSign, "1C 1K 1P 1D 1S"},
-    {"two plugins, RawDerive", &Scenarios::twoPluginsAgree, Flow::RawDerive, "1C 1K 1P 1D 1X"},
+    {"two plugins, Sign", &Scenarios::twoPluginsAgree, Flow::Sign, "1C 1Q 1D 1S"},
+    {"two plugins, Batch", &Scenarios::twoPluginsAgree, Flow::Batch, "1C 1Q 1D 1S 1C 1Q 1D 1S"},
+    {"two plugins, RawSign", &Scenarios::twoPluginsAgree, Flow::RawSign, "1C 1Q 1D 1S"},
+    {"two plugins, RawDerive", &Scenarios::twoPluginsAgree, Flow::RawDerive, "1C 1Q 1D 1X"},
     {"two plugins, PinList", &Scenarios::twoPluginsAgree, Flow::PinList, "1P 1C 1K"},
     {"two plugins, ChangePin", &Scenarios::twoPluginsAgree, Flow::ChangePin, "1P 1C 1K 1P 1C 1K 1H 1e 2e 1P 1C 1K"},
     {"an unblock", &Scenarios::blockedPinHolderRecoveryResetOnly, Flow::UnblockPin, "1P 1C 1K 1P 1C 1K 1U 1e 1P 1C 1K"},
     {"an unblock the second plugin knows", &Scenarios::onlyTheSecondPluginOffersTheUnblock, Flow::UnblockPin,
      "1P 1C 1K 2P 1P 1C 1K 2P 2U 1e 2e 1P 1C 1K"},
     {"a signature with a blocked PIN", &Scenarios::blockedPinHolderRecoveryResetOnly, Flow::Sign,
-     "1C 1K 1P 1U 1e 1C 1K 1P 1D 1S"},
+     "1C 1Q 1K 1P 1U 1e 1C 1K 1P 1D 1S"},
     {"a raw signature with a blocked PIN", &Scenarios::blockedPinHolderRecoveryResetOnly, Flow::RawSign,
-     "1C 1K 1P 1U 1e 1C 1K 1P 1D 1S"},
+     "1C 1Q 1K 1P 1U 1e 1C 1K 1P 1D 1S"},
     {"a signature the second plugin unblocks for", &Scenarios::onlyTheSecondPluginOffersTheUnblock, Flow::Sign,
-     "1C 1K 1P 2P 2U 1e 2e 1C 1K 1P 1D 1S"},
+     "1C 1Q 1K 1P 2P 2U 1e 2e 1C 1K 1P 1D 1S"},
     {"a transport PIN and its key", &Scenarios::transportPinKeyPendingActivatable, Flow::ActivatePinAndKey,
      "1P 1C 1K 1P 1C 1K 1T 1e 1A 1P 1C 1K"},
     {"a transport PIN alone", &Scenarios::transportPinActivatableKeyActive, Flow::ActivatePin,
@@ -765,7 +860,11 @@ constexpr WrittenFlow kWritten[] = {
     {"a key alone", &Scenarios::operationalPinKeyPendingActivatable, Flow::ActivateKey,
      "1P 1C 1K 1C 1K 1P 1A 1C 1K 1P"},
     {"a signature with a transport PIN", &Scenarios::transportPinKeyPendingActivatable, Flow::Sign,
-     "1C 1K 1P 1T 1e 1A 1C 1K 1P 1D 1S"},
+     "1C 1Q 1K 1P 1T 1e 1A 1C 1K 1P 1D 1S"},
+    {"a signature with a key that waits", &Scenarios::operationalPinKeyPendingNotActivatable, Flow::Sign,
+     "1C 1Q 1K 1P"},
+    {"a signature by a certificate without a name", &anotherKeysCertificateNamesTheHolder, Flow::Sign,
+     "1C 1K 1P 1D 1S"},
 };
 
 } // namespace
@@ -784,4 +883,75 @@ TEST(SecureMessagingTraffic, EveryFlowMakesTheCallsWrittenHere)
                 << written.name << ", " << (way < std::size(kEveryWay) ? kEveryWay[way].name : "no channel");
         }
     }
+}
+
+// --- the key read alone ------------------------------------------------------------------
+
+namespace {
+
+constexpr NamedFlow kKeyFlows[] = {
+    {"sign", Flow::Sign},           {"batch", Flow::Batch},           {"rawSign", Flow::RawSign},
+    {"rawDerive", Flow::RawDerive}, {"rawDecrypt", Flow::RawDecrypt},
+};
+
+class KeyReadAlone : public ::testing::TestWithParam<NamedFlow>
+{};
+
+INSTANTIATE_TEST_SUITE_P(EveryKeyFlow, KeyReadAlone, ::testing::ValuesIn(kKeyFlows),
+                         [](const ::testing::TestParamInfo<NamedFlow>& info) { return std::string{info.param.name}; });
+
+} // namespace
+
+// Every state of the table ends as it does when the whole card is listed: the
+// same answer, the same dialogs word for word, the same card after it. The
+// certificates are never read once more than there.
+TEST_P(KeyReadAlone, EndsAsWithTheWholeCardListed)
+{
+    auto cards = Scenarios::all();
+    cards.push_back({"rsaKeyThatDecrypts", &rsaKeyThatDecrypts});
+    cards.push_back({"anotherKeysCertificateNamesTheHolder", &anotherKeysCertificateNamesTheHolder});
+    cards.push_back({"secondCertificateOfTheKeyNamesTheHolder", &secondCertificateOfTheKeyNamesTheHolder});
+    std::size_t alone = 0;
+    for (const auto& scenario : cards) {
+        Rig whole{scenario.make()};
+        whole.cardViews.alwaysListsEverything = true;
+        ASSERT_TRUE(whole.engineReady());
+        const std::string expected = outcomeOf(whole, GetParam().flow);
+        ASSERT_EQ(whole.card.card->log.count(CardEntry::ReadKeyUse), 0U);
+
+        Rig rig{scenario.make()};
+        EXPECT_EQ(outcomeOf(rig, GetParam().flow), expected) << scenario.name;
+        for (const auto& plugin : rig.card.plugins) {
+            EXPECT_EQ(rig.card.card->log.count(plugin->pluginId(), CardEntry::ReadCertificates),
+                      whole.card.card->log.count(plugin->pluginId(), CardEntry::ReadCertificates))
+                << scenario.name << ", " << plugin->pluginId();
+        }
+        alone += rig.card.card->log.count(CardEntry::ReadKeys) == 0 ? 1U : 0U;
+    }
+    EXPECT_GE(alone, 20U) << "the cards whose key is ready are read without a listing";
+}
+
+// The certificate read asks for the channel secret and the holder closes the
+// window. The listing that follows a read of the key without an answer goes on
+// from those certificates: no second window.
+TEST_P(KeyReadAlone, AClosedChannelWindowIsNotRaisedAgain)
+{
+    CardScenario card =
+        GetParam().flow == Flow::RawDecrypt ? rsaKeyThatDecrypts() : Scenarios::operationalPinActiveKey();
+    card.plugin().script.onCall = [](CardEntry entry, LibreSCRS::SmartCard::CardSession& session) {
+        if (entry == CardEntry::ReadCertificates) {
+            (void)session.activateChannelWithSm(LibreSCRS::SmartCard::AppletAid{0xA0, 0x00, 0x00, 0x02, 0x47},
+                                                LibreSCRS::SmartCard::BacRequest{}, LibreSCRS::CancelToken{});
+        }
+    };
+    card.plugin().script.keyUseView = [](LibreSCRS::Plugin::KeyUse&) { return false; };
+    Rig rig{std::move(card)};
+    rig.prompter.channelWindow = PromptStatus::Cancelled;
+
+    static_cast<void>(rig.run(GetParam().flow));
+
+    EXPECT_EQ(rig.prompter.channelWindows, 1);
+    const std::size_t documents = GetParam().flow == Flow::Batch ? kBatchDocuments : 1U;
+    EXPECT_EQ(rig.card.card->log.count(CardEntry::ReadKeyUse), documents) << describe(rig.card.card->log.calls());
+    EXPECT_EQ(rig.card.card->log.count(CardEntry::ReadCertificates), documents) << describe(rig.card.card->log.calls());
 }

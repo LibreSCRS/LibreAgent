@@ -8,6 +8,7 @@
 #include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
+#include <LibreSCRS/Plugin/PluginTypes.h> // CertificateData
 #include <LibreSCRS/SmartCard/CardSession.h>
 
 #include <functional>
@@ -102,6 +103,9 @@ struct PinStepOutcome
 
 // The key @p key from @p view; none when no plugin of the view describes it.
 [[nodiscard]] std::optional<StepKey> stepKeyFrom(const CardView& view, const LibreSCRS::Plugin::KeyId& key);
+
+// The holder's name from @p certificate; empty when it names none.
+[[nodiscard]] std::string holderNameOf(const LibreSCRS::Plugin::CertificateData& certificate);
 
 // A count of the card's (tries, uses) as a dialog carries it; none for a
 // count the card did not give or gave below zero.

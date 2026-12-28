@@ -251,8 +251,9 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
     // read the operation then uses -- and a mechanism of the other family, an
     // input of the wrong length or a point off the key's curve is refused here.
     // No PIN prompt, no use of the key, and the lease stays as it was. The read
-    // is the same public one CertDer and PublicKey make; on a cold PACE channel
-    // it may need the CAN, which normally comes from the credential cache.
+    // is a public one, of that key and its PIN alone when the card shows them
+    // ready; on a cold PACE channel it may need the CAN, which normally comes
+    // from the credential cache.
     // No preflight wired is a refusal (CardError), like an unwired prompt gate.
     // What the check decided, and the key it passed.
     struct Checked
@@ -265,7 +266,7 @@ RawCryptoFlow::Result RawCryptoFlow::runOp(Op op, Mechanism mechanism, std::span
         if (!m_deps.preflight) {
             return {};
         }
-        const auto view = m_deps.cardViews.read(session, candidates, m_provider, m_deps.token);
+        const auto view = m_deps.cardViews.readForKeyUse(session, candidates, m_provider, m_deps.token, m_deps.key);
         // Every refusal of the resolution is "no such key" here: this reply
         // has no name for a key two plugins read differently.
         auto key = view ? view->resolveByKey(m_deps.key)

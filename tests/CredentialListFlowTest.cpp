@@ -77,6 +77,13 @@ public:
     {
         return readForPinManagement(session, candidates, std::move(credentials), std::move(token));
     }
+    std::shared_ptr<const CardView> readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                                  const CandidateList& candidates,
+                                                  LibreSCRS::Auth::CredentialProvider credentials,
+                                                  LibreSCRS::CancelToken token, const KeySelector&) override
+    {
+        return readForPinManagement(session, candidates, std::move(credentials), std::move(token));
+    }
     std::shared_ptr<const CardView>
     readForCertificateListing(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                               const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider credentials,

@@ -1329,6 +1329,17 @@ LmCardViewSource::read(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>&
     return resolveCardView(*session, candidates, CardViewPurpose::KeyUse, token);
 }
 
+std::shared_ptr<const CardView>
+LmCardViewSource::readForKeyUse(const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
+                                const CandidateList& candidates, LibreSCRS::Auth::CredentialProvider /*credentials*/,
+                                LibreSCRS::CancelToken token, const KeySelector& key)
+{
+    if (!session) {
+        return std::make_shared<const CardView>(std::vector<CardView::PluginView>{}, CardView::ReadFacts{});
+    }
+    return resolveCardView(*session, candidates, CardViewPurpose::KeyUse, token, key);
+}
+
 std::shared_ptr<const CardView> LmCardViewSource::readForCertificateListing(
     const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session, const CandidateList& candidates,
     LibreSCRS::Auth::CredentialProvider /*credentials*/, LibreSCRS::CancelToken token)

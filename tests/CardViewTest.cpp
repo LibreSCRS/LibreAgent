@@ -23,10 +23,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 using namespace LibreSCRS::Agent;
@@ -1494,4 +1497,186 @@ TEST(CardView, NullCandidateIsPassedOver)
     const auto view = resolveCardView(*s.session, candidates, CardViewPurpose::KeyUse, LibreSCRS::CancelToken{});
 
     EXPECT_TRUE(view->resolveByCert(idOf(s.certificate)).has_value());
+}
+
+// --- one key and its PIN, read alone ---------------------------------------------
+
+namespace {
+
+std::shared_ptr<const CardView> readForKey(const CardScenario& s, const KeySelector& key,
+                                           const LibreSCRS::CancelToken& token = {})
+{
+    return resolveCardView(*s.session, s.candidates(), CardViewPurpose::KeyUse, token, key);
+}
+
+const std::vector<CardEntry> kKeyAlone{CardEntry::ReadCertificates, CardEntry::ReadKeyUse};
+const std::vector<CardEntry> kKeyThenLists{CardEntry::ReadCertificates, CardEntry::ReadKeyUse, CardEntry::ReadKeys,
+                                           CardEntry::GetPinList};
+const std::vector<CardEntry> kListsOnly{CardEntry::ReadCertificates, CardEntry::ReadKeys, CardEntry::GetPinList};
+
+// The key @p key in @p view, whichever way it was named.
+std::expected<ResolvedKey, KeyRefusal> resolvedIn(const CardView& view, const KeySelector& key)
+{
+    if (const auto* certificate = std::get_if<CertId>(&key)) {
+        return view.resolveByCert(certificate->hex);
+    }
+    return view.resolveByKey(std::get<LibreSCRS::Plugin::KeyId>(key));
+}
+
+} // namespace
+
+TEST(CardViewKeyAlone, AReadyKeyIsReadWithoutAListing)
+{
+    for (const auto make : {&Scenarios::userPinAndSignPinKeys, &Scenarios::twoKeysSharingCardId,
+                            &Scenarios::operationalPinActiveRsaKey, &Scenarios::keyWithoutPin}) {
+        const auto s = make();
+        for (const KeySelector& key : {KeySelector{CertId{idOf(s.certificate)}}, KeySelector{s.key}}) {
+            s.card->log.clear();
+
+            const auto view = readForKey(s, key);
+
+            EXPECT_EQ(s.card->log.entries(), kKeyAlone) << describe(s.card->log.calls());
+            const auto resolved = resolvedIn(*view, key);
+            ASSERT_TRUE(resolved.has_value());
+            EXPECT_EQ(resolved->record, s.publishedKey(s.key));
+            EXPECT_EQ(resolved->certificate.derBytes, s.certificate);
+            EXPECT_EQ(resolved->cardCertificates.size(), s.card->certificates.size()) << "the chain is whole";
+            EXPECT_EQ(view->keys().size(), 1U);
+            ASSERT_EQ(view->pins().size(), resolved->record.pin ? 1U : 0U);
+            if (resolved->record.pin) {
+                const auto pin = view->pin(*resolved->record.pin);
+                ASSERT_TRUE(pin.has_value());
+                EXPECT_EQ(pin->record.retriesLeft, 3);
+                EXPECT_EQ(pin->record.minLength, 6U);
+                EXPECT_EQ(pin->record.maxLength, 8U);
+            }
+        }
+    }
+}
+
+// Named by its certificate or by its identity, a key resolves -- or is
+// refused, for the same reason -- as on the whole card, in every state.
+TEST(CardViewKeyAlone, EveryCardResolvesTheKeyAsItsListingDoes)
+{
+    for (const auto& scenario : Scenarios::all()) {
+        const auto s = scenario.make();
+        for (const KeySelector& key : {KeySelector{CertId{idOf(s.certificate)}}, KeySelector{s.key},
+                                       KeySelector{CertId{idOf(s.otherCertificate)}}, KeySelector{s.otherKey}}) {
+            SCOPED_TRACE(std::string{scenario.name} + ", selector " + std::to_string(key.index()));
+            const auto whole = resolvedIn(*readCard(s), key);
+            const auto alone = resolvedIn(*readForKey(s, key), key);
+
+            ASSERT_EQ(alone.has_value(), whole.has_value());
+            if (whole) {
+                EXPECT_EQ(alone->record, whole->record);
+                EXPECT_EQ(alone->plugin->pluginId(), whole->plugin->pluginId());
+            } else {
+                EXPECT_EQ(alone.error(), whole.error());
+            }
+        }
+    }
+}
+
+// An answer that does not show the key ready -- a PIN in another state,
+// without its tries, missing or another one, another key, one not activated
+// yet, a protection nobody knows, no answer at all -- decides nothing: the
+// plugin's lists do, read on from the certificates it has given.
+TEST(CardViewKeyAlone, AnAnswerThatDoesNotShowTheKeyReadyGivesWayToTheLists)
+{
+    using LibreSCRS::Plugin::KeyUse;
+    struct Case
+    {
+        const char* name;
+        bool (*answer)(KeyUse&);
+    };
+    const Case cases[] = {
+        {"none", [](KeyUse&) { return false; }},
+        {"blocked", [](KeyUse& u) { return u.pin->state = PinState::Blocked, true; }},
+        {"transport", [](KeyUse& u) { return u.pin->state = PinState::Transport, true; }},
+        {"needs a change", [](KeyUse& u) { return u.pin->state = PinState::NeedsChange, true; }},
+        {"unknown", [](KeyUse& u) { return u.pin->state = PinState::Unknown, true; }},
+        {"no tries", [](KeyUse& u) { return u.pin->retriesLeft.reset(), true; }},
+        {"no PIN", [](KeyUse& u) { return u.pin.reset(), true; }},
+        {"another PIN", [](KeyUse& u) { return u.pin->id.reference ^= 1U, true; }},
+        {"another key", [](KeyUse& u) { return u.key.id.bytes[0] ^= 1U, true; }},
+        {"key not activated", [](KeyUse& u) { return u.key.activationPending = true; }},
+        {"unknown protection", [](KeyUse& u) { return u.key.protection = KeyProtection::Unknown, true; }},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const auto s = Scenarios::operationalPinActiveKey();
+        s.plugin().script.keyUseView = c.answer;
+
+        const auto view = readForKey(s, s.key);
+
+        EXPECT_EQ(s.card->log.entries(), kKeyThenLists) << describe(s.card->log.calls());
+        ASSERT_TRUE(view->resolveByKey(s.key).has_value()) << "never a key that is not there";
+        const auto pin = view->pin(s.pin);
+        ASSERT_TRUE(pin.has_value());
+        EXPECT_EQ(pin->record, s.publishedPin(s.pin)) << "the listed record, whole";
+    }
+}
+
+TEST(CardViewKeyAlone, AReadOfTheKeyThatThrowsGivesWayToTheLists)
+{
+    const auto s = Scenarios::operationalPinActiveKey();
+    s.plugin().script.throwing.insert(CardEntry::ReadKeyUse);
+
+    EXPECT_TRUE(readForKey(s, s.key)->resolveByKey(s.key).has_value());
+    EXPECT_EQ(s.card->log.entries(), kKeyThenLists);
+}
+
+// Where the certificates name no key for the operation, or two, there is
+// nothing to ask about alone.
+TEST(CardViewKeyAlone, WithoutOneNamedKeyThePluginIsNotAskedForIt)
+{
+    const auto two = Scenarios::certificateListedUnderTwoKeys();
+    for (const KeySelector& key : {KeySelector{CertId{idOf(two.certificate)}}, KeySelector{two.key}}) {
+        two.card->log.clear();
+        const auto view = readForKey(two, key);
+        EXPECT_EQ(two.card->log.entries(), kListsOnly) << describe(two.card->log.calls());
+        EXPECT_FALSE(resolvedIn(*view, key).has_value());
+    }
+
+    const auto unoffered = Scenarios::keyWithoutCertificate();
+    EXPECT_FALSE(readForKey(unoffered, unoffered.otherKey)->resolveByKey(unoffered.otherKey).has_value());
+    EXPECT_EQ(unoffered.card->log.entries(), kListsOnly);
+
+    const auto mismatched = Scenarios::certificateWithMismatchedKey();
+    (void)readForKey(mismatched, CertId{idOf(mismatched.certificate)});
+    EXPECT_EQ(mismatched.card->log.entries(), kListsOnly);
+}
+
+// A plugin that lists no certificate is passed over with that one call, as in
+// the whole read; the key is asked of the one that lists them.
+TEST(CardViewKeyAlone, APluginWithoutCertificatesIsNotAskedForTheKey)
+{
+    const auto s = Scenarios::firstPluginListsNothing();
+
+    const auto view = readForKey(s, s.key);
+
+    EXPECT_EQ(s.card->log.entries(kFirst), std::vector{CardEntry::ReadCertificates});
+    EXPECT_EQ(s.card->log.entries(kSecond), kKeyAlone);
+    EXPECT_EQ(view->resolveByKey(s.key)->plugin->pluginId(), kSecond);
+}
+
+// The read ends between two calls, wherever the token is cancelled.
+TEST(CardViewKeyAlone, ACancelledReadAsksNothingMore)
+{
+    for (const auto& [during, calls] :
+         {std::pair{CardEntry::ReadCertificates, std::vector{CardEntry::ReadCertificates}},
+          std::pair{CardEntry::ReadKeyUse, kKeyAlone}}) {
+        const auto s = Scenarios::operationalPinActiveKey();
+        LibreSCRS::CancelSource source;
+        s.plugin().script.keyUseView = [](LibreSCRS::Plugin::KeyUse&) { return false; };
+        s.plugin().script.onCall = [&source, during](CardEntry entry, LibreSCRS::SmartCard::CardSession&) {
+            if (entry == during) {
+                source.requestCancel();
+            }
+        };
+
+        (void)readForKey(s, s.key, source.token());
+
+        EXPECT_EQ(s.card->log.entries(), calls) << describe(s.card->log.calls());
+    }
 }
