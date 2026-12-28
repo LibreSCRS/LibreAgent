@@ -583,6 +583,10 @@ CertSnapshot toCertSnapshot(const LibreSCRS::Plugin::CertificateData& cd,
                 withCriticalSuffix("Authority Key Identifier", extensionIsCritical(c, "2.5.29.35")),
                 toHex(*aki, ':', /*upper=*/true));
     }
+    // Said for every parsed certificate, "false" included: a client that finds
+    // no cell knows the agent gave no answer, not that the answer is no.
+    addText(certg, "qualifiedESignature", "Qualified for Electronic Signatures",
+            c.isQualifiedESignature() ? "true" : "false");
     snap.fields.push_back(std::move(certg));
 
     if (const auto bc = c.basicConstraints()) {

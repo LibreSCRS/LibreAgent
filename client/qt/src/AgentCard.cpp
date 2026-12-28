@@ -6,6 +6,7 @@
 #include <LibreSCRS/AgentClient/AgentCapabilities.h>
 
 #include "CapabilityTokens.h"
+#include "PropertyReread.h"
 #include "TokenMap.h"
 #include "TransportSeam.h"
 #include "dbus/ErrorNameMap.h" // transport-neutral short-name -> SeamError classification (see its file comment)
@@ -17,11 +18,6 @@ namespace LibreSCRS::AgentClient {
 
 namespace {
 Q_LOGGING_CATEGORY(lcAgentCard, "librescrs.agentclient.card")
-
-// A failed read after the first prime is asked again this many times while the
-// card still reads "resolving", after a wait that starts here and doubles.
-constexpr int kResolvingRereads = 3;
-constexpr int kResolvingRereadFirstWaitMs = 250;
 
 QString tokenString(std::string_view token)
 {
@@ -74,7 +70,7 @@ QVariantMap signOptionsMap(const SignOptions& options)
 // the card before this proxy subscribes to it, so the PropertiesChanged that
 // ends resolution can precede the match rule and never arrive; reading the
 // properties after subscribing catches it. A read that fails while the card
-// still reads "resolving" is asked again, kResolvingRereads times at most.
+// still reads "resolving" is asked again, detail::kRereads times at most.
 struct AgentCard::Private final : public PropertyListener
 {
     AgentCard* q;
@@ -190,7 +186,7 @@ struct AgentCard::Private final : public PropertyListener
             // Fetch failed or timed out — leave cached values. While the card
             // still reads "resolving", only a read may see the end.
             if (resolving && rereadsLeft > 0) {
-                const int wait = kResolvingRereadFirstWaitMs << (kResolvingRereads - rereadsLeft);
+                const int wait = detail::rereadWaitMs(rereadsLeft);
                 --rereadsLeft;
                 rereadTimer.start(wait);
             }
@@ -263,7 +259,7 @@ void AgentCard::primeFrom(const QVariantMap& card1Props)
         Q_EMIT resolutionEnded();
     }
     if (first && d->resolving) {
-        d->rereadsLeft = kResolvingRereads;
+        d->rereadsLeft = detail::kRereads;
         d->refreshAll(); // the end may have been sent before the subscription
     }
 }

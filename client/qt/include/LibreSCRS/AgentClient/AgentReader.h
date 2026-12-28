@@ -69,8 +69,10 @@ private:
 
     AgentReader(TransportSeam* transport, AgentClient* client, const QString& id, QObject* parent);
 
-    /// @brief Seed properties from a discovery snapshot map (avoids a
-    ///        round-trip when discovery already carried them).
+    /// @brief Seed properties from a discovery snapshot map. The FIRST prime
+    ///        also sends one asynchronous property read: the agent publishes
+    ///        before this proxy subscribes, so a PropertiesChanged that tells
+    ///        of a card can precede the subscription.
     void primeFrom(const QVariantMap& reader1Props);
 
     struct LIBRESCRS_AGENTCLIENT_NO_EXPORT Private;

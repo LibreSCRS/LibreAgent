@@ -6,7 +6,7 @@ CborRoundTripTest 14
 CddlVocabularyTest 17
 ClientCodecTest 103
 ClientQtAgentActivationTest 11
-ClientQtAgentCardTest 57
+ClientQtAgentCardTest 60
 ClientQtAgentDiscoveryTest 18
 ClientQtAgentOperationTest 19
 ClientQtAgentResultSignatureTest 8
@@ -34,7 +34,7 @@ ClientQtSocketIntegrationTest 62
 ClientQtSocketPathTest 2
 ClientQtSyncErrorTest 10
 ClientQtTokenMapTest 14
-ClientQtTransportParityTest 131
+ClientQtTransportParityTest 133
 ClientQtTypesTest 16
 FakeAgentWireShapeTest 9
 FdHarvestTest 5

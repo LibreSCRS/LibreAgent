@@ -1079,6 +1079,87 @@ TEST(AgentReader, InvalidatedFallbackDoesNotBlockAndRecoversOnceUnwedged)
         << "the post-unwedge refresh must fetch and apply the value";
 }
 
+namespace {
+// How many cardChanged(@p id) the client reported.
+[[nodiscard]] int cardChangedFor(const QSignalSpy& spy, const QString& id)
+{
+    return static_cast<int>(
+        std::count_if(spy.begin(), spy.end(), [&id](const QList<QVariant>& args) { return args.value(0) == id; }));
+}
+} // namespace
+
+// The agent announces a reader empty and tells the card in a PropertiesChanged of
+// its own. Sent before this client has subscribed to the reader, that one never
+// arrives; the read after the first prime finds the card.
+TEST(AgentReader, ACardToldBeforeTheSubscriptionIsStillSeen)
+{
+    FakeAgent::Config cfg;
+    cfg.hasCard = false;
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    QSignalSpy cardChangedSpy(client.get(), &AgentClient::cardChanged);
+
+    // All three run on the agent's thread while this one, which would subscribe,
+    // is blocked.
+    h.emitReaderArrivesEmpty();
+    const QString cardId = h.emitArrivedReaderCardAdded(Cap::Pki);
+    h.emitArrivedReaderHasCard();
+
+    ASSERT_TRUE(waitFor([&]() { return client->readers().size() == 2; }));
+    AgentReader* reader = client->readers().at(1);
+    EXPECT_TRUE(waitFor([&]() { return reader->hasCard(); })) << "the reader reads empty with a card in it";
+    EXPECT_EQ(reader->cardId(), cardId);
+    EXPECT_NE(reader->card(), nullptr);
+    EXPECT_EQ(cardChangedFor(cardChangedSpy, reader->id()), 1) << "the client must report the reader once";
+}
+
+// The read after the first prime mostly finds what discovery already said; that
+// is no change, and nobody is told of one.
+TEST(AgentReader, TheReadAfterThePrimeReportsOnlyAChange)
+{
+    FakeAgent::Config cfg;
+    cfg.capabilities = Cap::Pki;
+    cfg.wedgeReaderProperties = true;
+    Harness h(cfg);
+    h.scriptReaderGetAll(0, QVariantMap{{QStringLiteral("Name"), cfg.readerName},
+                                        {QStringLiteral("HasCard"), true},
+                                        {QStringLiteral("Card"), h.cardPath()}});
+
+    auto client = makeClient(h);
+    AgentReader* reader = client->reader(h.readerPath());
+    ASSERT_NE(reader, nullptr);
+    QSignalSpy changedSpy(reader, &AgentReader::changed);
+    ASSERT_TRUE(waitFor([&]() { return h.readerGetAllCallCount() == 1; }));
+
+    // Answered in turn: the reply to this second read comes after the first's.
+    h.scriptReaderGetAll(0, QVariantMap{{QStringLiteral("Model"), QStringLiteral("Second")}});
+    h.emitReaderPropertiesChanged({}, {QStringLiteral("Model")});
+    ASSERT_TRUE(waitFor([&]() { return reader->model() == QStringLiteral("Second"); }));
+    // The signal itself and what its read brought.
+    EXPECT_EQ(changedSpy.count(), 2) << "the read that changed nothing was reported";
+    EXPECT_EQ(h.readerGetAllCallCount(), 2);
+}
+
+// One lost read does not leave the reader reading empty until its next change.
+TEST(AgentReader, AFailedReadAfterThePrimeIsAskedAgain)
+{
+    FakeAgent::Config cfg;
+    cfg.hasCard = false;
+    cfg.wedgeReaderProperties = true; // the first read never answers and times out
+    Harness h(cfg);
+
+    auto client = makeClient(h);
+    AgentReader* reader = client->reader(h.readerPath());
+    ASSERT_NE(reader, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return h.readerGetAllCallCount() == 1; }));
+    h.scriptReaderGetAll(0, QVariantMap{{QStringLiteral("HasCard"), true}});
+
+    EXPECT_TRUE(waitFor([&]() { return reader->hasCard(); }, kDefaultCallTimeoutMs + 4000))
+        << "a failed read after the prime was never asked again";
+    EXPECT_EQ(h.readerGetAllCallCount(), 2) << "one failed read is followed by exactly one more";
+}
+
 TEST(AgentReader, TracksCardId)
 {
     FakeAgent::Config cfg;
@@ -1461,15 +1542,6 @@ TEST(AgentCard, ManagePinIgnoresActivateKeyOptionOutsideActivatePin)
     expectStarted(
         op, "activateKey is not applicable to Change; it must not be sent, so this mutation still starts normally");
 }
-
-namespace {
-// How many cardChanged(@p id) the client reported.
-[[nodiscard]] int cardChangedFor(const QSignalSpy& spy, const QString& id)
-{
-    return static_cast<int>(
-        std::count_if(spy.begin(), spy.end(), [&id](const QList<QVariant>& args) { return args.value(0) == id; }));
-}
-} // namespace
 
 // Resolution follows the agent: "resolving" while it recognises the card, then
 // "resolved" once PropertiesChanged says so.

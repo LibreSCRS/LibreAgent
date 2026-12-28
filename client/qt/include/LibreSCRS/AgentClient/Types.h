@@ -185,6 +185,15 @@ struct CertificateInfo
     ///        and the agent found exactly one that agrees, empty otherwise. A
     ///        caller names the certificate's key only when this is set.
     QByteArray keyIdentity;
+    /// @brief Whether the certificate is qualified for electronic signatures,
+    ///        as the agent read it from the certificate alone (its QCStatements
+    ///        and key usage). `std::nullopt` means NOT KNOWN: the agent
+    ///        predates the answer, or could not parse the certificate. Never
+    ///        render that as "not qualified".
+    ///
+    /// Not a trust verdict (that is `trust`): the issuer is not looked up on
+    /// any trusted list. See `keyUsageBits` for why this is typed.
+    std::optional<bool> qualifiedESignature;
     /// @brief Forward-compatible pass-through, as on every result struct, plus
     ///        one entry this type always carries.
     ///

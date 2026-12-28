@@ -5,14 +5,19 @@
 
 #include <LibreSCRS/AgentClient/AgentClient.h>
 
+#include "PropertyReread.h"
 #include "TransportSeam.h"
+
+#include <QTimer>
+
+#include <tuple>
 
 namespace LibreSCRS::AgentClient {
 
 // The lifted live-proxy property discipline, verbatim behind the seam:
 //   - NO ctor full fetch: AgentClient::addReader always calls primeFrom()
-//     right after construction with the full property map from discovery, so
-//     a cold-start fetch would be a redundant round-trip.
+//     right after construction with the full property map from discovery, and
+//     the first prime asks for the one read below.
 //   - The transport ships full new values in the `changed` map, so they apply
 //     directly — no per-property round-trips. Only a property the transport
 //     declared stale WITHOUT a value (`invalidated`) triggers the single
@@ -20,6 +25,12 @@ namespace LibreSCRS::AgentClient {
 //   - The generation counter keeps a stale in-flight fetch from clobbering
 //     newer state, and a fetch superseded by a direct apply re-issues itself
 //     so the invalidated property still converges.
+//   - ONE refresh after the first prime. The agent announces a reader empty and
+//     tells its card in a PropertiesChanged of its own, which can precede the
+//     D-Bus match rule and never arrive; reading the properties after
+//     subscribing catches it. Failed, it is asked again, detail::kRereads times
+//     at most. The socket delivers changes in order on one stream and would not
+//     need it; the read is harmless there.
 struct AgentReader::Private final : public PropertyListener
 {
     AgentReader* q;
@@ -42,14 +53,26 @@ struct AgentReader::Private final : public PropertyListener
     bool hasCard = false;
     QString cardId;
 
+    // primeFrom has run once: the first prime is the one that refreshes.
+    bool primed = false;
+    // Reads still allowed after a failed one, until one succeeds.
+    int rereadsLeft = 0;
+    QTimer rereadTimer;
+
     Private(AgentReader* owner, TransportSeam* t, AgentClient* c, QString objectId)
         : q(owner), transport(t), client(c), id(std::move(objectId))
-    {}
+    {
+        rereadTimer.setSingleShot(true);
+        QObject::connect(&rereadTimer, &QTimer::timeout, q, [this]() { refreshAll(); });
+    }
 
     /// Apply a property subset (from `changed`, a full fetch, or discovery)
-    /// onto the cached fields. Keys are the canonical seam vocabulary.
-    void applyProps(const QVariantMap& props)
+    /// onto the cached fields and say whether any of them moved. Keys are the
+    /// canonical seam vocabulary.
+    bool applyProps(const QVariantMap& props)
     {
+        const auto fields = [this]() { return std::tuple(name, model, iface, hasCard, cardId); };
+        const auto before = fields();
         if (props.contains(QStringLiteral("Name"))) {
             name = props.value(QStringLiteral("Name")).toString();
         }
@@ -69,11 +92,13 @@ struct AgentReader::Private final : public PropertyListener
         if (props.contains(QStringLiteral("Card"))) {
             cardId = props.value(QStringLiteral("Card")).toString();
         }
+        return fields() != before;
     }
 
-    /// Non-blocking full-property refresh (the `invalidated` fallback).
-    /// Supersedes any refresh still in flight (only the newest snapshot
-    /// request may apply); the reply lands on this object's thread.
+    /// Non-blocking full-property refresh (after the first prime, and the
+    /// `invalidated` fallback). Supersedes any refresh still in flight (only the
+    /// newest snapshot request may apply); the reply lands on this object's
+    /// thread.
     void refreshAll()
     {
         fetchGeneration = ++propsGeneration;
@@ -108,10 +133,19 @@ struct AgentReader::Private final : public PropertyListener
             return;
         }
         if (!properties) {
-            return; // fetch failed or timed out — leave cached values
+            // Fetch failed or timed out — leave cached values.
+            if (rereadsLeft > 0) {
+                const int wait = detail::rereadWaitMs(rereadsLeft);
+                --rereadsLeft;
+                rereadTimer.start(wait);
+            }
+            return;
         }
-        applyProps(*properties);
-        Q_EMIT q->changed();
+        rereadsLeft = 0;
+        rereadTimer.stop();
+        if (applyProps(*properties)) {
+            Q_EMIT q->changed();
+        }
     }
 };
 
@@ -167,6 +201,11 @@ void AgentReader::primeFrom(const QVariantMap& reader1Props)
     // cannot overwrite this newer state when its older reply lands.
     ++d->propsGeneration;
     d->applyProps(reader1Props);
+    if (!d->primed) {
+        d->primed = true;
+        d->rereadsLeft = detail::kRereads;
+        d->refreshAll(); // a change may have been sent before the subscription
+    }
 }
 
 } // namespace LibreSCRS::AgentClient

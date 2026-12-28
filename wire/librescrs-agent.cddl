@@ -559,6 +559,13 @@ card-state   = { handle: handle, reader: handle, caps: capabilities, preAuth: pr
 ; authorityKeyIdentifier (clean colon-hex, distinct from the raw
 ; ASN.1-wrapped extnValue "ext" would otherwise show for those two OIDs)
 ; and a signatureAlgorithm OID fallback for an unrecognised description.
+; `cert` also carries qualifiedESignature, "true" or "false": whether the
+; certificate is qualified for electronic signatures, read from the
+; certificate alone (QCStatements: QcCompliance and QcType esign, with
+; keyUsage nonRepudiation) -- not a trust verdict, no trusted list is
+; consulted. Emitted for every certificate the agent parsed, so an absent
+; cell means the agent gives no answer and a client says "not known", never
+; "not qualified"; a value a client does not know reads the same way.
 ; `security` is the trustStatus's own token vocabulary (see below), one
 ; field per token keyed by the token itself, value == the token.
 ; trustStatus: 0 Trusted, 1 UntrustedRoot, 2 BrokenChain,

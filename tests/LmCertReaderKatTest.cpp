@@ -9,6 +9,7 @@
 // returns the human number) and the keyUsage -> bitmask / signingCapable logic.
 #include <LibreSCRS/Agent/operations/LmSeams.h>
 
+#include "QualifiedCertFixtures.h"
 #include "TestCertMint.h"
 #include <LibreSCRS/Agent/operations/RsaPublicKey.h>
 #include <LibreSCRS/Certificate/ParsedCertificate.h>
@@ -698,4 +699,26 @@ TEST(LmCertReaderKat, RsaPssNeedsThePluginsWordAndAnRsaKey)
     EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canSignPss) << "an RSASSA-PSS key is not an RSA key on this surface";
     cd.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00};
     EXPECT_FALSE(certSnapshotFromDer(cd, one(key)).canSignPss) << "an unreadable certificate has no capability";
+}
+
+// Every parsed certificate says whether it is qualified for electronic
+// signatures, a plain one included: a reader that finds no answer then knows
+// the agent gave none, instead of taking silence for "no".
+TEST(LmCertReaderKat, EveryParsedCertificateSaysWhetherItIsQualified)
+{
+    LibreSCRS::Plugin::CertificateData cd;
+    cd.derBytes = Fixtures::kQualifiedSigningCert;
+    const CertSnapshot qualified = certSnapshotFromDer(cd, {});
+    EXPECT_EQ(field(qualified, "cert", "qualifiedESignature"), "true");
+    EXPECT_EQ(fieldLabel(qualified, "cert", "qualifiedESignature"), "Qualified for Electronic Signatures");
+
+    cd.derBytes = Fixtures::kQcWithoutNonRepudiationCert;
+    EXPECT_EQ(field(certSnapshotFromDer(cd, {}), "cert", "qualifiedESignature"), "false");
+
+    cd.derBytes = makeSelfSignedV3Der("Plain", "critical,digitalSignature");
+    EXPECT_EQ(field(certSnapshotFromDer(cd, {}), "cert", "qualifiedESignature"), "false");
+
+    cd.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00};
+    EXPECT_FALSE(field(certSnapshotFromDer(cd, {}), "cert", "qualifiedESignature").has_value())
+        << "a certificate that cannot be read has no answer";
 }

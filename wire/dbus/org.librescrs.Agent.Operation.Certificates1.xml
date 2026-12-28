@@ -24,7 +24,12 @@
                      cert: serial,version,signatureAlgorithm (falls back to the
                        OID when the description is empty),
                        subjectKeyIdentifier,authorityKeyIdentifier (colon-hex,
-                       the clean key-id bytes, NOT the raw extnValue dump)
+                       the clean key-id bytes, NOT the raw extnValue dump),
+                       qualifiedESignature ("true"/"false": qualified for
+                       electronic signatures by the certificate's own
+                       QCStatements and keyUsage, no trusted list consulted;
+                       present for every parsed certificate, so an absent
+                       field means "not known", never "not qualified")
                      ext: <oid-dotted> (value = uppercase hex of the raw
                        extension; a critical extension's labelFallback carries
                        a " (Critical)" suffix; the 10 OIDs served by a typed

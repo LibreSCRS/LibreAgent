@@ -24,6 +24,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <optional>
 #include <utility>
 
 namespace LibreSCRS::AgentClient {
@@ -49,6 +50,25 @@ public:
              const QString& value)
     {
         m_groups[group].insert(field, QVariantList{labelKey, labelFallback, value});
+    }
+
+    /// What the `cert` group says of `CertificateInfo::qualifiedESignature`.
+    /// An absent cell (an older agent) and a word this build does not know are
+    /// both "not known"; neither may read as "not qualified".
+    [[nodiscard]] std::optional<bool> qualifiedESignature() const
+    {
+        const QString value = m_groups.value(QStringLiteral("cert"))
+                                  .value(QStringLiteral("qualifiedESignature"))
+                                  .toList()
+                                  .value(2)
+                                  .toString();
+        if (value == QLatin1StringView("true")) {
+            return true;
+        }
+        if (value == QLatin1StringView("false")) {
+            return false;
+        }
+        return std::nullopt;
     }
 
     /// Install under `kCertExtraFields`, or do nothing at all when no cell was

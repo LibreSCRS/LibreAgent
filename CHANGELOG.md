@@ -149,6 +149,12 @@ Notable user-visible changes per release. Format follows
   asks for the state of the login meanwhile, past the idle bound: the login
   then ends as an idle one does. The longest a login lasts is unchanged.
 
+- **A certificate says whether it is qualified for electronic signatures.** The
+  `cert` group of a certificate's `fields` gains `qualifiedESignature`, `"true"`
+  or `"false"`, for every certificate the agent parsed; neither the D-Bus
+  structure nor the socket record changes shape. The Qt client reads it into
+  `CertificateInfo::qualifiedESignature`, an optional that stays empty against an
+  agent that does not say, so "not known" is never shown as "not qualified".
 - **A signature with a qualified key says so in the PIN prompt.** When a
   PKCS#11 or Keychain signature uses a key whose certificate is qualified for
   electronic signatures (`ParsedCertificate::isQualifiedESignature()`), the
@@ -804,6 +810,12 @@ Three targets ship, each independently usable:
   shared PC/SC client while the card stays powered.
 
 ### Fixed
+
+- **A reader no longer reads empty with a card in it.** The Qt client learns a
+  new reader from one D-Bus signal and its card from the next. A card told
+  before the client had subscribed to the reader was missed until the reader's
+  next change. The client now reads a reader's properties once more after
+  subscribing, and reports a change only when that read brings one.
 
 - **A PKCS#11 object handle stays with its object, and is never given to
   another.** A handle was the object's place in the card's listing, so the

@@ -468,6 +468,7 @@ QList<CertificateInfo> toCertificateInfos(const std::vector<Wire::CertInfo>& cer
                                 fromStd(cell.labelFallback), fromStd(cell.value));
             }
         }
+        info.qualifiedESignature = fieldsExtra.qualifiedESignature();
         fieldsExtra.installInto(info.extra);
         out.append(std::move(info));
     }

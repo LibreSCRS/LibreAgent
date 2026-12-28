@@ -363,6 +363,7 @@ std::optional<QList<CertificateInfo>> toCertificateInfos(const CertListWire& cer
                                 cell->value.variant().toString());
             }
         }
+        info.qualifiedESignature = fieldsExtra.qualifiedESignature();
         fieldsExtra.installInto(info.extra);
         out.append(std::move(info));
     }

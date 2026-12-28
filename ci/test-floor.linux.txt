@@ -25,7 +25,7 @@ CertDerExportTest 5
 CertReadFlowTest 27
 ClientCodecTest 103
 ClientQtAgentActivationTest 11
-ClientQtAgentCardTest 57
+ClientQtAgentCardTest 60
 ClientQtAgentDiscoveryTest 18
 ClientQtAgentOperationTest 19
 ClientQtAgentResultSignatureTest 8
@@ -53,7 +53,7 @@ ClientQtSocketIntegrationTest 62
 ClientQtSocketPathTest 2
 ClientQtSyncErrorTest 10
 ClientQtTokenMapTest 14
-ClientQtTransportParityTest 131
+ClientQtTransportParityTest 133
 ClientQtTypesTest 16
 ConfigStoreTest 32
 CredentialCacheRequestTest 46
@@ -81,7 +81,7 @@ IdentityTest 3
 KeyActivationFlowTest 27
 KeyUsePreparationTest 41
 LeaseManagerTest 22
-LmCertReaderKatTest 24
+LmCertReaderKatTest 25
 LmRawCryptoTest 51
 LmSeamsCompileTest 1
 LmSeamsRoutingTest 15

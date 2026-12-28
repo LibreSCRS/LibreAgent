@@ -1664,6 +1664,48 @@ TYPED_TEST(TransportParity, DiagnosticParseFailureSurfacesIdenticallyOnBothWires
                                  QStringLiteral("d2i_X509: header too long"))}}));
 }
 
+// Qualified, not qualified and not known are three answers, on both wires. An
+// agent that says nothing, or says a word this client does not know, leaves
+// the answer open; neither may read as "not qualified".
+TYPED_TEST(TransportParity, QualifiedESignatureIsThreeStateOnBothWires)
+{
+    using Env = typename TypeParam::Env;
+    ParityConfig cfg;
+    cfg.capabilities = Cap::Pki;
+    const auto certSaying = [](const QString& id, const QString& value) {
+        ParityCert pc;
+        pc.certId = id;
+        pc.signingCapable = true;
+        if (!value.isEmpty()) {
+            pc.extraFields =
+                Fakes::FakeCertFieldGroups{{QStringLiteral("cert"),
+                                            {{QStringLiteral("qualifiedESignature"),
+                                              {QStringLiteral("cert.cert.qualifiedESignature"),
+                                               QStringLiteral("Qualified for Electronic Signatures"), value}}}}};
+        }
+        return pc;
+    };
+    cfg.certScript = {certSaying(QStringLiteral("cert-yes"), QStringLiteral("true")),
+                      certSaying(QStringLiteral("cert-no"), QStringLiteral("false")),
+                      certSaying(QStringLiteral("cert-silent"), QString()),
+                      certSaying(QStringLiteral("cert-unknown-word"), QStringLiteral("perhaps"))};
+    Env env(cfg);
+
+    AgentCard* card = env.card();
+    ASSERT_NE(card, nullptr);
+    AgentOperation* op = card->readCertificates();
+    ASSERT_NE(op, nullptr);
+    ASSERT_TRUE(waitFor([&]() { return op->isFinished(); }));
+    ASSERT_EQ(op->status(), OperationStatus::Ok);
+
+    const QList<CertificateInfo> certs = op->certificatesResult();
+    ASSERT_EQ(certs.size(), 4);
+    EXPECT_EQ(certs.at(0).qualifiedESignature, std::optional<bool>(true));
+    EXPECT_EQ(certs.at(1).qualifiedESignature, std::optional<bool>(false));
+    EXPECT_FALSE(certs.at(2).qualifiedESignature.has_value()) << "an older agent says nothing";
+    EXPECT_FALSE(certs.at(3).qualifiedESignature.has_value()) << "an unknown word answers nothing";
+}
+
 // The best-effort warm, one body against both wires. Most of what this verb
 // promises is TRUE ON BOTH regardless of whether a frame goes out at all --
 // it returns without waiting, it mints nothing the caller can observe or leak,
